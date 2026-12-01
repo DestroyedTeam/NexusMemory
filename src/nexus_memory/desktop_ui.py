@@ -1867,9 +1867,9 @@ async function doStep4Apply() {
 
     const sbox = document.getElementById("apply-success-box");
     const cleanBtns = res.backup_cleaned
-      ? `<button class="btn-sec" id="btn-confirm-clean-all" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 顺便清理本地迁移包</button>`
-      : `<button class="btn-sec" id="btn-confirm-clean-bk" style="padding:0 12px;border-color:var(--safe);color:var(--safe);" onclick="confirmCleanupCurrent(false, '${esc(res.journal_dir)}')">✓ 验收无误 · 清理本次备份</button>
-         <button class="btn-ghost" id="btn-confirm-clean-all" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 清理备份与迁移包</button>
+      ? `<button class="btn-sec" id="btn-confirm-clean-all" data-path="${esc(res.journal_dir)}" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, this.dataset.path)">🗑 顺便清理本地迁移包</button>`
+      : `<button class="btn-sec" id="btn-confirm-clean-bk" data-path="${esc(res.journal_dir)}" style="padding:0 12px;border-color:var(--safe);color:var(--safe);" onclick="confirmCleanupCurrent(false, this.dataset.path)">✓ 验收无误 · 清理本次备份</button>
+         <button class="btn-ghost" id="btn-confirm-clean-all" data-path="${esc(res.journal_dir)}" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, this.dataset.path)">🗑 清理备份与迁移包</button>
          <button class="btn-danger" id="btn-inline-rollback" style="padding:0 12px;" onclick="runCurrentRollback()">↺ 一键撤销并恢复原状</button>`;
 
     sbox.innerHTML = `
@@ -1989,8 +1989,8 @@ async function loadStorage() {
         ? `<span class="badge ok">已清理备份</span>`
         : (t.rolled_back ? `<span class="badge warn">已回滚</span>` : `<span class="badge info">活跃备份</span>`);
       const acts = t.backup_exists
-        ? `<button class="btn-ghost" style="height:26px;font-size:11px;" onclick="cleanupOneTx('${esc(t.journal_dir)}', false)">清理备份</button>
-           <button class="btn-danger" style="height:26px;font-size:11px;padding:0 8px;" onclick="rollbackOneTx('${esc(t.journal_dir)}')">回滚</button>`
+        ? `<button class="btn-ghost" data-path="${esc(t.journal_dir)}" style="height:26px;font-size:11px;" onclick="cleanupOneTx(this.dataset.path, false)">清理备份</button>
+           <button class="btn-danger" data-path="${esc(t.journal_dir)}" style="height:26px;font-size:11px;padding:0 8px;" onclick="rollbackOneTx(this.dataset.path)">回滚</button>`
         : `<span style="color:var(--text-3);font-size:11px;">仅留回执</span>`;
       rows.push(`<tr>
         <td><b>🛡 事务备份</b><br/><span style="color:var(--text-3);font-size:11px;font-family:var(--font-mono);">${esc(t.transaction_id)}</span></td>
@@ -2006,7 +2006,7 @@ async function loadStorage() {
         <td style="font-size:11px;color:var(--text-2);font-family:var(--font-mono);max-width:260px;word-break:break-all;">${esc(b.path)}</td>
         <td style="font-variant-numeric:tabular-nums;">${fmtBytes(b.size_bytes)}</td>
         <td><span class="badge">${b.conversation_count || 0} 会话</span></td>
-        <td><button class="btn-danger" style="height:26px;font-size:11px;padding:0 8px;" onclick="deleteOneBundle('${esc(b.path)}')">删除迁移包</button></td>
+        <td><button class="btn-danger" data-path="${esc(b.path)}" style="height:26px;font-size:11px;padding:0 8px;" onclick="deleteOneBundle(this.dataset.path)">删除迁移包</button></td>
       </tr>`);
     }
     for (const sb of (inv.sandboxes || [])) {
