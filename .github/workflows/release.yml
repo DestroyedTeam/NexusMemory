@@ -22,7 +22,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install --upgrade pip pytest
+      - run: python -m pip install --upgrade pip pytest playwright
+      - run: python -m playwright install chromium
       - run: python -W error -m compileall -q src tests
       - env:
           PYTHONPATH: src

@@ -2433,7 +2433,25 @@ def parse_aider_history(path: str | Path) -> ConversationGraph:
         if asst_body:
             raw_items.append({"node_id": f"aider-a-{idx}", "role": "assistant", "text": asst_body, "raw_record": {"turn": idx, "role": "assistant"}})
     nodes, roots, active = _chain_linear(raw_items)
-    return ConversationGraph(source_format="aider_history", source_id=p.parent.name or p.stem, title=f"Aider History ({p.parent.name})", workspace=str(p.parent.resolve()), nodes=nodes, root_ids=roots, active_node_id=active, metadata={"source_file": p.name}, raw_source={"markdown_length": len(text)}, links=_collect_links(nodes), app_mode="cli")
+    base_dir_id = p.parent.name or p.stem
+    suffix = ""
+    if p.name != ".aider.chat.history.md" and p.name.startswith(".aider.chat.history."):
+        suffix = p.name.removeprefix(".aider.chat.history.").removesuffix(".md").strip(".")
+    source_id = f"{base_dir_id}-{suffix}" if suffix else base_dir_id
+    title = f"Aider History ({p.parent.name} · {suffix})" if suffix else f"Aider History ({p.parent.name})"
+    return ConversationGraph(
+        source_format="aider_history",
+        source_id=source_id,
+        title=title,
+        workspace=str(p.parent.resolve()),
+        nodes=nodes,
+        root_ids=roots,
+        active_node_id=active,
+        metadata={"source_file": p.name},
+        raw_source={"markdown_length": len(text)},
+        links=_collect_links(nodes),
+        app_mode="cli",
+    )
 
 
 def build_aider_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

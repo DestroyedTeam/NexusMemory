@@ -1869,19 +1869,21 @@ class NexusV1EndToEndTests(unittest.TestCase):
             ws = tp / "PairwiseWs"
             ws.mkdir()
 
-            # 1. Materialize all 25 readable sources on disk and read each back natively
-            sources: list[tuple[str, ConversationGraph, str, str]] = []
+            # 1. Materialize all 25 readable sources on disk (MULTI-BRANCH seeds!) and read each back natively
+            sources: list[tuple[str, list[ConversationGraph], str, str]] = []
             for idx, src_name in enumerate(bidirectional_23):
                 u_tok = f"PAIR_U_{idx:02d}_{src_name}"
                 a_tok = f"PAIR_A_{idx:02d}_{src_name}"
+                b_tok = f"PAIR_B_{idx:02d}_{src_name}"
                 seed = ConversationGraph(
                     source_format="seed",
                     source_id=f"pair-src-{idx:02d}",
                     title=f"Pairwise {src_name}",
                     workspace=str(ws),
                     nodes=(
-                        MessageNode("u1", None, ("a1",), "user", f"Ask {u_tok}", "2026-11-27T04:00:00Z", f"Ask {u_tok}", {}),
+                        MessageNode("u1", None, ("a1", "a1b"), "user", f"Ask {u_tok}", "2026-11-27T04:00:00Z", f"Ask {u_tok}", {}),
                         MessageNode("a1", "u1", (), "assistant", f"Ans {a_tok}", "2026-11-27T04:00:02Z", f"Ans {a_tok}", {}),
+                        MessageNode("a1b", "u1", (), "assistant", f"Alt {b_tok}", "2026-11-27T04:00:04Z", f"Alt {b_tok}", {}),
                     ),
                     root_ids=("u1",),
                     active_node_id="a1",
@@ -1899,10 +1901,10 @@ class NexusV1EndToEndTests(unittest.TestCase):
                 self.assertTrue(tx_s["post_write_verification"]["ok"], src_name)
                 parsed, _ = load_any_source(t_s, claude_dir=c_s)
                 self.assertGreaterEqual(len(parsed), 1, f"auto-detect failed for source {src_name}")
-                sources.append((src_name, parsed[0], u_tok, a_tok))
-                self.assertTrue(rollback_transaction(tx_s["journal_dir"])["ok"], src_name)
+                sources.append((src_name, parsed, u_tok, a_tok))
+                self.assertTrue(rollback_transaction(tx_s["journal_dir"], cleanup_backup=True)["ok"], src_name)
 
-            # Source #24: portable lossless v2 archive
+            # Source #24: portable lossless v2 archive (multi-branch)
             p_b = tp / "m-b-23-portable"
             p_seed = ConversationGraph(
                 source_format="seed",
@@ -1910,8 +1912,9 @@ class NexusV1EndToEndTests(unittest.TestCase):
                 title="Pairwise portable",
                 workspace=str(ws),
                 nodes=(
-                    MessageNode("u1", None, ("a1",), "user", "Ask PAIR_U_23_portable", "2026-11-27T04:00:00Z", "Ask PAIR_U_23_portable", {}),
+                    MessageNode("u1", None, ("a1", "a1b"), "user", "Ask PAIR_U_23_portable", "2026-11-27T04:00:00Z", "Ask PAIR_U_23_portable", {}),
                     MessageNode("a1", "u1", (), "assistant", "Ans PAIR_A_23_portable", "2026-11-27T04:00:02Z", "Ans PAIR_A_23_portable", {}),
+                    MessageNode("a1b", "u1", (), "assistant", "Alt PAIR_B_23_portable", "2026-11-27T04:00:04Z", "Alt PAIR_B_23_portable", {}),
                 ),
                 root_ids=("u1",),
                 active_node_id="a1",
@@ -1920,22 +1923,22 @@ class NexusV1EndToEndTests(unittest.TestCase):
             )
             write_bundle([p_seed], out=p_b, cwd=ws, target="portable")
             p_parsed, _ = load_any_source(p_b)
-            sources.append(("portable", p_parsed[0], "PAIR_U_23_portable", "PAIR_A_23_portable"))
+            sources.append(("portable", p_parsed, "PAIR_U_23_portable", "PAIR_A_23_portable"))
 
-            # Source #25: ChatGPT export ZIP
+            # Source #25: ChatGPT export ZIP (multi-branch)
             zpath = tp / "m-b-24-chatgpt.zip"
             _make_chatgpt_destruction_era_zip(zpath)
             cg_list, _ = parse_export_with_assets(zpath)
             cg_de = filter_conversations(cg_list, project="Destruction Era")[0]
-            sources.append(("chatgpt-export", cg_de, "Design Destruction Era migration", "Branch A initial answer."))
+            sources.append(("chatgpt-export", [cg_de], "Design Destruction Era migration", "Branch A initial answer."))
             self.assertEqual(len(sources), 25)
 
-            # 2. Execute ALL 25 × 25 = 625 individual 1-to-1 links!
+            # 2. Execute ALL 25 × 25 = 625 individual 1-to-1 MULTI-BRANCH links!
             verified_links = 0
-            for s_idx, (src_name, src_graph, u_tok, a_tok) in enumerate(sources):
+            for s_idx, (src_name, src_graphs, u_tok, a_tok) in enumerate(sources):
                 for d_idx, dst_name in enumerate(all_25_targets):
                     b_dir = tp / f"p-{s_idx:02d}-{d_idx:02d}"
-                    write_bundle([src_graph], out=b_dir, cwd=ws, target=dst_name)
+                    write_bundle(src_graphs, out=b_dir, cwd=ws, target=dst_name)
                     vb = verify_bundle(b_dir)
                     self.assertTrue(vb["ok"], f"{src_name} -> {dst_name} verify_bundle failed: {vb}")
 
