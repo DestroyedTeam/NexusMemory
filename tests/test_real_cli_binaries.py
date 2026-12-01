@@ -9,6 +9,7 @@ on developer machines with local Harnesses installed.
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -452,29 +454,68 @@ class RealBinaryCliAcceptanceTests(unittest.TestCase):
             self.assertTrue(tx["post_write_verification"]["ok"])
 
             valid_sid = m["target_sessions"][0]["session_id"]
-            r_valid = subprocess.run(
-                ["claude", "-p", "--resume", valid_sid, "hi"],
-                env=env,
-                cwd=str(ws),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            valid_combined = (r_valid.stdout or "") + "\n" + (r_valid.stderr or "")
-            self.assertNotIn("No conversation found", valid_combined)
+            captured: list[str] = []
 
-            r_bogus = subprocess.run(
-                ["claude", "-p", "--resume", "00000000-0000-4000-8000-000000000000", "hi"],
-                env=env,
-                cwd=str(ws),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            bogus_combined = (r_bogus.stdout or "") + "\n" + (r_bogus.stderr or "")
-            self.assertIn("No conversation found", bogus_combined)
+            class _Loopback400(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def _reply(self) -> None:
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    if ln > 0:
+                        captured.append(self.rfile.read(ln).decode("utf-8", errors="replace"))
+                    resp = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "offline loopback stop"}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+                do_POST = _reply
+                do_GET = _reply
+
+                def log_message(self, *args: object) -> None:
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Loopback400)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                cc_env = {
+                    **env,
+                    "ANTHROPIC_API_KEY": "sk-ant-offline-loopback",
+                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_TELEMETRY": "1",
+                }
+                r_valid = subprocess.run(
+                    ["claude", "--bare", "-p", "--resume", valid_sid, "hi"],
+                    env=cc_env,
+                    cwd=str(ws),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                valid_combined = (r_valid.stdout or "") + "\n" + (r_valid.stderr or "")
+                self.assertNotIn("No conversation found", valid_combined)
+                self.assertTrue(captured, "claude --bare --resume must reconstruct and dispatch /v1/messages payload")
+                self.assertIn("Confirm native target CLI acceptance", captured[0])
+
+                r_bogus = subprocess.run(
+                    ["claude", "--bare", "-p", "--resume", "00000000-0000-4000-8000-000000000000", "hi"],
+                    env=cc_env,
+                    cwd=str(ws),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                bogus_combined = (r_bogus.stdout or "") + "\n" + (r_bogus.stderr or "")
+                self.assertIn("No conversation found", bogus_combined)
+            finally:
+                srv.shutdown()
+                srv.server_close()
             self.assertTrue(rollback_transaction(tx["journal_dir"], cleanup_backup=True)["ok"])
 
     @unittest.skipUnless(shutil.which("aider"), "aider CLI not installed")

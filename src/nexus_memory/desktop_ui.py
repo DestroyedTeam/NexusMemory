@@ -487,13 +487,27 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 11px; background: var(--surface-2);
     max-height: 380px; overflow-y: auto;
   }
+  .sess-toolbar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    margin-bottom: 8px; padding: 6px 8px;
+    border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2);
+  }
+  .sess-toolbar input {
+    flex: 1; min-width: 140px; height: 28px; font-size: 12px; padding: 0 9px;
+  }
   .sess-row {
     width: 100%; border: none; border-bottom: 1px solid var(--border); background: transparent;
     color: inherit; padding: 10px 12px; text-align: left; cursor: pointer; font-family: inherit;
-    display: block; transition: background 120ms ease;
+    display: flex; align-items: flex-start; gap: 9px; transition: background 120ms ease;
   }
   .sess-row:hover { background: rgba(56,189,248,0.08); }
   .sess-row.active { background: var(--accent-soft); border-left: 3px solid var(--accent); }
+  .sess-row.unchecked { opacity: 0.52; }
+  .sess-chk {
+    margin-top: 2px; width: 14px; height: 14px; flex: 0 0 auto; cursor: pointer;
+    accent-color: var(--accent);
+  }
+  .sess-row-main { flex: 1; min-width: 0; }
   .sess-row-t { font-size: 12.5px; font-weight: 650; margin-bottom: 3px; word-break: break-word; }
   .sess-row-s { font-size: 11px; color: var(--text-2); display: flex; gap: 6px; flex-wrap: wrap; }
 
@@ -739,7 +753,7 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
       </button>
       <button class="nav-btn" id="nav-matrix" onclick="switchTab('matrix', this)">
         <span class="nav-btn-l"><span>🧬</span><span>互转矩阵</span></span>
-        <span class="pill-cnt" id="cnt-matrix">25</span>
+        <span class="pill-cnt" id="cnt-matrix">26</span>
       </button>
       <button class="nav-btn" id="nav-rollback" onclick="switchTab('rollback', this)">
         <span class="nav-btn-l"><span>🛡</span><span>回滚与清理</span></span>
@@ -888,6 +902,11 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
               </div>
             </div>
 
+            <div class="field" style="margin-top:8px;">
+              <label style="display:flex;align-items:center;gap:5px;">🔍 内容 / 标题关键词筛选（留空加载全部，勾选精确迁移）</label>
+              <input type="text" id="filter-query" placeholder="按标题或对话正文关键词精确筛选（如 SQLite / WAL）" />
+            </div>
+
             <div class="grid-2">
               <div class="field">
                 <label style="display:flex;align-items:center;gap:5px;">📂 来源目录 <button class="info-btn" onclick="showInfoTip('paths', this)">ⓘ</button></label>
@@ -922,6 +941,13 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
             <div class="kpi"><div class="kpi-v" id="k-nodes">—</div><div class="kpi-l">消息节点</div></div>
             <div class="kpi"><div class="kpi-v" id="k-sess">—</div><div class="kpi-l">目标文件</div></div>
             <div class="kpi"><div class="kpi-v" id="k-sec" style="color:var(--safe);">0</div><div class="kpi-l">已脱敏凭据</div></div>
+          </div>
+
+          <div class="sess-toolbar hidden" id="preview-sess-toolbar">
+            <input type="text" id="preview-search" placeholder="🔎 实时过滤下方已加载会话…" oninput="filterPreviewList()" />
+            <button type="button" class="btn-ghost" id="btn-sel-all" style="height:28px;padding:0 9px;font-size:11.5px;" onclick="setAllPreviewSelection(true)">全选</button>
+            <button type="button" class="btn-ghost" id="btn-sel-none" style="height:28px;padding:0 9px;font-size:11.5px;" onclick="setAllPreviewSelection(false)">全不选</button>
+            <span class="badge ok" id="sel-count-badge">已选 0/0</span>
           </div>
 
           <div class="preview-split">
@@ -1004,9 +1030,20 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
             <div class="field" style="justify-content:flex-end;">
               <label class="switch-pill" style="height:36px;">
                 <input type="checkbox" id="apply-include-skills" />
-                <span>🧩 同步 Skills 至目标</span>
+                <span>🧩 同步 Skills 至目标（复制模式）</span>
               </label>
             </div>
+          </div>
+
+          <div style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;">
+            <label class="switch-pill" style="height:34px;">
+              <input type="checkbox" id="apply-include-mcp" />
+              <span>🔌 合并脱敏 MCP 模板（${ENV_VAR}）</span>
+            </label>
+            <label class="switch-pill" style="height:34px;">
+              <input type="checkbox" id="apply-include-instructions" />
+              <span>📜 同步脱敏指令文档</span>
+            </label>
           </div>
 
           <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;">
@@ -1203,6 +1240,7 @@ const state = {
   discoveredById: {},
   matrixCache: [],
   previewConvs: [],
+  selectedIds: new Set(),
   activePreviewIdx: 0,
   lastBundlePath: null,
   lastTxDir: null,
@@ -1648,21 +1686,75 @@ async function pickExternalSource() {
   updateBridgeBar();
 }
 
-function collectPayload() {
+function collectPayload(includeSelection = false) {
   const rawLimit = parseInt(document.getElementById("filter-limit").value, 10);
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : null;
-  return {
+  const payload = {
     source: document.getElementById("src-path").value.trim(),
     source_format: state.srcFmt || "auto",
     target: state.dstId,
     section: document.getElementById("filter-section").value.trim() || null,
     project: document.getElementById("filter-project").value.trim() || null,
+    query: document.getElementById("filter-query").value.trim() || null,
     limit,
     include_subagents: document.getElementById("opt-subagents").checked,
     out: document.getElementById("out-path").value.trim(),
     cwd: document.getElementById("cwd-path").value.trim(),
     include_resources: document.getElementById("opt-resources").checked
   };
+  if (includeSelection && state.previewConvs.length > 0 && state.selectedIds.size < state.previewConvs.length) {
+    payload.selected_ids = Array.from(state.selectedIds);
+  }
+  return payload;
+}
+
+function updateSelectionBadge() {
+  const total = state.previewConvs.length;
+  const sel = state.selectedIds.size;
+  const badge = document.getElementById("sel-count-badge");
+  if (badge) {
+    badge.textContent = `已选 ${sel}/${total}`;
+    badge.className = "badge " + (sel > 0 ? "ok" : "err");
+  }
+}
+
+function toggleSessSelection(chk) {
+  const sid = chk.dataset.sid;
+  if (!sid) return;
+  if (chk.checked) state.selectedIds.add(sid);
+  else state.selectedIds.delete(sid);
+  const row = chk.closest(".sess-row");
+  if (row) row.classList.toggle("unchecked", !chk.checked);
+  updateSelectionBadge();
+}
+
+function setAllPreviewSelection(checked) {
+  const q = (document.getElementById("preview-search").value || "").trim().toLowerCase();
+  document.querySelectorAll("#preview-sess-list .sess-row").forEach(row => {
+    if (q && row.style.display === "none") return;
+    const chk = row.querySelector(".sess-chk");
+    if (!chk) return;
+    chk.checked = checked;
+    const sid = chk.dataset.sid;
+    if (checked) state.selectedIds.add(sid);
+    else state.selectedIds.delete(sid);
+    row.classList.toggle("unchecked", !checked);
+  });
+  updateSelectionBadge();
+}
+
+function filterPreviewList() {
+  const q = (document.getElementById("preview-search").value || "").trim().toLowerCase();
+  document.querySelectorAll("#preview-sess-list .sess-row").forEach(row => {
+    const idx = parseInt(row.dataset.idx, 10);
+    const c = state.previewConvs[idx];
+    if (!c || !q) {
+      row.style.display = "";
+      return;
+    }
+    const hay = `${c.title || ""} ${c.source_id || ""} ${c.project_name || ""} ${c.section_name || ""}`.toLowerCase();
+    row.style.display = hay.includes(q) ? "" : "none";
+  });
 }
 
 function renderInlineConversation(idx) {
@@ -1725,11 +1817,20 @@ function renderPreviewData(manifest, convPreviews) {
   }
 
   state.previewConvs = convPreviews || [];
+  state.selectedIds = new Set(state.previewConvs.map(c => c.source_id));
+  const tbEl = document.getElementById("preview-sess-toolbar");
   const listEl = document.getElementById("preview-sess-list");
   if (!state.previewConvs.length) {
-    listEl.innerHTML = `<div style="padding:24px;text-align:center;color:var(--warn);font-size:12px;">当前筛选条件下未命中会话，请清空分组/项目关键词重试。</div>`;
+    if (tbEl) tbEl.classList.add("hidden");
+    listEl.innerHTML = `<div style="padding:24px;text-align:center;color:var(--warn);font-size:12px;">当前筛选条件下未命中会话，请清空分组/项目/关键词重试。</div>`;
     document.getElementById("preview-reader").innerHTML = `<div style="padding:36px;text-align:center;color:var(--text-3);">无命中会话</div>`;
+    updateSelectionBadge();
     return;
+  }
+  if (tbEl) {
+    tbEl.classList.remove("hidden");
+    const ps = document.getElementById("preview-search");
+    if (ps) ps.value = "";
   }
   listEl.innerHTML = state.previewConvs.map((c, idx) => {
     const isChild = (c.nesting_depth || 0) > 0 || Boolean(c.parent_session_id);
@@ -1741,16 +1842,20 @@ function renderPreviewData(manifest, convPreviews) {
       isChild ? `<span class="mini-tag sub">🌿 ${esc(c.subagent_role || "子代理")}</span>` : "",
       (!isChild && c.child_subagent_count > 0) ? `<span class="mini-tag sub">🌿 ${c.child_subagent_count} 子代理</span>` : ""
     ].filter(Boolean).join("");
-    return `<button class="sess-row ${isChild ? "is-child" : ""} ${idx === 0 ? "active" : ""}" style="${isChild ? `padding-left:${padPx}px;` : ""}" onclick="renderInlineConversation(${idx})">
-      <div class="sess-row-t">${prefix}${esc(c.title)}</div>
-      <div class="sess-row-s">
-        <span>${c.total_nodes} 节点</span>
-        <span>·</span>
-        <span>${c.branch_count} 分支</span>
+    return `<div class="sess-row ${isChild ? "is-child" : ""} ${idx === 0 ? "active" : ""}" role="button" tabindex="0" data-idx="${idx}" data-sid="${esc(c.source_id)}" style="${isChild ? `padding-left:${padPx}px;` : ""}" onclick="renderInlineConversation(${idx})">
+      <input type="checkbox" class="sess-chk" data-sid="${esc(c.source_id)}" checked onclick="event.stopPropagation();toggleSessSelection(this)" title="勾选以包含在本次迁移包中" />
+      <div class="sess-row-main">
+        <div class="sess-row-t">${prefix}${esc(c.title)}</div>
+        <div class="sess-row-s">
+          <span>${c.total_nodes} 节点</span>
+          <span>·</span>
+          <span>${c.branch_count} 分支</span>
+        </div>
+        ${tags ? `<div class="sess-tags">${tags}</div>` : ""}
       </div>
-      ${tags ? `<div class="sess-tags">${tags}</div>` : ""}
-    </button>`;
+    </div>`;
   }).join("");
+  updateSelectionBadge();
   renderInlineConversation(0);
 }
 
@@ -1762,6 +1867,9 @@ async function runNextStep() {
   state.step = 1;
   state.lastTxDir = null;
   state.previewConvs = [];
+  state.selectedIds = new Set();
+  const tbEl = document.getElementById("preview-sess-toolbar");
+  if (tbEl) tbEl.classList.add("hidden");
   document.getElementById("raw-json").textContent = "{}";
   document.getElementById("preview-sess-list").innerHTML = `<div style="padding:26px 14px;text-align:center;color:var(--text-3);font-size:12px;">点击右侧「预演查看」后在此显示会话层级树</div>`;
   document.getElementById("preview-reader").innerHTML = `<div style="padding:48px 18px;text-align:center;color:var(--text-3);font-size:12.5px;">选择左侧会话即可核对脱敏后的真实对话</div>`;
@@ -1794,10 +1902,14 @@ async function doStep2Preview() {
 }
 
 async function doStep3Stage() {
+  if (state.previewConvs.length > 0 && state.selectedIds.size === 0) {
+    setGuide("<b>请至少勾选 1 条会话</b>后再生成本地迁移包。", "err");
+    return;
+  }
   const btn = document.getElementById("btn-main-cta");
   btn.disabled = true;
   try {
-    const res = await runAsyncJob("/api/jobs/convert", collectPayload(), "正在生成并校验本地迁移包");
+    const res = await runAsyncJob("/api/jobs/convert", collectPayload(true), "正在生成并校验本地迁移包");
     state.lastBundlePath = res.written_to;
     state.lastApplySessions = res.manifest.target_sessions || [];
     document.getElementById("out-path").value = res.written_to;
@@ -1840,6 +1952,8 @@ async function doStep4Apply() {
       claude_dir,
       on_collision: document.getElementById("apply-collision").value,
       include_skills: document.getElementById("apply-include-skills").checked,
+      include_mcp: document.getElementById("apply-include-mcp").checked,
+      include_instructions: document.getElementById("apply-include-instructions").checked,
       auto_prune_keep: autoPrune ? 3 : 0,
       cleanup_backup_after_verify: cleanupAfterVerify,
       apply: true
@@ -2216,20 +2330,22 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
             raise ValueError(f"不支持的目标格式: {target}")
         section = body.get("section") or None
         project = body.get("project") or None
+        query = (str(body.get("query") or "").strip()) or None
         raw_lim = body.get("limit")
         limit = int(raw_lim) if (raw_lim is not None and str(raw_lim).strip() != "" and int(raw_lim) > 0) else None
         include_subagents = bool(body.get("include_subagents", False))
         cwd = body.get("cwd") or default_cwd
+        load_limit = None if query else limit
         graphs, _ = load_any_source(
             src,
             source_format=fmt,
             section_filter=section,
             project_filter=project,
-            limit=limit,
+            limit=load_limit,
             include_subagents=include_subagents,
             on_progress=on_progress,
         )
-        graphs = filter_conversations(graphs, project=project, section=section)
+        graphs = filter_conversations(graphs, project=project, section=section, query=query)
         if limit and not include_subagents:
             graphs = graphs[:limit]
         res_bundle = scan_resources(project_dir=cwd) if body.get("include_resources") else None
@@ -2253,21 +2369,25 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
             raise ValueError(f"不支持的目标格式: {target}")
         section = body.get("section") or None
         project = body.get("project") or None
+        query = (str(body.get("query") or "").strip()) or None
+        raw_selected = body.get("selected_ids")
+        selected_ids = [str(s) for s in raw_selected] if isinstance(raw_selected, list) else None
         raw_lim = body.get("limit")
         limit = int(raw_lim) if (raw_lim is not None and str(raw_lim).strip() != "" and int(raw_lim) > 0) else None
         include_subagents = bool(body.get("include_subagents", False))
         cwd = body.get("cwd") or default_cwd
+        load_limit = None if (query or selected_ids is not None) else limit
         graphs, assets = load_any_source(
             src,
             source_format=fmt,
             section_filter=section,
             project_filter=project,
-            limit=limit,
+            limit=load_limit,
             include_subagents=include_subagents,
             on_progress=on_progress,
         )
-        graphs = filter_conversations(graphs, project=project, section=section)
-        if limit and not include_subagents:
+        graphs = filter_conversations(graphs, project=project, section=section, query=query, session_ids=selected_ids)
+        if limit and not include_subagents and selected_ids is None:
             graphs = graphs[:limit]
         res_bundle = scan_resources(project_dir=cwd) if body.get("include_resources") else None
         out = str(body.get("out") or default_out).strip()
@@ -2310,6 +2430,8 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
             claude_dir=body.get("claude_dir") or None,
             on_collision=str(body.get("on_collision") or "refuse"),
             include_skills=bool(body.get("include_skills", False)),
+            include_mcp=bool(body.get("include_mcp", False)),
+            include_instructions=bool(body.get("include_instructions", False)),
             apply=bool(body.get("apply", False)),
             on_progress=on_progress,
             cleanup_backup_after_verify=bool(body.get("cleanup_backup_after_verify", False)),

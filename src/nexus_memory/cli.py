@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--project", default=None, help="filter by project name/ID (e.g. 'Destruction Era')")
     p_insp.add_argument("--section", default=None, help="filter by section group name/ID")
     p_insp.add_argument("--query", default=None, help="filter by title/message substring")
-    p_insp.add_argument("--session-id", default=None, help="filter by session ID prefix")
+    p_insp.add_argument("--session-id", action="append", default=None, help="filter by session ID or prefix (repeatable)")
     p_insp.add_argument("--limit", type=int, default=None, help="maximum conversations to load/return")
 
     # convert
@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--project", default=None, help="filter by project name/ID (e.g. 'Destruction Era')")
     p_conv.add_argument("--section", default=None, help="filter by section group name/ID")
     p_conv.add_argument("--query", default=None, help="filter by title/message substring")
-    p_conv.add_argument("--session-id", default=None, help="filter by session ID prefix")
+    p_conv.add_argument("--session-id", action="append", default=None, help="filter by session ID or prefix (repeatable)")
     p_conv.add_argument("--limit", type=int, default=None, help="maximum conversations to load/convert")
     p_conv.add_argument("--include-resources", action="store_true", help="also scan & stage secret-stripped Skills/MCP/Instructions")
     p_conv.add_argument("--resources-home", type=Path, default=None, help="HOME root for --include-resources scan")
@@ -105,7 +105,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--claude-dir", type=Path, default=None, help="target ~/.claude dir when applying claude-desktop-3p-code")
     p_app.add_argument("--tx-dir", type=Path, default=None, help="custom transaction journal & pristine backup directory")
     p_app.add_argument("--on-collision", choices=["refuse", "skip", "rename"], default="refuse")
-    p_app.add_argument("--include-skills", action="store_true", help="also install staged bundle skills into target")
+    p_app.add_argument("--include-skills", action="store_true", help="also install staged bundle skills into target (copy mode)")
+    p_app.add_argument("--include-mcp", action="store_true", help="also merge secret-stripped MCP templates (${ENV_VAR}) into target")
+    p_app.add_argument("--include-instructions", action="store_true", help="also install redacted instruction docs into target")
+    p_app.add_argument("--include-resources", action="store_true", help="shorthand enabling --include-skills, --include-mcp & --include-instructions")
     p_app.add_argument("--config", type=Path, default=None)
     p_app.add_argument("--allow-cloud-sync-path", type=Path, default=None)
     p_app.add_argument(
@@ -258,7 +261,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tx_dir=args.tx_dir,
                 apply=args.apply,
                 on_collision=args.on_collision,
-                include_skills=args.include_skills,
+                include_skills=bool(args.include_skills or args.include_resources),
+                include_mcp=bool(args.include_mcp or args.include_resources),
+                include_instructions=bool(args.include_instructions or args.include_resources),
                 gate_config=gate_cfg,
                 allow_cloud_sync_path=args.allow_cloud_sync_path,
                 cleanup_backup_after_verify=args.cleanup_backup_after_verify,
@@ -268,20 +273,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "inspect":
+            # Never truncate before client-side query / session_id filtering!
+            load_limit = None if (args.query or args.session_id) else args.limit
             conversations, _ = load_any_source(
                 args.source,
                 source_format=args.source_format,
                 claude_dir=args.claude_dir,
                 section_filter=args.section,
                 project_filter=args.project,
-                limit=args.limit,
+                limit=load_limit,
             )
             conversations = filter_conversations(
                 conversations,
                 project=args.project,
                 section=args.section,
                 query=args.query,
-                session_id=args.session_id,
+                session_ids=args.session_id or None,
             )
             if args.limit:
                 conversations = conversations[: args.limit]
@@ -313,20 +320,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "convert":
+            # Never truncate before client-side query / session_id filtering!
+            load_limit = None if (args.query or args.session_id) else args.limit
             conversations, asset_bytes = load_any_source(
                 args.source,
                 source_format=args.source_format,
                 claude_dir=args.claude_dir,
                 section_filter=args.section,
                 project_filter=args.project,
-                limit=args.limit,
+                limit=load_limit,
             )
             conversations = filter_conversations(
                 conversations,
                 project=args.project,
                 section=args.section,
                 query=args.query,
-                session_id=args.session_id,
+                session_ids=args.session_id or None,
             )
             if args.limit:
                 conversations = conversations[: args.limit]

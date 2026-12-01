@@ -158,8 +158,9 @@ def filter_conversations(
     section: str | None = None,
     query: str | None = None,
     session_id: str | None = None,
+    session_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> list[ConversationGraph]:
-    """Deterministically filter conversations by project (e.g. 'Destruction Era'), section, query, or ID."""
+    """Deterministically filter conversations by project (e.g. 'Destruction Era'), section, query, or ID(s)."""
     out = list(conversations)
     if project:
         needle = project.casefold()
@@ -176,7 +177,16 @@ def filter_conversations(
             if needle in str(g.metadata.get("section_name") or "").casefold()
             or needle in str(g.metadata.get("section_id") or "").casefold()
         ]
-    if session_id:
+    if session_ids is not None:
+        needles = [str(s).casefold() for s in session_ids if str(s).strip()]
+        if not needles:
+            return []
+        out = [
+            g
+            for g in out
+            if any(g.source_id.casefold() == nd or g.source_id.casefold().startswith(nd) for nd in needles)
+        ]
+    elif session_id:
         needle = session_id.casefold()
         out = [g for g in out if g.source_id.casefold().startswith(needle)]
     if query:

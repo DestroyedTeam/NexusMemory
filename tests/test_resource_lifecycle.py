@@ -358,3 +358,137 @@ def test_large_payload_streaming_bounded_rss_and_sqlite_lock_resilience(tmp_path
         assert chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         chk.close()
+
+
+def test_resource_plane_mcp_instructions_and_per_harness_skills_deploy_and_rollback(tmp_path: Path) -> None:
+    """Verify transactional deployment + collision protection + exact rollback for Skills, sanitized MCP & Instructions."""
+    from nexus_memory.resources import scan_resources
+
+    ws = tmp_path / "ws"
+    sk_dir = ws / ".claude" / "skills" / "demo-deploy-skill"
+    sk_dir.mkdir(parents=True)
+    (sk_dir / "SKILL.md").write_text("---\nname: demo-deploy-skill\ndescription: deploy test\n---\nBody\n", encoding="utf-8")
+    (ws / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-srv": {"command": "npx", "args": ["-y", "shared-mcp"], "env": {"API_KEY": "sk-secret-value-123456"}},
+                    "new-srv": {"url": "https://example.invalid/mcp", "headers": {"Authorization": "Bearer tok-secret-999"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / "CLAUDE.md").write_text("# Team Guide\nDo not leak sk-ant-SECRETKEY12345678901234567890.\n", encoding="utf-8")
+    res = scan_resources(home=tmp_path / "empty-home", project_dir=ws)
+
+    # 1. Claude Code target with pre-existing settings.json containing an overlapping MCP server (`shared-srv`) + unrelated user settings
+    b_cc = tmp_path / "b-cc-res"
+    write_bundle([_sample_graph(601)], out=b_cc, cwd=ws, target="claude-code", resources=res)
+    t_cc = tmp_path / "t-cc"
+    t_cc.mkdir()
+    orig_settings = {
+        "theme": "dark",
+        "mcpServers": {"shared-srv": {"command": "my-custom-cmd", "env": {"MY_REAL_KEY": "keep-untouched"}}},
+    }
+    orig_bytes = json.dumps(orig_settings, indent=2).encode("utf-8")
+    (t_cc / "settings.json").write_bytes(orig_bytes)
+
+    # 1a. Collision `refuse` must fail BEFORE mutating settings.json
+    with pytest.raises(FileExistsError):
+        apply_bundle(b_cc, target_root=t_cc, include_skills=True, include_mcp=True, include_instructions=True, on_collision="refuse", apply=True)
+    assert (t_cc / "settings.json").read_bytes() == orig_bytes
+
+    # 1b. Collision `rename` preserves user's `shared-srv` & `theme`, adds `shared-srv-nexus` + `new-srv` (secret-stripped!), deploys skills & instructions
+    tx_cc = apply_bundle(b_cc, target_root=t_cc, include_skills=True, include_mcp=True, include_instructions=True, on_collision="rename", apply=True)
+    assert tx_cc["post_write_verification"]["ok"] is True
+    merged = json.loads((t_cc / "settings.json").read_text(encoding="utf-8"))
+    assert merged["theme"] == "dark"
+    assert merged["mcpServers"]["shared-srv"]["env"]["MY_REAL_KEY"] == "keep-untouched"
+    assert "shared-srv-nexus" in merged["mcpServers"]
+    assert "new-srv" in merged["mcpServers"]
+    assert "sk-secret-value-123456" not in json.dumps(merged)
+    assert "tok-secret-999" not in json.dumps(merged)
+    assert (t_cc / "skills" / "demo-deploy-skill" / "SKILL.md").is_file()
+    inst_files = list((t_cc / "instructions").glob("*CLAUDE.md"))
+    assert len(inst_files) == 1
+    assert "SECRETKEY12345678901234567890" not in inst_files[0].read_text(encoding="utf-8")
+
+    # 1c. Exact pristine rollback restores original settings.json byte-for-byte & deletes deployed skills/instructions
+    rb = rollback_transaction(tx_cc["journal_dir"], cleanup_backup=True)
+    assert rb["ok"] is True
+    assert (t_cc / "settings.json").read_bytes() == orig_bytes
+    assert not (t_cc / "skills" / "demo-deploy-skill" / "SKILL.md").exists()
+    assert not list(t_cc.glob("instructions/*"))
+
+    # 2. Pi target installs skills into `agent/skills/` (per-harness path!) and Codex installs `config.nexus-mcp.toml`
+    b_pi = tmp_path / "b-pi-res"
+    write_bundle([_sample_graph(602)], out=b_pi, cwd=ws, target="pi", resources=res)
+    t_pi = tmp_path / "t-pi"
+    tx_pi = apply_bundle(b_pi, target_root=t_pi, include_skills=True, apply=True)
+    assert tx_pi["post_write_verification"]["ok"] is True
+    assert (t_pi / "agent" / "skills" / "demo-deploy-skill" / "SKILL.md").is_file()
+    assert rollback_transaction(tx_pi["journal_dir"], cleanup_backup=True)["ok"] is True
+
+    b_cx = tmp_path / "b-cx-res"
+    write_bundle([_sample_graph(603)], out=b_cx, cwd=ws, target="codex", resources=res)
+    t_cx = tmp_path / "t-cx"
+    tx_cx = apply_bundle(b_cx, target_root=t_cx, include_mcp=True, apply=True)
+    assert tx_cx["post_write_verification"]["ok"] is True
+    toml_txt = (t_cx / "config.nexus-mcp.toml").read_text(encoding="utf-8")
+    assert "[mcp_servers.shared-srv]" in toml_txt
+    assert "sk-secret-value-123456" not in toml_txt
+    assert rollback_transaction(tx_cx["journal_dir"], cleanup_backup=True)["ok"] is True
+
+
+def test_cli_query_and_repeatable_session_id_not_truncated_before_filter_and_matrix_split(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Ensure `--query` / repeatable `--session-id` filter BEFORE `--limit`, and verify Continue/Zed split in matrix."""
+    from nexus_memory.cli import main as cli_main
+    from nexus_memory.matrix import build_matrix_data, evaluate_pair
+
+    # 1. Matrix split verification + backwards-compatible alias
+    mdata = build_matrix_data()
+    ids = [h["id"] for h in mdata["harnesses"]]
+    assert "continue" in ids and "zed" in ids and "continue-zed-kiro" not in ids
+    assert evaluate_pair("continue", "zed")["overall_mode"] == "native_projection_plus_lossless_sidecar"
+    assert evaluate_pair("continue-zed-kiro", "claude-code")["source"] == "continue"
+
+    # 2. Create 3 sessions in a Claude Code store where target keyword is in the 3rd session
+    g1 = _sample_graph(701)
+    g2 = _sample_graph(702)
+    g3 = ConversationGraph(
+        source_format="chatgpt_export",
+        source_id="needle-target-703",
+        title="Target SQLite Needle Session",
+        workspace=str(tmp_path),
+        nodes=(
+            MessageNode("u1", None, ("a1",), "user", "UNIQUE_NEEDLE_QUERY_703", "2026-11-28T01:00:00Z", "UNIQUE_NEEDLE_QUERY_703", {}),
+            MessageNode("a1", "u1", (), "assistant", "Found needle 703", "2026-11-28T01:00:02Z", "Found needle 703", {}),
+        ),
+        root_ids=("u1",),
+        active_node_id="a1",
+        metadata={},
+        raw_source={},
+    )
+    b_src = tmp_path / "b-src"
+    t_src = tmp_path / "t-src"
+    write_bundle([g1, g2, g3], out=b_src, cwd=tmp_path, target="codex")
+    apply_bundle(b_src, target_root=t_src, apply=True)
+
+    # Inspect with --query + --limit 1 MUST find g3 even though it is 3rd in the store!
+    rc = cli_main(["inspect", str(t_src), "--from", "codex", "--query", "UNIQUE_NEEDLE_QUERY_703", "--limit", "1"])
+    assert rc == 0
+    out_q = json.loads(capsys.readouterr().out)
+    assert out_q["conversation_count"] == 1
+    assert "Target SQLite Needle" in (out_q["conversations"][0]["title"] or "")
+
+    # Inspect with repeatable --session-id selecting 2 specific sessions out of 3
+    rc_all = cli_main(["inspect", str(t_src), "--from", "codex"])
+    assert rc_all == 0
+    all_ids = [c["source_id"] for c in json.loads(capsys.readouterr().out)["conversations"]]
+    assert len(all_ids) == 3
+    rc_two = cli_main(["inspect", str(t_src), "--from", "codex", "--session-id", all_ids[0], "--session-id", all_ids[2]])
+    assert rc_two == 0
+    picked = json.loads(capsys.readouterr().out)
+    assert picked["conversation_count"] == 2
+    assert {c["source_id"] for c in picked["conversations"]} == {all_ids[0], all_ids[2]}
