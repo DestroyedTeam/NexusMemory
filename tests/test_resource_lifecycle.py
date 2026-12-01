@@ -293,3 +293,68 @@ def test_prune_temp_sandbox_dir(tmp_path: Path) -> None:
             import shutil
 
             shutil.rmtree(sb, ignore_errors=True)
+
+
+def test_large_payload_streaming_bounded_rss_and_sqlite_lock_resilience(tmp_path: Path) -> None:
+    """Verify 48 MiB binary streaming stays constant-RAM and SQLite transient/exclusive locks never corrupt DBs."""
+    import sqlite3
+
+    # 1. 48 MiB binary file streaming SHA-256 + atomic copy + tar.gz rollback stays tightly bounded in RAM
+    reclaim_memory()
+    rss_start = get_process_memory_mb()
+    big_file = tmp_path / "large-48mb.bin"
+    chunk = os.urandom(1024 * 1024)  # 1 MiB reusable block
+    h_exp = hashlib.sha256()
+    with big_file.open("wb") as fh:
+        for _ in range(48):
+            fh.write(chunk)
+            h_exp.update(chunk)
+    expected_sha = h_exp.hexdigest()
+
+    assert sha256_file(big_file) == expected_sha
+    copied = tmp_path / "large-48mb-copy.bin"
+    assert atomic_copy_file(big_file, copied) == 48 * 1024 * 1024
+    assert sha256_file(copied) == expected_sha
+    mem_after = reclaim_memory()
+    # Constant-RAM streaming must NOT spike RSS by 48 MiB+
+    assert (mem_after["after_rss_mb"] - rss_start) < 35.0
+    big_file.unlink()
+    copied.unlink()
+
+    # 2. SQLite transient lock resilience (simulating live T3 Code app briefly holding a write lock)
+    b1 = tmp_path / "b-t3-lock-1"
+    b2 = tmp_path / "b-t3-lock-2"
+    t3_root = tmp_path / "t3-live-lock"
+    write_bundle([_sample_graph(501)], out=b1, cwd="/tmp/lifecycle-ws", target="t3code")
+    tx1 = apply_bundle(b1, target_root=t3_root, apply=True)
+    assert tx1["post_write_verification"]["ok"] is True
+
+    db_path = t3_root / "userdata" / "statev2.sqlite"
+    assert db_path.is_file()
+    write_bundle([_sample_graph(502)], out=b2, cwd="/tmp/lifecycle-ws", target="t3code")
+
+    lock_ready = threading.Event()
+
+    def _hold_brief_lock() -> None:
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            lock_ready.set()
+            time.sleep(0.4)
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    locker = threading.Thread(target=_hold_brief_lock, daemon=True)
+    locker.start()
+    assert lock_ready.wait(timeout=5)
+    # apply_bundle's SQLite busy timeout must wait cleanly for the brief lock to release and succeed without corruption
+    tx2 = apply_bundle(b2, target_root=t3_root, apply=True, cleanup_backup_after_verify=True)
+    locker.join(timeout=5)
+    assert tx2["post_write_verification"]["ok"] is True
+    # Confirm integrity_check passes on the target SQLite DB
+    chk = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        assert chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        chk.close()

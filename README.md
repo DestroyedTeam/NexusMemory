@@ -126,10 +126,14 @@ open "dist/Nexus Memory.app"
 
 # Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb)
 python3 packaging/linux/build_deb.py
-sudo apt install ./dist/nexus-memory_0.2.2_all.deb
+sudo apt install ./dist/nexus-memory_0.2.3_all.deb
 nexus-memory --version
 nexus-memory-desktop
 ```
+
+> **First-launch note for prebuilt GitHub Releases**:
+> - **macOS (`Nexus-Memory-macOS-arm64.zip`)**: Requires Python 3.11+ on the host (auto-detected across Homebrew, Anaconda, Python.org, and `PATH`). Because the `.app` is ad-hoc signed without paid Apple Developer notarization, clear the download quarantine attribute once before opening: `xattr -cr "Nexus Memory.app"` (or Right-click → Open).
+> - **Windows (`NexusMemory-Windows-x64.exe`)**: Standalone binary (no Python install required). If Windows SmartScreen prompts on an unsigned binary, click **More info → Run anyway**.
 
 Windows standalone `.exe` packaging specs live in [packaging/windows/nexus_memory.spec](packaging/windows/nexus_memory.spec) and [packaging/windows/build_windows.ps1](packaging/windows/build_windows.ps1), with prebuilt binaries published on GitHub Releases.
 

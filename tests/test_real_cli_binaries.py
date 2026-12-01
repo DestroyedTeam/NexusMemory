@@ -260,7 +260,14 @@ class RealBinaryCliAcceptanceTests(unittest.TestCase):
             tx = apply_bundle(bdir, target_root=troot, apply=True)
             self.assertTrue(tx["post_write_verification"]["ok"])
 
-            r_gm = subprocess.run(["gemini", "--list-sessions"], env=env, cwd=str(ws), capture_output=True, text=True, timeout=30)
+            r_gm = subprocess.run(
+                ["gemini", "--list-sessions"],
+                env={**env, "GEMINI_API_KEY": "offline-list-sessions-placeholder"},
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
             self.assertEqual(r_gm.returncode, 0, r_gm.stderr)
             self.assertIn("Explain how Nexus Memory preserves", r_gm.stdout)
             self.assertTrue(rollback_transaction(tx["journal_dir"])["ok"])
@@ -431,3 +438,121 @@ class RealBinaryCliAcceptanceTests(unittest.TestCase):
             reloaded, _ = load_any_source(t3_live, source_format="t3code")
             self.assertEqual(len(reloaded), 1)
             self.assertIn("Confirm native target CLI acceptance", "\n".join(n.text for n in reloaded[0].nodes))
+
+    @unittest.skipUnless(shutil.which("claude"), "claude CLI not installed")
+    def test_real_claude_cli_locates_migrated_session_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nx_cc_") as td:
+            root = Path(td)
+            ws = _make_git_workspace(root)
+            env = _isolated_env(root)
+            bdir = root / "bundle"
+            troot = root / ".claude"
+            m = write_bundle(_make_seed(ws), out=bdir, cwd=ws, target="claude-code")
+            tx = apply_bundle(bdir, target_root=troot, apply=True)
+            self.assertTrue(tx["post_write_verification"]["ok"])
+
+            valid_sid = m["target_sessions"][0]["session_id"]
+            r_valid = subprocess.run(
+                ["claude", "-p", "--resume", valid_sid, "hi"],
+                env=env,
+                cwd=str(ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            valid_combined = (r_valid.stdout or "") + "\n" + (r_valid.stderr or "")
+            self.assertNotIn("No conversation found", valid_combined)
+
+            r_bogus = subprocess.run(
+                ["claude", "-p", "--resume", "00000000-0000-4000-8000-000000000000", "hi"],
+                env=env,
+                cwd=str(ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            bogus_combined = (r_bogus.stdout or "") + "\n" + (r_bogus.stderr or "")
+            self.assertIn("No conversation found", bogus_combined)
+            self.assertTrue(rollback_transaction(tx["journal_dir"], cleanup_backup=True)["ok"])
+
+    @unittest.skipUnless(shutil.which("aider"), "aider CLI not installed")
+    def test_real_aider_cli_restores_chat_history_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nx_aider_") as td:
+            root = Path(td)
+            ws = _make_git_workspace(root)
+            env = _isolated_env(root)
+            bdir = root / "bundle"
+            write_bundle(_make_seed(ws), out=bdir, cwd=ws, target="aider")
+            tx = apply_bundle(bdir, target_root=ws, apply=True)
+            self.assertTrue(tx["post_write_verification"]["ok"])
+
+            hist = ws / ".aider.chat.history.md"
+            self.assertTrue(hist.is_file())
+            r_ai = subprocess.run(
+                [
+                    "aider",
+                    "--model",
+                    "openai/gpt-4o-mini",
+                    "--api-key",
+                    "openai=sk-dummy-000000000000000000000000",
+                    "--restore-chat-history",
+                    "--no-gitignore",
+                    "--no-check-update",
+                    "--no-show-release-notes",
+                    "--no-analytics",
+                    "--no-pretty",
+                    "--yes-always",
+                    "--exit",
+                    "--dry-run",
+                    "--chat-history-file",
+                    str(hist),
+                ],
+                env=env,
+                cwd=str(ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            self.assertEqual(r_ai.returncode, 0, r_ai.stderr)
+            self.assertTrue(rollback_transaction(tx["journal_dir"], cleanup_backup=True)["ok"])
+
+    @unittest.skipUnless(shutil.which("amp"), "amp CLI not installed")
+    def test_real_amp_cli_detects_migrated_stores_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nx_amp_") as td:
+            root = Path(td)
+            ws = _make_git_workspace(root)
+            env = _isolated_env(root)
+            txs = []
+            for tgt, rel in (("codex", ".codex"), ("claude-code", ".claude")):
+                bdir = root / f"b-{tgt}"
+                write_bundle(_make_seed(ws), out=bdir, cwd=ws, target=tgt)
+                tx = apply_bundle(bdir, target_root=root / rel, apply=True)
+                self.assertTrue(tx["post_write_verification"]["ok"])
+                txs.append(tx)
+
+            # Also verify Amp native thread write/readback & rollback
+            b_amp = root / "b-amp"
+            t_amp = root / ".local/share/amp"
+            write_bundle(_make_seed(ws), out=b_amp, cwd=ws, target="amp")
+            tx_amp = apply_bundle(b_amp, target_root=t_amp, apply=True)
+            self.assertTrue(tx_amp["post_write_verification"]["ok"])
+
+            r_det = subprocess.run(
+                ["amp", "threads", "import", "detect"],
+                env=env,
+                cwd=str(ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(r_det.returncode, 0, r_det.stderr)
+            self.assertIn("found", r_det.stdout)
+            self.assertIn("Codex", r_det.stdout)
+            self.assertIn("Claude Code", r_det.stdout)
+
+            for tx in [*txs, tx_amp]:
+                self.assertTrue(rollback_transaction(tx["journal_dir"], cleanup_backup=True)["ok"])

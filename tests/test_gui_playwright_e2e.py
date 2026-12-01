@@ -239,7 +239,7 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     self.assertTrue((t1_oc / "opencode.db").is_file())
                     tx1_dir = page.locator("#rb-bundle").input_value()
 
-                    # ── HOP 2: OpenCode (`opencode.db`) -> T3 Code (`statev2.sqlite`) ──
+                    # ── HOP 2: OpenCode (`opencode.db`) -> T3 Code (`statev2.sqlite`) + Collision Refuse -> Rename ──
                     page.locator("#btn-main-cta").click()  # "↻ 新一次迁移"
                     page.locator('#source-grid .h-card[data-id="opencode"]').click()
                     page.locator('#target-grid .h-card[data-id="t3code"]').click()
@@ -260,6 +260,58 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     expect(page.locator("#apply-badge")).to_contain_text("✓ 已迁入并读回校验通过")
                     self.assertTrue((t2_t3 / "userdata" / "statev2.sqlite").is_file())
                     tx2_dir = page.locator("#rb-bundle").input_value()
+
+                    # Verify Step 4 post-verify cleanup button AND deterministic collision policy (`refuse` -> `rename` + auto-cleanup) on a dedicated T3 Code target!
+                    page.locator("#btn-main-cta").click()  # "↻ 新一次迁移"
+                    page.locator('#source-grid .h-card[data-id="opencode"]').click()
+                    page.locator('#target-grid .h-card[data-id="t3code"]').click()
+                    page.locator("#src-path").fill(str(t1_oc))
+                    b_col_dir = root / "bundle-collision-t3"
+                    t_col_t3 = root / "target-collision-t3"
+                    page.locator("#out-path").fill(str(b_col_dir))
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-collision-t3", timeout=15000)
+                    page.locator("#apply-target-root").fill(str(t_col_t3))
+                    page.locator("#apply-collision").select_option("refuse")
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-collision-t3", timeout=15000)
+                    tx_col_1 = page.locator("#rb-bundle").input_value()
+                    # Click Step 4 "✓ 验收无误 · 清理本次备份" button and verify backup archive is deleted while target DB stays intact!
+                    page.locator("#btn-confirm-clean-bk").click()
+                    expect(page.locator("#apply-success-box")).to_contain_text("已确认验收并清理本次写前备份", timeout=10000)
+                    self.assertFalse((Path(tx_col_1) / "pristine_target_backup.tar.gz").exists())
+                    self.assertTrue((t_col_t3 / "userdata" / "statev2.sqlite").is_file())
+
+                    # Re-apply deterministic T3 Code bundle to SAME `t_col_t3` with `refuse` -> must show error banner; then switch to `rename` + auto-cleanup-after-verify -> succeeds!
+                    page.locator("#btn-main-cta").click()  # restart
+                    page.locator('#source-grid .h-card[data-id="opencode"]').click()
+                    page.locator('#target-grid .h-card[data-id="t3code"]').click()
+                    page.locator("#src-path").fill(str(t1_oc))
+                    b_col_dir2 = root / "bundle-collision-t3-2"
+                    page.locator("#out-path").fill(str(b_col_dir2))
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-collision-t3-2", timeout=15000)
+                    page.locator("#apply-target-root").fill(str(t_col_t3))
+                    page.locator("#apply-collision").select_option("refuse")
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#guide-banner")).to_contain_text("迁入失败", timeout=10000)
+                    page.locator("#apply-collision").select_option("rename")
+                    page.locator("#apply-cleanup-after-verify").check()
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#apply-success-box")).to_contain_text("校验通过并已自动清理本次备份", timeout=15000)
+                    page.locator("#btn-confirm-clean-all").click()
+                    expect(page.locator("#apply-success-box")).to_contain_text("清理备份与本地迁移包", timeout=10000)
+                    self.assertFalse(b_col_dir2.exists())
+                    page.locator("#apply-cleanup-after-verify").uncheck()
+                    page.locator("#apply-collision").select_option("refuse")
+                    # Restore Step 1 to Hop 2 target (`t2_t3`) for Hop 3 Swap test
+                    page.locator("#btn-main-cta").click()
+                    page.locator('#source-grid .h-card[data-id="opencode"]').click()
+                    page.locator('#target-grid .h-card[data-id="t3code"]').click()
 
                     # ── HOP 3: Swap Direction (`⇄ 互换`) + T3 Code -> DeepSeek DSH (`session.v4.jsonl.zstd`) + GUI Rollback ──
                     page.locator("#btn-swap").click()

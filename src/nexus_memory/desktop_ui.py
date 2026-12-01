@@ -1867,10 +1867,10 @@ async function doStep4Apply() {
 
     const sbox = document.getElementById("apply-success-box");
     const cleanBtns = res.backup_cleaned
-      ? `<button class="btn-sec" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 顺便清理本地迁移包</button>`
-      : `<button class="btn-sec" style="padding:0 12px;border-color:var(--safe);color:var(--safe);" onclick="confirmCleanupCurrent(false, '${esc(res.journal_dir)}')">✓ 验收无误 · 清理本次备份</button>
-         <button class="btn-ghost" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 清理备份与迁移包</button>
-         <button class="btn-danger" style="padding:0 12px;" onclick="runCurrentRollback()">↺ 一键撤销并恢复原状</button>`;
+      ? `<button class="btn-sec" id="btn-confirm-clean-all" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 顺便清理本地迁移包</button>`
+      : `<button class="btn-sec" id="btn-confirm-clean-bk" style="padding:0 12px;border-color:var(--safe);color:var(--safe);" onclick="confirmCleanupCurrent(false, '${esc(res.journal_dir)}')">✓ 验收无误 · 清理本次备份</button>
+         <button class="btn-ghost" id="btn-confirm-clean-all" style="padding:0 12px;" onclick="confirmCleanupCurrent(true, '${esc(res.journal_dir)}')">🗑 清理备份与迁移包</button>
+         <button class="btn-danger" id="btn-inline-rollback" style="padding:0 12px;" onclick="runCurrentRollback()">↺ 一键撤销并恢复原状</button>`;
 
     sbox.innerHTML = `
       <b>✓ 迁移已生效（${res.written_files.length} 条记录 · ${esc(bkStatusText)}）</b><br/>

@@ -29,7 +29,60 @@ SWIFT_HOST_SRC = r"""
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
+private func isPython311Plus(_ path: String) -> Bool {
+    guard !path.isEmpty, FileManager.default.isExecutableFile(atPath: path) else { return false }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    } catch {
+        return false
+    }
+}
+
+private func findPython311Plus() -> String? {
+    let env = ProcessInfo.processInfo.environment
+    let home = NSHomeDirectory()
+    var candidates: [String] = [
+        env["NEXUS_MEMORY_PYTHON"] ?? "",
+        "__PYTHON_BIN__",
+        "/opt/homebrew/bin/python3",
+        "/opt/homebrew/bin/python3.13",
+        "/opt/homebrew/bin/python3.12",
+        "/opt/homebrew/bin/python3.11",
+        "/opt/anaconda3/bin/python3",
+        "/opt/miniconda3/bin/python3",
+        "\(home)/miniconda3/bin/python3",
+        "\(home)/anaconda3/bin/python3",
+        "\(home)/.pyenv/shims/python3",
+        "\(home)/.local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+    ]
+    if let pathEnv = env["PATH"] {
+        for dir in pathEnv.split(separator: ":") {
+            candidates.append("\(dir)/python3")
+        }
+    }
+    var seen = Set<String>()
+    for cand in candidates where !cand.isEmpty {
+        if seen.insert(cand).inserted && isPython311Plus(cand) {
+            return cand
+        }
+    }
+    return nil
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var backendProcess: Process?
@@ -77,21 +130,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSApp.mainMenu = mainMenu
     }
 
-    private func resolvePythonAndBackend() -> (String, String) {
+    private func startBackendAndOpenWindow() {
         let resPath = Bundle.main.resourcePath ?? (CommandLine.arguments[0] as NSString).deletingLastPathComponent + "/../Resources"
         let backendScript = (resPath as NSString).appendingPathComponent("backend_entry.py")
-        let envPy = ProcessInfo.processInfo.environment["NEXUS_MEMORY_PYTHON"] ?? ""
-        let candidates = [envPy, "__PYTHON_BIN__", "/opt/anaconda3/bin/python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
-        for c in candidates where !c.isEmpty {
-            if FileManager.default.isExecutableFile(atPath: c) {
-                return (c, backendScript)
-            }
+        guard let pyBin = findPython311Plus() else {
+            showFatalAlert("未检测到 Python 3.11+ 运行时（macOS 自带 /usr/bin/python3 通常为 3.9）。请安装 Python 3.11+（如 brew install python@3.12）或设置环境变量 NEXUS_MEMORY_PYTHON。")
+            return
         }
-        return ("/usr/bin/python3", backendScript)
-    }
-
-    private func startBackendAndOpenWindow() {
-        let (pyBin, backendScript) = resolvePythonAndBackend()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
         proc.arguments = [backendScript, "--server-only"]
@@ -114,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let handle = pipe.fileHandleForReading
         var buffer = Data()
         var foundURL: String? = nil
-        let deadline = Date().addingTimeInterval(8.0)
+        let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             let chunk = handle.availableData
             if chunk.isEmpty { break }
@@ -131,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
 
         guard let urlStr = foundURL, let url = URL(string: urlStr) else {
-            showFatalAlert("本地后端启动超时，请确认本机 Python 3.11+ 可用。")
+            showFatalAlert("本地后端启动超时，请确认本机 Python 3.11+ 可用（已尝试: \(pyBin)）。")
             return
         }
         self.backendURL = url
@@ -158,11 +203,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         window.contentView?.addSubview(webView)
         webView.load(URLRequest(url: url))
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // Handle target="_blank" links cleanly by opening in default system browser (e.g. Offline Bundle Viewer URL)
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -198,9 +252,10 @@ let cliArgs = Array(CommandLine.arguments.dropFirst())
 if let first = cliArgs.first, first == "--self-test" || first == "--cli" || first.hasPrefix("-") {
     let resPath = Bundle.main.resourcePath ?? ((CommandLine.arguments[0] as NSString).deletingLastPathComponent + "/../Resources")
     let backendScript = (resPath as NSString).appendingPathComponent("backend_entry.py")
-    let envPy = ProcessInfo.processInfo.environment["NEXUS_MEMORY_PYTHON"] ?? ""
-    let candidates = [envPy, "__PYTHON_BIN__", "/opt/anaconda3/bin/python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
-    let pyBin = candidates.first { !$0.isEmpty && FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
+    guard let pyBin = findPython311Plus() else {
+        fputs("{\"error\":\"Python 3.11+ runtime not found; install Python 3.11+ or set NEXUS_MEMORY_PYTHON\"}\n", stderr)
+        exit(2)
+    }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: pyBin)
     p.arguments = [backendScript] + cliArgs

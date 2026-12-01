@@ -51,12 +51,17 @@ scripts/run_nexus.sh convert /path/to/chatgpt-export.zip \
 # 6. Verify bundle integrity, SHA-256 assets, and secret-redaction audit
 scripts/run_nexus.sh verify /tmp/destruction-era-3p-bundle
 
-# 7. Dry-run transactional apply -> explicit --apply -> rollback if needed
+# 7. Dry-run transactional apply -> explicit --apply -> rollback or post-verify backup cleanup
 scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle --target-root /path/to/Claude-3p --claude-dir /path/to/.claude
-scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle --target-root /path/to/Claude-3p --claude-dir /path/to/.claude --apply
-scripts/run_nexus.sh rollback /tmp/destruction-era-3p-bundle/.transactions/<tx-id>
+scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle --target-root /path/to/Claude-3p --claude-dir /path/to/.claude --apply --keep-backups 3
+scripts/run_nexus.sh rollback /tmp/destruction-era-3p-bundle/.transactions/<tx-id> --cleanup-backup
 
-# 8. Inspect bundle safely in hardened 127.0.0.1 offline viewer
+# 8. Inspect & clean up verified backups, old bundles, and expired sandboxes (dry-run by default)
+scripts/run_nexus.sh cleanup
+scripts/run_nexus.sh cleanup --tx-dir /tmp/destruction-era-3p-bundle/.transactions/<tx-id> --apply
+scripts/run_nexus.sh cleanup --prune --keep 3 --max-age-days 7 --max-mb 512 --apply
+
+# 9. Inspect bundle safely in hardened 127.0.0.1 offline viewer
 scripts/run_nexus.sh viewer /tmp/destruction-era-3p-bundle --port 8765
 ```
 
