@@ -10,38 +10,30 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip pytest playwright
-      - run: python -m playwright install chromium
-      - run: python -W error -m compileall -q src tests
-      - env:
-          PYTHONPATH: src
-        run: python -m pytest -q -p no:cacheprovider tests
-
-  build-macos:
-    needs: verify
+  macos:
+    name: Verify & Build macOS .app
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native Swift macOS Nexus Memory.app
+      - name: Install test dependencies
         run: |
+          python -m pip install --upgrade pip pytest playwright
+          python -m playwright install chromium
+      - name: Compile check & build native Swift macOS Nexus Memory.app
+        run: |
+          python -W error -m compileall -q src tests
           python packaging/macos/build_macos_app.py
           codesign --verify --deep --strict "dist/Nexus Memory.app"
           "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
+      - name: Run full macOS test suite (incl. built .app & Playwright GUI E2E)
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q -p no:cacheprovider tests
+      - name: Package macOS release artifact
+        run: |
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory.app" "release-assets/Nexus-Memory-macOS-arm64.zip"
           (cd release-assets && shasum -a 256 Nexus-Memory-macOS-arm64.zip > SHA256SUMS-macos.txt)
@@ -50,14 +42,24 @@ jobs:
           name: macos-bundle
           path: release-assets/*
 
-  build-windows:
-    needs: verify
+  windows:
+    name: Verify & Build Windows .exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip pytest playwright
+          python -m playwright install chromium
+      - name: Compile check & run full Windows test suite (incl. Playwright GUI E2E)
+        env:
+          PYTHONPATH: src
+        run: |
+          python -W error -m compileall -q src tests
+          python -m pytest -q -p no:cacheprovider tests
       - name: Build & smoke-test standalone Windows NexusMemory.exe
         shell: pwsh
         run: |
@@ -101,15 +103,25 @@ jobs:
           name: windows-bundle
           path: release-assets/*
 
-  build-deb:
-    needs: verify
+  linux:
+    name: Verify & Build Debian .deb + Agent Skill
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build & verify universal Debian/Ubuntu .deb package
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip pytest playwright
+          python -m playwright install chromium
+      - name: Compile check & run full Linux test suite (incl. Playwright GUI E2E)
+        env:
+          PYTHONPATH: src
+        run: |
+          python -W error -m compileall -q src tests
+          python -m pytest -q -p no:cacheprovider tests
+      - name: Build & verify universal Debian/Ubuntu .deb package + Agent Skill
         run: |
           python packaging/linux/build_deb.py
           mkdir -p release-assets
@@ -120,19 +132,8 @@ jobs:
           nexus-memory-desktop --self-test
           cp "$DEB" release-assets/
           (cd release-assets && sha256sum nexus-memory_*_all.deb > SHA256SUMS-linux.txt)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-deb-bundle
-          path: release-assets/*
 
-  build-skill:
-    needs: verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Package self-contained Cross-Harness Agent Skill
-        run: |
-          mkdir -p /tmp/skill-stage/nexus-memory release-assets
+          mkdir -p /tmp/skill-stage/nexus-memory
           cp -R skills/nexus-memory/* /tmp/skill-stage/nexus-memory/
           mkdir -p /tmp/skill-stage/nexus-memory/lib
           cp -R src/nexus_memory /tmp/skill-stage/nexus-memory/lib/nexus_memory
@@ -141,11 +142,11 @@ jobs:
           sha256sum release-assets/nexus-memory-skill.zip | sed 's|release-assets/||' > release-assets/SHA256SUMS-skill.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: skill-bundle
+          name: linux-and-skill-bundle
           path: release-assets/*
 
   publish:
-    needs: [build-macos, build-windows, build-deb, build-skill]
+    needs: [macos, windows, linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
