@@ -1725,8 +1725,8 @@ class NexusV1EndToEndTests(unittest.TestCase):
 
         matrix_id_map = {
             "codex": "codex-cli",
-            "continue": "continue-zed-kiro",
-            "zed": "continue-zed-kiro",
+            "continue": "continue",
+            "zed": "zed",
             "portable": "claude-code",
         }
         for s_id in [*bidirectional_harnesses, "chatgpt-export"]:

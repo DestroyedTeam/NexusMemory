@@ -193,6 +193,23 @@ def verify_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     return {"ok": len(errors) == 0, "bundle": str(root), "errors": errors, "checks": checks}
 
 
+def _target_skills_subdir(lane: str) -> Path:
+    if lane == "pi":
+        return Path("agent") / "skills"
+    return Path("skills")
+
+
+def _target_mcp_relpath(lane: str) -> tuple[str, Path, str]:
+    """Return `(bundle_rel, target_rel, op_kind)` for sanitized MCP template deployment."""
+    if lane == "codex":
+        return "resources/codex-mcp.sanitized.toml", Path("config.nexus-mcp.toml"), "mcp-codex-toml"
+    if lane in {"claude-desktop-3p-chat", "claude-desktop-3p-cowork", "claude-desktop-3p-code", "claude-desktop-3p-all"}:
+        return "resources/mcp.sanitized.json", Path("claude_desktop_config.json"), "mcp-json-merge"
+    if lane in {"claude-code", "gemini-cli"}:
+        return "resources/mcp.sanitized.json", Path("settings.json"), "mcp-json-merge"
+    return "resources/mcp.sanitized.json", Path("mcp.json"), "mcp-json-merge"
+
+
 def _plan_apply_operations(
     bundle_root: Path,
     manifest: dict[str, Any],
@@ -200,6 +217,8 @@ def _plan_apply_operations(
     target_root: Path,
     claude_dir: Path | None = None,
     include_skills: bool = False,
+    include_mcp: bool = False,
+    include_instructions: bool = False,
 ) -> list[tuple[Path, Path, str]]:
     """Return list of `(src_in_bundle, dst_in_target, kind)` operations cleanly validated."""
     ops: list[tuple[Path, Path, str]] = []
@@ -393,11 +412,34 @@ def _plan_apply_operations(
 
     if include_skills and (bundle_root / "resources" / "skills").is_dir():
         skills_src = bundle_root / "resources" / "skills"
-        skills_dst_root = ensure_within_root(target_root / "skills", target_root)
+        skills_dst_root = ensure_within_root(target_root / _target_skills_subdir(lane), target_root)
         for sf in sorted(skills_src.rglob("*")):
             if sf.is_file() and not sf.is_symlink():
                 rel_sf = sf.relative_to(skills_src)
                 ops.append((ensure_within_root(sf, skills_src), ensure_within_root(skills_dst_root / rel_sf, skills_dst_root), "skill-file"))
+
+    if include_mcp:
+        mcp_json_src = bundle_root / "resources" / "mcp.sanitized.json"
+        has_servers = False
+        if mcp_json_src.is_file():
+            try:
+                parsed_mcp = json.loads(mcp_json_src.read_text(encoding="utf-8-sig"))
+                has_servers = isinstance(parsed_mcp, dict) and bool(parsed_mcp.get("mcpServers"))
+            except (OSError, json.JSONDecodeError):
+                has_servers = False
+        if has_servers:
+            mcp_bundle_rel, mcp_target_rel, mcp_kind = _target_mcp_relpath(lane)
+            mcp_src = bundle_root / mcp_bundle_rel
+            if mcp_src.is_file():
+                ops.append((ensure_within_root(mcp_src, bundle_root), ensure_within_root(target_root / mcp_target_rel, target_root), mcp_kind))
+
+    if include_instructions and (bundle_root / "resources" / "instructions").is_dir():
+        inst_src = bundle_root / "resources" / "instructions"
+        inst_dst_root = ensure_within_root(target_root / "instructions", target_root)
+        for inf in sorted(inst_src.rglob("*")):
+            if inf.is_file() and not inf.is_symlink():
+                rel_inf = inf.relative_to(inst_src)
+                ops.append((ensure_within_root(inf, inst_src), ensure_within_root(inst_dst_root / rel_inf, inst_dst_root), "instruction-file"))
 
     return ops
 
@@ -474,6 +516,8 @@ def apply_bundle(
     apply: bool = False,
     on_collision: str = "refuse",  # refuse | skip | rename
     include_skills: bool = False,
+    include_mcp: bool = False,
+    include_instructions: bool = False,
     gate_config: GateConfig | None = None,
     allow_cloud_sync_path: str | Path | None = None,
     on_progress: Callable[[str, int, int, str], None] | None = None,
@@ -494,7 +538,15 @@ def apply_bundle(
         raise ValueError(f"refusing to apply invalid bundle: {bcheck['errors']}")
 
     manifest = json.loads((broot / "manifest.json").read_text(encoding="utf-8"))
-    ops = _plan_apply_operations(broot, manifest, target_root=troot, claude_dir=croot, include_skills=include_skills)
+    ops = _plan_apply_operations(
+        broot,
+        manifest,
+        target_root=troot,
+        claude_dir=croot,
+        include_skills=include_skills,
+        include_mcp=include_mcp,
+        include_instructions=include_instructions,
+    )
 
     # Check collisions deterministically before mutating anything
     resolved_ops: list[dict[str, Any]] = []
@@ -503,7 +555,23 @@ def apply_bundle(
         final_dst = dst
         action = "create"
         if dst.exists():
-            if kind in {
+            if kind == "mcp-json-merge":
+                action = "merge_existing"
+                try:
+                    cur_mcp_doc = json.loads(dst.read_text(encoding="utf-8-sig"))
+                    add_mcp_doc = json.loads(src.read_text(encoding="utf-8-sig"))
+                    cur_srvs = cur_mcp_doc.get("mcpServers") if isinstance(cur_mcp_doc, dict) and isinstance(cur_mcp_doc.get("mcpServers"), dict) else {}
+                    add_srvs = add_mcp_doc.get("mcpServers") if isinstance(add_mcp_doc, dict) and isinstance(add_mcp_doc.get("mcpServers"), dict) else {}
+                    overlap = sorted(set(cur_srvs.keys()) & set(add_srvs.keys()))
+                    if overlap:
+                        collisions.append(f"{dst} (mcpServers: {', '.join(overlap)})")
+                        if on_collision == "refuse":
+                            action = "collision_refused"
+                except (OSError, json.JSONDecodeError):
+                    collisions.append(f"{dst} (unreadable_json)")
+                    if on_collision == "refuse":
+                        action = "collision_refused"
+            elif kind in {
                 "codex-session-index-merge",
                 "continue-sessions-index-merge",
                 "gemini-projects-merge",
@@ -710,6 +778,30 @@ def apply_bundle(
                 dst.chmod(0o600)
             except OSError:
                 pass
+        elif op["action"] == "merge_existing" and op["kind"] == "mcp-json-merge":
+            raw_cur = json.loads(dst.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw_cur, dict):
+                raise ValueError(f"refusing to merge MCP config into non-object JSON file: {dst}")
+            add_obj = json.loads(src.read_text(encoding="utf-8-sig"))
+            cur_servers = dict(raw_cur.get("mcpServers") or {}) if isinstance(raw_cur.get("mcpServers"), dict) else {}
+            add_servers = add_obj.get("mcpServers") if isinstance(add_obj, dict) and isinstance(add_obj.get("mcpServers"), dict) else {}
+            for srv_name, srv_cfg in add_servers.items():
+                if srv_name in cur_servers:
+                    if on_collision == "refuse":
+                        raise FileExistsError(f"MCP server already exists in {dst.name}: {srv_name}")
+                    if on_collision == "skip":
+                        continue
+                    if on_collision == "rename":
+                        cand_name = f"{srv_name}-nexus"
+                        idx_r = 2
+                        while cand_name in cur_servers:
+                            cand_name = f"{srv_name}-nexus-{idx_r}"
+                            idx_r += 1
+                        cur_servers[cand_name] = srv_cfg
+                else:
+                    cur_servers[srv_name] = srv_cfg
+            raw_cur["mcpServers"] = cur_servers
+            atomic_write_json(dst, raw_cur, mode=0o600)
         elif op["action"] == "merge_existing" and op["kind"] == "gemini-projects-merge":
             try:
                 cur_obj = json.loads(dst.read_text(encoding="utf-8-sig"))

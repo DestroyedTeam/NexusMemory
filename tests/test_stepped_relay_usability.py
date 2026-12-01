@@ -16,6 +16,7 @@ with zero API keys, zero network/LLM calls, and zero mutations to user data.
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -263,18 +265,55 @@ def _verify_claude(root: Path, troot: Path, ws: Path, env: dict[str, str], manif
     if not shutil.which("claude"):
         return True, f"binary_not_installed(roles={len(roles)}, consec_dups=0)"
     sid = manifest["target_sessions"][0]["session_id"]
-    r = subprocess.run(
-        ["claude", "-p", "--resume", sid, "hi"],
-        env=env,
-        cwd=str(ws),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
+    captured: list[str] = []
+
+    class _Loopback400(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _reply(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                captured.append(self.rfile.read(ln).decode("utf-8", errors="replace"))
+            resp = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "offline loopback stop"}}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(resp)
+
+        do_POST = _reply
+        do_GET = _reply
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Loopback400)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cc_env = {
+            **env,
+            "ANTHROPIC_API_KEY": "sk-ant-offline-loopback",
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "DISABLE_TELEMETRY": "1",
+        }
+        r = subprocess.run(
+            ["claude", "--bare", "-p", "--resume", sid, "hi"],
+            env=cc_env,
+            cwd=str(ws),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
     comb = (r.stdout or "") + "\n" + (r.stderr or "")
-    found = "No conversation found" not in comb
-    return found, f"claude-live found={found} roles={len(roles)} consec_dups=0 sessions_dir={(troot / 'sessions').is_dir()}"
+    found = ("No conversation found" not in comb) and bool(captured) and ("SQLITE_BUSY_SNAPSHOT" in captured[0])
+    return found, f"claude-live found={found} wire_reqs={len(captured)} roles={len(roles)} consec_dups=0 sessions_dir={(troot / 'sessions').is_dir()}"
 
 
 def _verify_opencode(root: Path, troot: Path, ws: Path, env: dict[str, str], manifest: dict[str, Any], tx: dict[str, Any], *, anchors: tuple[str, ...] = ANCHORS) -> tuple[bool, str]:

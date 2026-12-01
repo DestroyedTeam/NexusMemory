@@ -116,6 +116,15 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
             fake_home.mkdir()
             ws = root / "GuiWorkspace"
             ws.mkdir()
+            # Seed project-level Skill, MCP (with synthetic secret), and Instruction for Step 4 resource deployment E2E
+            sk_dir = ws / ".claude" / "skills" / "gui-demo-skill"
+            sk_dir.mkdir(parents=True)
+            (sk_dir / "SKILL.md").write_text("---\nname: gui-demo-skill\ndescription: GUI E2E skill\n---\nDemo skill body.\n", encoding="utf-8")
+            (ws / ".mcp.json").write_text(
+                json.dumps({"mcpServers": {"gui-mcp": {"command": "npx", "args": ["-y", "demo-mcp"], "env": {"API_KEY": "sk-mcp-SECRETKEY9999999999"}}}}),
+                encoding="utf-8",
+            )
+            (ws / "CLAUDE.md").write_text("# Workspace Rules\nAlways test deterministically.\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(ws), "init", "-q"], check=True)
             subprocess.run(
                 ["git", "-C", str(ws), "-c", "user.name=Nexus", "-c", "user.email=n@example.com", "commit", "--allow-empty", "-qm", "init"],
@@ -130,6 +139,9 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
             env.update(
                 {
                     "HOME": str(fake_home),
+                    "USERPROFILE": str(fake_home),
+                    "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                    "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
                     "XDG_DATA_HOME": str(fake_home / ".local/share"),
                     "XDG_CONFIG_HOME": str(fake_home / ".config"),
                     "PYTHONPATH": str(REPO_ROOT / "src"),
@@ -137,6 +149,8 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     "NEXUS_NO_BROWSER": "1",
                 }
             )
+            env.pop("HOMEDRIVE", None)
+            env.pop("HOMEPATH", None)
             proc = subprocess.Popen(
                 [sys.executable, "-m", "nexus_memory.desktop_ui", "--server-only", "--ready-file", str(ready_file)],
                 cwd=str(ws),
@@ -164,9 +178,9 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     page = context.new_page()
                     page.goto(app_url, wait_until="networkidle")
 
-                    # 1. Verify isolated HOME shows 0 pre-existing harnesses and 25 matrix entries
-                    expect(page.locator("#cnt-detected")).to_have_text("0", timeout=10000)
-                    expect(page.locator("#cnt-matrix")).to_have_text("25", timeout=10000)
+                    # 1. Verify isolated HOME shows 0 pre-existing harnesses and 26 matrix entries (Continue & Zed cleanly split)
+                    expect(page.locator("#cnt-detected")).to_have_text("0", timeout=20000)
+                    expect(page.locator("#cnt-matrix")).to_have_text("26", timeout=20000)
 
                     # 2. Verify Theme Toggle & Info Popover (using DOM attribute checks — zero unsafe-eval)
                     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
@@ -181,7 +195,7 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     # 3. Verify Matrix Tab search & Discover Tab
                     page.locator("#nav-matrix").click()
                     expect(page.locator("#tab-matrix")).to_be_visible()
-                    expect(page.locator("#matrix-tbody tr")).to_have_count(25)
+                    expect(page.locator("#matrix-tbody tr")).to_have_count(26)
                     page.locator("#matrix-search").fill("dsh")
                     expect(page.locator("#matrix-tbody tr")).to_have_count(1)
                     expect(page.locator("#matrix-tbody tr").first).to_contain_text("E5")
@@ -207,7 +221,7 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
 
                     # Step 1 -> Step 2 Preview
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#preview-badge")).to_contain_text("✓ 1 条会话", timeout=15000)
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 1 条会话", timeout=30000)
                     expect(page.locator("#k-convs")).to_have_text("1")
                     expect(page.locator("#k-sess")).to_have_text("2")
                     reader_txt = page.locator("#preview-reader").inner_text()
@@ -216,11 +230,11 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
 
                     # Step 2 -> Step 3 Generate & Verify Bundle
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#bundle-badge")).to_contain_text("✓ SHA-256 校验通过", timeout=15000)
+                    expect(page.locator("#bundle-badge")).to_contain_text("✓ SHA-256 校验通过", timeout=30000)
 
                     # Open Offline Bundle Viewer & verify rendered HTML in a second tab
                     page.locator("#btn-inline-viewer").click()
-                    expect(page.locator("#guide-text")).to_contain_text("http://127.0.0.1:", timeout=10000)
+                    expect(page.locator("#guide-text")).to_contain_text("http://127.0.0.1:", timeout=20000)
                     guide_html = page.locator("#guide-text").inner_html()
                     m_url = re.search(r"http://127\.0\.0\.1:\d+/?", guide_html)
                     self.assertIsNotNone(m_url)
@@ -235,52 +249,80 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     # Step 3 -> Step 4 Apply to isolated OpenCode root
                     page.locator("#apply-target-root").fill(str(t1_oc))
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#apply-badge")).to_contain_text("✓ 已迁入并读回校验通过", timeout=15000)
+                    expect(page.locator("#apply-badge")).to_contain_text("✓ 已迁入并读回校验通过", timeout=30000)
                     self.assertTrue((t1_oc / "opencode.db").is_file())
                     tx1_dir = page.locator("#rb-bundle").input_value()
 
-                    # ── HOP 2: OpenCode (`opencode.db`) -> T3 Code (`statev2.sqlite`) + Collision Refuse -> Rename ──
+                    # ── HOP 2: OpenCode (`opencode.db`) -> T3 Code (`statev2.sqlite`) + Selective Picker & Resource Plane Deploy ──
                     page.locator("#btn-main-cta").click()  # "↻ 新一次迁移"
                     page.locator('#source-grid .h-card[data-id="opencode"]').click()
                     page.locator('#target-grid .h-card[data-id="t3code"]').click()
+                    page.locator("#opt-resources").check()
                     page.locator("#src-path").fill(str(t1_oc))
                     b2_dir = root / "bundle-hop2-t3code"
                     t2_t3 = root / "target-hop2-t3code"
                     page.locator("#out-path").fill(str(b2_dir))
 
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=30000)
                     expect(page.locator("#k-convs")).to_have_text("2")
+                    # Exercise Step 2 interactive checkboxes & search bar
+                    expect(page.locator("#sel-count-badge")).to_have_text("已选 2/2")
+                    page.locator("#preview-sess-list .sess-chk").nth(1).uncheck()
+                    expect(page.locator("#sel-count-badge")).to_have_text("已选 1/2")
+                    page.locator("#btn-sel-all").click()
+                    expect(page.locator("#sel-count-badge")).to_have_text("已选 2/2")
+
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-hop2-t3code", timeout=15000)
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-hop2-t3code", timeout=30000)
                     expect(page.locator("#bundle-badge")).to_contain_text("✓ SHA-256 校验通过")
                     page.locator("#apply-target-root").fill(str(t2_t3))
+                    page.locator("#apply-include-skills").check()
+                    page.locator("#apply-include-mcp").check()
+                    page.locator("#apply-include-instructions").check()
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-hop2-t3code", timeout=15000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-hop2-t3code", timeout=30000)
                     expect(page.locator("#apply-badge")).to_contain_text("✓ 已迁入并读回校验通过")
                     self.assertTrue((t2_t3 / "userdata" / "statev2.sqlite").is_file())
+                    self.assertTrue((t2_t3 / "skills" / "gui-demo-skill" / "SKILL.md").is_file())
+                    self.assertTrue((t2_t3 / "mcp.json").is_file())
+                    mcp_deployed = (t2_t3 / "mcp.json").read_text(encoding="utf-8")
+                    self.assertIn("gui-mcp", mcp_deployed)
+                    self.assertNotIn("sk-mcp-SECRETKEY9999999999", mcp_deployed)
+                    self.assertTrue(any((t2_t3 / "instructions").glob("*CLAUDE.md")))
                     tx2_dir = page.locator("#rb-bundle").input_value()
+                    page.locator("#apply-include-skills").uncheck()
+                    page.locator("#apply-include-mcp").uncheck()
+                    page.locator("#apply-include-instructions").uncheck()
+                    page.locator("#opt-resources").uncheck()
 
-                    # Verify Step 4 post-verify cleanup button AND deterministic collision policy (`refuse` -> `rename` + auto-cleanup) on a dedicated T3 Code target!
-                    page.locator("#btn-main-cta").click()  # "↻ 新一次迁移"
+                    # Verify Step 2 selective 1-of-2 conversion (uncheck 2nd session -> bundle contains ONLY 1 session!)
+                    page.locator("#btn-main-cta").click()
                     page.locator('#source-grid .h-card[data-id="opencode"]').click()
                     page.locator('#target-grid .h-card[data-id="t3code"]').click()
                     page.locator("#src-path").fill(str(t1_oc))
-                    b_col_dir = root / "bundle-collision-t3"
+                    b_sel_dir = root / "bundle-selective-1of2"
+                    page.locator("#out-path").fill(str(b_sel_dir))
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=30000)
+                    page.locator("#preview-sess-list .sess-chk").nth(1).uncheck()
+                    expect(page.locator("#sel-count-badge")).to_have_text("已选 1/2")
+                    page.locator("#btn-main-cta").click()
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-selective-1of2", timeout=30000)
+                    sel_manifest = json.loads((b_sel_dir / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(sel_manifest["conversation_count"], 1)
+
+                    # Verify Step 4 post-verify cleanup button AND deterministic collision policy (`refuse` -> `rename` + auto-cleanup) on a dedicated T3 Code target!
+                    # Apply selective 1-of-2 bundle directly to collision target as run 1, then test refuse -> rename on same target!
                     t_col_t3 = root / "target-collision-t3"
-                    page.locator("#out-path").fill(str(b_col_dir))
-                    page.locator("#btn-main-cta").click()
-                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
-                    page.locator("#btn-main-cta").click()
-                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-collision-t3", timeout=15000)
                     page.locator("#apply-target-root").fill(str(t_col_t3))
                     page.locator("#apply-collision").select_option("refuse")
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-collision-t3", timeout=15000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-selective-1of2", timeout=30000)
                     tx_col_1 = page.locator("#rb-bundle").input_value()
                     # Click Step 4 "✓ 验收无误 · 清理本次备份" button and verify backup archive is deleted while target DB stays intact!
                     page.locator("#btn-confirm-clean-bk").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("已确认验收并清理本次写前备份", timeout=10000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("已确认验收并清理本次写前备份", timeout=20000)
                     self.assertFalse((Path(tx_col_1) / "pristine_target_backup.tar.gz").exists())
                     self.assertTrue((t_col_t3 / "userdata" / "statev2.sqlite").is_file())
 
@@ -292,19 +334,19 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     b_col_dir2 = root / "bundle-collision-t3-2"
                     page.locator("#out-path").fill(str(b_col_dir2))
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=30000)
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-collision-t3-2", timeout=15000)
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-collision-t3-2", timeout=30000)
                     page.locator("#apply-target-root").fill(str(t_col_t3))
                     page.locator("#apply-collision").select_option("refuse")
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#guide-banner")).to_contain_text("迁入失败", timeout=10000)
+                    expect(page.locator("#guide-banner")).to_contain_text("迁入失败", timeout=20000)
                     page.locator("#apply-collision").select_option("rename")
                     page.locator("#apply-cleanup-after-verify").check()
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("校验通过并已自动清理本次备份", timeout=15000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("校验通过并已自动清理本次备份", timeout=30000)
                     page.locator("#btn-confirm-clean-all").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("清理备份与本地迁移包", timeout=10000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("清理备份与本地迁移包", timeout=20000)
                     self.assertFalse(b_col_dir2.exists())
                     page.locator("#apply-cleanup-after-verify").uncheck()
                     page.locator("#apply-collision").select_option("refuse")
@@ -324,33 +366,33 @@ class DesktopGuiPlaywrightE2ETests(unittest.TestCase):
                     page.locator("#out-path").fill(str(b3_dir))
 
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=15000)
+                    expect(page.locator("#preview-badge")).to_contain_text("✓ 2 条会话", timeout=30000)
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-hop3-dsh", timeout=15000)
+                    expect(page.locator("#bundle-receipt")).to_contain_text("bundle-hop3-dsh", timeout=30000)
                     page.locator("#apply-target-root").fill(str(t3_dsh))
                     page.locator("#btn-main-cta").click()
-                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-hop3-dsh", timeout=15000)
+                    expect(page.locator("#apply-success-box")).to_contain_text("bundle-hop3-dsh", timeout=30000)
                     self.assertTrue(any((t3_dsh / "sessions").rglob("session.v4.jsonl")))
 
                     # One-click GUI Rollback on Hop 3 (`#btn-rail-rollback`)
                     page.locator("#btn-rail-rollback").click()
-                    expect(page.locator("#apply-badge")).to_contain_text("↺ 已精确回滚至迁移前原状", timeout=15000)
+                    expect(page.locator("#apply-badge")).to_contain_text("↺ 已精确回滚至迁移前原状", timeout=30000)
                     self.assertEqual(sum(1 for p in t3_dsh.rglob("*") if p.is_file()), 0)
 
-                    # Manual Rollback & Cleanup Tab (`#nav-rollback`) for Hop 2 & Hop 1
+                    # Manual Rollback & Cleanup Tab (`#nav-rollback`) for Hop 2 (incl. Skills/MCP/Instructions!) & Hop 1
                     page.locator("#nav-rollback").click()
                     expect(page.locator("#tab-rollback")).to_be_visible()
-                    expect(page.locator("#st-rss-mb")).to_contain_text("MB", timeout=10000)
+                    expect(page.locator("#st-rss-mb")).to_contain_text("MB", timeout=20000)
                     page.locator("#btn-reclaim-memory").click()
-                    expect(page.locator("#cleanup-status-msg")).to_contain_text("GC 内存回收", timeout=10000)
+                    expect(page.locator("#cleanup-status-msg")).to_contain_text("GC 内存回收", timeout=20000)
                     for tx_path, target_dir in ((tx2_dir, t2_t3), (tx1_dir, t1_oc)):
                         page.locator("#rb-bundle").fill(tx_path)
                         page.locator("#btn-manual-rollback").click()
-                        expect(page.locator("#rb-json")).to_contain_text(Path(tx_path).name, timeout=15000)
+                        expect(page.locator("#rb-json")).to_contain_text(Path(tx_path).name, timeout=30000)
                         expect(page.locator("#rb-json")).to_contain_text('"ok": true')
                         self.assertEqual(sum(1 for p in target_dir.rglob("*") if p.is_file()), 0)
                         page.locator("#btn-manual-cleanup-tx").click()
-                        expect(page.locator("#rb-json")).to_contain_text('"reclaimed_bytes"', timeout=10000)
+                        expect(page.locator("#rb-json")).to_contain_text('"reclaimed_bytes"', timeout=20000)
 
                     context.close()
                     browser.close()

@@ -29,8 +29,9 @@ scripts/run_nexus.sh discover --project /path/to/workspace
 # 2. Check deterministic capability & fidelity matrix for a route
 scripts/run_nexus.sh matrix --from chatgpt-export --to claude-code
 
-# 3. Inspect source export (filter by project e.g. "Destruction Era")
-scripts/run_nexus.sh inspect /path/to/chatgpt-export.zip --project "Destruction Era"
+# 3. Inspect source export (filter by project, section, keyword query, or repeatable --session-id)
+scripts/run_nexus.sh inspect /path/to/chatgpt-export.zip --project "Destruction Era" --query "SQLite"
+scripts/run_nexus.sh inspect ~/.codex --from codex --session-id abc123 --session-id def456
 
 # 4. Preview conversion (no files written)
 scripts/run_nexus.sh convert /path/to/chatgpt-export.zip \
@@ -51,9 +52,11 @@ scripts/run_nexus.sh convert /path/to/chatgpt-export.zip \
 # 6. Verify bundle integrity, SHA-256 assets, and secret-redaction audit
 scripts/run_nexus.sh verify /tmp/destruction-era-3p-bundle
 
-# 7. Dry-run transactional apply -> explicit --apply -> rollback or post-verify backup cleanup
+# 7. Dry-run transactional apply -> explicit --apply (with collision policy & optional Skills/MCP/Instructions deploy) -> rollback or post-verify cleanup
 scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle --target-root /path/to/Claude-3p --claude-dir /path/to/.claude
-scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle --target-root /path/to/Claude-3p --claude-dir /path/to/.claude --apply --keep-backups 3
+scripts/run_nexus.sh apply /tmp/destruction-era-3p-bundle \
+  --target-root /path/to/Claude-3p --claude-dir /path/to/.claude \
+  --on-collision refuse --include-resources --keep-backups 3 --apply
 scripts/run_nexus.sh rollback /tmp/destruction-era-3p-bundle/.transactions/<tx-id> --cleanup-backup
 
 # 8. Inspect & clean up verified backups, old bundles, and expired sandboxes (dry-run by default)
@@ -65,11 +68,13 @@ scripts/run_nexus.sh cleanup --prune --keep 3 --max-age-days 7 --max-mb 512 --ap
 scripts/run_nexus.sh viewer /tmp/destruction-era-3p-bundle --port 8765
 ```
 
-## Supported Targets (`--to`)
+## Supported Targets (`--to`) & Honest Boundaries
 
 - `claude-code`: Local / self-hosted Claude Code CLI (`~/.claude/projects/<encoded-cwd>`)
 - `claude-desktop-3p-chat`: Claude Desktop 3P Chat lane
 - `claude-desktop-3p-cowork`: Claude Desktop 3P Cowork lane
 - `claude-desktop-3p-code`: Claude Desktop 3P Code lane (dual-key staged index + transcript)
 - `claude-desktop-3p-all`: Stage all three Claude Desktop 3P lanes separately in one bundle
-- `codex`, `antigravity`, `cursor`, `windsurf`, `opencode`, `pi` (native multi-branch DAG), `dsh` (V4), `gemini-cli`, `cline-roo`, `goose`, `continue`, `zed`, `aider`, `workbuddy`, `t3code`, `kiro`, `amp`, `trae`, `warp-oz`, `portable` (lossless canonical v2 archive)
+- `codex`, `antigravity`, `cursor`, `opencode`, `pi` (native multi-branch DAG), `dsh` (V4), `gemini-cli`, `cline-roo`, `goose`, `continue`, `zed`, `aider`, `workbuddy`, `t3code`, `kiro`, `amp`, `trae`, `portable` (lossless canonical v2 archive)
+- `warp-oz`: Reads local `warp.sqlite` (`ai_queries`/metadata, token-redacted) and writes local portable `~/.warp/sessions/*.json` archives only (Warp cloud `agent_conversations` are server-hosted `server_conversation_token` pointers, not replayable in Warp cloud)
+- `windsurf`: Legacy/best-effort support only (rebranded into Devin Desktop)

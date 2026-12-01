@@ -351,9 +351,9 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         notes="E4 verified on real `aider 0.86.2 --restore-chat-history`: reads & writes `.aider.chat.history[.sid].md` markdown turns with multi-line `#### ` prompt fidelity, CLI startup banner / `--api-key` scrubbing, and unique multi-branch source IDs.",
     ),
     HarnessDescriptor(
-        id="continue-zed-kiro",
-        display_name="Continue / Zed (Z Code / ACP)",
-        family="IDE-Ecosystem",
+        id="continue",
+        display_name="Continue IDE / CLI",
+        family="Continue",
         surface="ide-extension",
         evidence_level="E4",
         read_supported=True,
@@ -367,7 +367,26 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="E4 verified with real `cn 1.5.47 ls --json` & `Zed 1.30.2`: reads/writes Continue `sessions/sessions.json` + `<id>.json` and Zed `threads/threads.db` (`json`/`zstd`) + JSON.",
+        notes="E4 verified with real `cn 1.5.47 ls --json` across 14-hop CLI relay: reads & writes `sessions/sessions.json` + `<id>.json` + sanitized `mcp.json`.",
+    ),
+    HarnessDescriptor(
+        id="zed",
+        display_name="Zed / Z Code (ACP)",
+        family="Zed",
+        surface="ide-extension",
+        evidence_level="E4",
+        read_supported=True,
+        write_supported=True,
+        native_branch_dag=False,
+        native_projects=True,
+        native_sections=False,
+        native_tool_events=True,
+        native_attachments=False,
+        native_skills=True,
+        native_mcp=True,
+        skill_deploy_mode="copy",
+        api_key_gateway_compatible=True,
+        notes="E4 verified on `Zed 1.30.2` schema (`threads/threads.db` `json`/`zstd` + SQLite integrity & FK checks) + sanitized `mcp.json` + skills.",
     ),
     HarnessDescriptor(
         id="workbuddy",
@@ -486,12 +505,17 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
 )
 
 HARNESS_BY_ID: dict[str, HarnessDescriptor] = {h.id: h for h in HARNESS_CATALOG}
+HARNESS_ALIASES: dict[str, str] = {
+    "continue-zed-kiro": "continue",
+}
 
 
 def evaluate_pair(source_id: str, target_id: str) -> dict[str, Any]:
     """Deterministically compute per-object transfer fidelity for any `(source, target)` pair."""
-    src = HARNESS_BY_ID.get(source_id)
-    dst = HARNESS_BY_ID.get(target_id)
+    src_key = HARNESS_ALIASES.get(source_id, source_id)
+    dst_key = HARNESS_ALIASES.get(target_id, target_id)
+    src = HARNESS_BY_ID.get(src_key)
+    dst = HARNESS_BY_ID.get(dst_key)
     if src is None:
         raise ValueError(f"unknown source harness: {source_id}")
     if dst is None:
