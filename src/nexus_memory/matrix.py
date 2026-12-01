@@ -46,7 +46,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="E5 verified on real Codex 0.154.0: streams .jsonl/.jsonl.zst, joins state_5.sqlite (projects, project_roots, thread_sections e.g. Destruction Era, thread_spawn_edges) + thread_history_1.sqlite fallback; writer verified with live `codex exec resume` (paired call_ids, JSON-string args, session_index.jsonl merge).",
+        notes="E5 verified on real Codex 0.172.0: streams .jsonl/.jsonl.zst, joins state_5.sqlite + thread_history_1.sqlite; writer emits native task_started + item_completed (UserMessage/AgentMessage) + task_complete + paired function_call/output, verified with live `codex migrate-rollouts --apply` (populated title, first_user_message, thread_turns & thread_items).",
     ),
     HarnessDescriptor(
         id="codex-app",
@@ -84,7 +84,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="Primary Lane 4 (E5 verified): live `claude 2.1.172 --resume` verified on real migrated Codex (Destruction Era) & Antigravity sessions with strict alternating-role coalescing (zero Invalid Params).",
+        notes="Primary Lane 4 (E5 verified): live `claude 2.1.332 -p --resume` verified across multi-hop relays with strict alternating-role coalescing & `~/.claude/sessions/` coexistence auto-detection.",
     ),
     HarnessDescriptor(
         id="claude-desktop-3p-chat",
@@ -348,7 +348,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_skills=False,
         native_mcp=False,
         api_key_gateway_compatible=True,
-        notes="E4 verified on real `aider 0.86.2 --restore-chat-history`: reads & writes `.aider.chat.history[.sid].md` markdown turns with unique multi-branch source IDs.",
+        notes="E4 verified on real `aider 0.86.2 --restore-chat-history`: reads & writes `.aider.chat.history[.sid].md` markdown turns with multi-line `#### ` prompt fidelity, CLI startup banner / `--api-key` scrubbing, and unique multi-branch source IDs.",
     ),
     HarnessDescriptor(
         id="continue-zed-kiro",
@@ -386,7 +386,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="E5 verified on real ~/.workbuddy (`workbuddy.db` + `projects/<encoded-cwd>/<id>.jsonl` with `<user_query>` unwrapping, paired tools & workspaces merge) + skills + MCP.",
+        notes="E5 verified on real WorkBuddy 5.11.3 (`workbuddy.db` 42-col `sessions` + `workspaces` + `projects/<encoded-cwd>/<id>.jsonl` with `<user_query>` unwrapping & paired tools) + skills + MCP.",
     ),
     HarnessDescriptor(
         id="t3code",
@@ -405,7 +405,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="E5 verified with live `t3 doctor` + `t3 serve`: native batch-merge & read on `~/.t3/userdata/statev2.sqlite` (`projection_projects`, `orchestration_v2_projection_*`, `orchestration_events`, `tags`, and subagent `lineage`).",
+        notes="E5 verified with live `t3 v0.1.13` (`t3 serve` HTTP 200, 69/69 tables & 119/119 migrations): native batch-merge & read on `~/.t3/userdata/statev2.sqlite` (`projection_projects`, `orchestration_v2_projection_*`, `orchestration_events`, `tags`, and subagent `lineage`).",
     ),
     HarnessDescriptor(
         id="kiro",
@@ -481,7 +481,7 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
-        notes="Read real Warp `warp.sqlite` (`agent_conversations` + `ai_queries`, token-redacted) & `~/.warp/sessions/*.json`; write Warp/Oz block sessions + `.mcp.json`.",
+        notes="Honest boundary (Warp 0.2026.11): Warp.app `warp.sqlite` `agent_conversations` stores cloud `server_conversation_token` pointers (server-hosted). Nexus reads local `ai_queries`/metadata (token-redacted) and writes portable `~/.warp/sessions/*.json` local archives + `.mcp.json` (not resumable in Warp cloud).",
     ),
 )
 

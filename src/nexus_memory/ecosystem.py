@@ -2421,17 +2421,56 @@ def parse_aider_history(path: str | Path) -> ConversationGraph:
     p = Path(path).expanduser()
     text = p.read_text(encoding="utf-8-sig")
     raw_items: list[dict[str, Any]] = []
-    blocks = re.split(r"(?m)^####\s+", text)
-    for idx, blk in enumerate(blocks[1:], 1):
-        lines = blk.splitlines()
-        if not lines:
+    state = "banner"  # "banner" | "user" | "assistant"
+    user_lines: list[str] = []
+    asst_lines: list[str] = []
+    turn_idx = 0
+
+    def _flush_turn() -> None:
+        nonlocal turn_idx, user_lines, asst_lines
+        u_txt = "\n".join(user_lines).strip()
+        a_txt = "\n".join(asst_lines).strip()
+        if u_txt or a_txt:
+            turn_idx += 1
+            if u_txt:
+                raw_items.append({"node_id": f"aider-u-{turn_idx}", "role": "user", "text": u_txt, "raw_record": {"turn": turn_idx, "role": "user"}})
+            if a_txt:
+                raw_items.append({"node_id": f"aider-a-{turn_idx}", "role": "assistant", "text": a_txt, "raw_record": {"turn": turn_idx, "role": "assistant"}})
+        user_lines = []
+        asst_lines = []
+
+    for line in text.splitlines():
+        if re.match(r"^#\s+aider chat started at\b", line):
+            _flush_turn()
+            state = "banner"
             continue
-        user_line = lines[0].strip()
-        asst_body = "\n".join(lines[1:]).strip()
-        if user_line:
-            raw_items.append({"node_id": f"aider-u-{idx}", "role": "user", "text": user_line, "raw_record": {"turn": idx, "role": "user"}})
-        if asst_body:
-            raw_items.append({"node_id": f"aider-a-{idx}", "role": "assistant", "text": asst_body, "raw_record": {"turn": idx, "role": "assistant"}})
+        if line.startswith("#### "):
+            if state != "user":
+                _flush_turn()
+                state = "user"
+            user_lines.append(line[5:])
+            continue
+        if line == "####":
+            if state != "user":
+                _flush_turn()
+                state = "user"
+            user_lines.append("")
+            continue
+        if state == "banner":
+            # Skip Aider CLI startup headers (`# ...`) and CLI status/argv notices (`> ...`)
+            # so re-opening `.aider.chat.history.md` with `aider --restore-chat-history`
+            # never bloats the last assistant turn or leaks CLI flags (`--api-key`).
+            continue
+        if state == "user":
+            if not line.strip():
+                state = "assistant"
+                continue
+            state = "assistant"
+            asst_lines.append(line)
+            continue
+        asst_lines.append(line)
+    _flush_turn()
+
     nodes, roots, active = _chain_linear(raw_items)
     base_dir_id = p.parent.name or p.stem
     suffix = ""
@@ -2469,9 +2508,8 @@ def build_aider_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[
         for t in turns:
             body = "\n\n".join(t["texts"])
             if t["role"] == "user":
-                md_lines.append(f"#### {body.splitlines()[0]}")
-                if len(body.splitlines()) > 1:
-                    md_lines.extend(body.splitlines()[1:])
+                for uline in (body.splitlines() or [""]):
+                    md_lines.append(f"#### {uline}" if uline else "####")
             else:
                 md_lines.append(body)
             md_lines.append("")
@@ -2856,6 +2894,7 @@ def load_any_source(
             db = p / "User" / "globalStorage" / "state.vscdb"
             if db.is_file():
                 return parse_cursor_vscdb(db), {}
+            return [], {}
         return parse_cursor_vscdb(p), {}
     if fmt == "dsh":
         return parse_dsh_directory(p), {}
@@ -2969,7 +3008,9 @@ def load_any_source(
                             return parse_kiro_home(p, limit=limit), {}
                 except (OSError, json.JSONDecodeError):
                     pass
-            return parse_codex_home(p, section_filter=section_filter, project_filter=project_filter, limit=limit), {}
+            has_codex_rollouts = any((p / "sessions").rglob("*.jsonl")) or any((p / "sessions").rglob("*.jsonl.zst"))
+            if has_codex_rollouts or not (p / "projects").is_dir():
+                return parse_codex_home(p, section_filter=section_filter, project_filter=project_filter, limit=limit), {}
         if (p / "projects").is_dir():
             # Distinguish WorkBuddy `projects/*/*.jsonl` (`session-meta`) from Claude Code `projects/*/*.jsonl`
             sample_pj = next((f for f in sorted((p / "projects").rglob("*.jsonl")) if f.is_file()), None)

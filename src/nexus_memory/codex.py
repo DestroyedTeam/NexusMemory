@@ -36,7 +36,7 @@ from typing import Any
 
 from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
 
-CODEX_TARGET_CLI_VERSION = "0.154.0"
+CODEX_TARGET_CLI_VERSION = "0.172.0"
 
 
 def _iter_rollout_lines(path: Path) -> Iterator[tuple[int, str]]:
@@ -162,6 +162,21 @@ def parse_rollout(
             unmapped_types[label] = unmapped_types.get(label, 0) + 1
             continue
 
+        text = content_text(content)
+        # Deduplicate mirrored `event_msg` (`user_message`/`agent_message`) vs `response_item:message`
+        # emitted back-to-back in legacy Codex rollouts so turns are never doubled.
+        if nodes and role in {"user", "assistant"}:
+            prev = nodes[-1]
+            prev_rec_type = prev.raw_record.get("type") if isinstance(prev.raw_record, dict) else None
+            if (
+                prev.role == role
+                and prev.text.strip()
+                and prev.text.strip() == text.strip()
+                and prev_rec_type in {"event_msg", "response_item"}
+                and prev_rec_type != record_type
+            ):
+                continue
+
         node_id = _string(record.get("uuid"), payload.get("id"), payload.get("call_id"), record.get("id")) or str(
             record_index
         )
@@ -169,7 +184,6 @@ def parse_rollout(
             node_id = f"{node_id}-{record_index}"
         existing_ids.add(node_id)
 
-        text = content_text(content)
         node_links = extract_links(text)
         for u in node_links:
             if u not in seen_links:
@@ -744,6 +758,7 @@ def build_codex_rollouts(
             title = f"{title} [branch {branch_index}]"
 
         # Pre-compute matched tool call IDs so we NEVER emit an unpaired function_call or function_call_output!
+        # Supports both standalone `tool_call`/`tool_result` nodes and Anthropic-style `tool_use` / `tool_result` blocks.
         call_ids_seen: set[str] = set()
         output_ids_seen: set[str] = set()
         for node in path:
@@ -751,10 +766,23 @@ def build_codex_rollouts(
                 cid = str(node.content.get("call_id") or node.content.get("id") or "")
                 if cid:
                     call_ids_seen.add(cid)
-            elif node.role == "tool_result" and isinstance(node.content, dict):
-                cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
-                if cid:
-                    output_ids_seen.add(cid)
+            elif node.role in {"tool_result", "tool"}:
+                if isinstance(node.content, dict):
+                    cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
+                    if cid:
+                        output_ids_seen.add(cid)
+                elif isinstance(node.content, list):
+                    for blk in node.content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
+                            if cid:
+                                output_ids_seen.add(cid)
+            if isinstance(node.content, list):
+                for blk in node.content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        cid = str(blk.get("id") or blk.get("call_id") or "")
+                        if cid:
+                            call_ids_seen.add(cid)
         paired_call_ids = call_ids_seen & output_ids_seen
 
         meta_payload: dict[str, Any] = {
@@ -776,23 +804,147 @@ def build_codex_rollouts(
         ]
         source_node_ids: list[str] = []
         dropped_unpaired_tools = 0
+        active_turn_id: str | None = None
+        last_agent_message: str | None = None
+        last_ts = now_iso
+
+        def _parse_epoch_sec(ts_str: str) -> int:
+            try:
+                return int(datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                return int(now_dt.timestamp())
+
+        def _open_turn(ts_str: str) -> str:
+            nonlocal active_turn_id, last_agent_message
+            tid_turn = str(uuid.uuid4())
+            active_turn_id = tid_turn
+            last_agent_message = None
+            records.append(
+                {
+                    "timestamp": ts_str,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_started",
+                        "turn_id": tid_turn,
+                        "root_turn_id": tid_turn,
+                        "started_at": _parse_epoch_sec(ts_str),
+                        "collaboration_mode_kind": "default",
+                    },
+                }
+            )
+            return tid_turn
+
+        def _close_turn(ts_str: str) -> None:
+            nonlocal active_turn_id, last_agent_message
+            if active_turn_id is None:
+                return
+            records.append(
+                {
+                    "timestamp": ts_str,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": active_turn_id,
+                        "root_turn_id": active_turn_id,
+                        "last_agent_message": last_agent_message,
+                    },
+                }
+            )
+            active_turn_id = None
+            last_agent_message = None
 
         for node in path:
             ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
-            if node.role in {"user", "assistant"} and node.text.strip():
-                content_type = "input_text" if node.role == "user" else "output_text"
+            last_ts = ts
+            if node.role == "user" and node.text.strip():
+                _close_turn(ts)
+                turn_id = _open_turn(ts)
                 records.append(
                     {
                         "timestamp": ts,
                         "type": "response_item",
                         "payload": {
                             "type": "message",
-                            "role": node.role,
-                            "content": [{"type": content_type, "text": node.text}],
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": node.text}],
+                        },
+                    }
+                )
+                records.append(
+                    {
+                        "timestamp": ts,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "thread_id": thread_id,
+                            "turn_id": turn_id,
+                            "item": {
+                                "type": "UserMessage",
+                                "id": str(uuid.uuid4()),
+                                "content": [{"type": "text", "text": node.text, "text_elements": []}],
+                            },
                         },
                     }
                 )
                 source_node_ids.append(node.node_id)
+            elif node.role == "assistant":
+                if node.text.strip():
+                    if active_turn_id is None:
+                        _open_turn(ts)
+                    assert active_turn_id is not None
+                    records.append(
+                        {
+                            "timestamp": ts,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "item_completed",
+                                "thread_id": thread_id,
+                                "turn_id": active_turn_id,
+                                "item": {
+                                    "type": "AgentMessage",
+                                    "id": f"msg_{uuid.uuid4().hex[:16]}",
+                                    "content": [{"type": "Text", "text": node.text}],
+                                    "phase": "final_answer",
+                                },
+                            },
+                        }
+                    )
+                    records.append(
+                        {
+                            "timestamp": ts,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": node.text}],
+                            },
+                        }
+                    )
+                    last_agent_message = node.text
+                    source_node_ids.append(node.node_id)
+                if isinstance(node.content, list):
+                    for blk in node.content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            cid = str(blk.get("id") or blk.get("call_id") or "")
+                            if cid and cid in paired_call_ids:
+                                raw_args = blk.get("input", blk.get("arguments", {}))
+                                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                                records.append(
+                                    {
+                                        "timestamp": ts,
+                                        "type": "response_item",
+                                        "payload": {
+                                            "type": "function_call",
+                                            "name": str(blk.get("name") or "tool"),
+                                            "arguments": args_str,
+                                            "call_id": cid,
+                                        },
+                                    }
+                                )
+                                if node.node_id not in source_node_ids:
+                                    source_node_ids.append(node.node_id)
+                            else:
+                                dropped_unpaired_tools += 1
             elif node.role == "tool_call" and isinstance(node.content, dict):
                 cid = str(node.content.get("call_id") or node.content.get("id") or "")
                 if cid and cid in paired_call_ids:
@@ -813,25 +965,51 @@ def build_codex_rollouts(
                     source_node_ids.append(node.node_id)
                 else:
                     dropped_unpaired_tools += 1
-            elif node.role == "tool_result" and isinstance(node.content, dict):
-                cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
-                if cid and cid in paired_call_ids:
-                    out_val = node.content.get("output", node.content.get("content", node.text))
-                    out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                    records.append(
-                        {
-                            "timestamp": ts,
-                            "type": "response_item",
-                            "payload": {
-                                "type": "function_call_output",
-                                "call_id": cid,
-                                "output": out_str,
-                            },
-                        }
-                    )
-                    source_node_ids.append(node.node_id)
-                else:
+            elif node.role in {"tool_result", "tool"}:
+                emitted_any = False
+                if isinstance(node.content, dict):
+                    cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
+                    if cid and cid in paired_call_ids:
+                        out_val = node.content.get("output", node.content.get("content", node.text))
+                        out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+                        records.append(
+                            {
+                                "timestamp": ts,
+                                "type": "response_item",
+                                "payload": {
+                                    "type": "function_call_output",
+                                    "call_id": cid,
+                                    "output": out_str,
+                                },
+                            }
+                        )
+                        source_node_ids.append(node.node_id)
+                        emitted_any = True
+                elif isinstance(node.content, list):
+                    for blk in node.content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
+                            if cid and cid in paired_call_ids:
+                                out_val = blk.get("content", blk.get("output", node.text))
+                                out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+                                records.append(
+                                    {
+                                        "timestamp": ts,
+                                        "type": "response_item",
+                                        "payload": {
+                                            "type": "function_call_output",
+                                            "call_id": cid,
+                                            "output": out_str,
+                                        },
+                                    }
+                                )
+                                emitted_any = True
+                    if emitted_any:
+                        source_node_ids.append(node.node_id)
+                if not emitted_any:
                     dropped_unpaired_tools += 1
+
+        _close_turn(last_ts)
 
         if dropped_unpaired_tools:
             losses.append(

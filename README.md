@@ -12,28 +12,28 @@ Run `nexus-memory matrix` for the machine-readable matrix (`E1` Docs → `E2` Sc
 
 | Harness / Lane | Surface | Evidence | Read | Write | Bidirectional? | Key Notes |
 |---|---|---:|:---:|:---:|:---:|---|
-| **OpenAI Codex CLI / App** (`codex-cli`) | `cli` / `desktop` | **E5** | Yes | Yes | **Yes** | Streams `.jsonl`/`.jsonl.zst`, joins `state_5.sqlite` (`projects`, `project_roots`, `thread_sections`, `thread_spawn_edges`) + `thread_history_1.sqlite`; live `codex 0.154.0 exec resume` verified |
-| **Claude Code CLI** (`claude-code`) | `cli` | **E5** | Yes | Yes | **Yes** | Local / self-hosted API key or 3P gateway (`~/.claude/projects/<encoded-cwd>`); strict alternating-turn coalescing; live `claude 2.1.172 --resume` verified |
+| **OpenAI Codex CLI / App** (`codex-cli`) | `cli` / `desktop` | **E5** | Yes | Yes | **Yes** | Streams `.jsonl`/`.jsonl.zst`, joins `state_5.sqlite` + `thread_history_1.sqlite`; native `task_started`/`item_completed`/`task_complete` verified with live `codex 0.172.0 migrate-rollouts --apply` |
+| **Claude Code CLI** (`claude-code`) | `cli` | **E5** | Yes | Yes | **Yes** | Local / self-hosted API key or 3P gateway (`~/.claude/projects/<encoded-cwd>`); strict alternating-turn coalescing & `~/.claude/sessions/` coexistence auto-detect; live `claude 2.1.332 -p --resume` verified |
 | **Google Antigravity** (`antigravity`) | `ide-ext` | **E5** | Yes | Yes | **Yes** | Full bidirectional `brain/<conv-id>/.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` + `metadata.json` (protected by `0600` backup & pristine rollback); live continuation into Claude & Codex verified; copy-mode skills |
 | **Claude Desktop 3P — Chat / Cowork / Code** (`claude-desktop-3p-*`) | `desktop-3p` | **E4** | Yes | Yes | **Yes** | Strictly separated 3 lanes aligned to `Claude.app 7.37095.0`; Code lane dual-key verified (`cliSessionId` + `encodedProjectDir`) |
 | **Cursor** (`cursor`) | `ide-ext` | **E4** | Yes | Yes | **Yes** | Bidirectional SQLite `state.vscdb` (`cursorDiskKV`: `composerData:*` + `bubbleId:*`) with collision protection & pristine rollback |
-| **Tencent WorkBuddy** (`workbuddy`) | `desktop-app` | **E5** | Yes | Yes | **Yes** | Real `~/.workbuddy/workbuddy.db` + `projects/<encoded-cwd>/<id>.jsonl` (`<user_query>` unwrapping) + skills/MCP |
-| **T3 Code** (`t3code`) | `desktop-app` | **E5** | Yes | Yes | **Yes** | Real `t3 doctor` + `t3 serve` verified: `statev2.sqlite` projections, `orchestration_events`, tags & `lineage` |
+| **Tencent WorkBuddy** (`workbuddy`) | `desktop-app` | **E5** | Yes | Yes | **Yes** | Real `WorkBuddy 5.11.3` (`workbuddy.db` 42-col `sessions` + `workspaces` + `projects/<encoded-cwd>/<id>.jsonl` with `<user_query>` unwrapping) + skills/MCP |
+| **T3 Code** (`t3code`) | `desktop-app` | **E5** | Yes | Yes | **Yes** | Real `t3 v0.1.13` (`t3 serve` HTTP 200, 69/69 tables & 119/119 migrations): `statev2.sqlite` projections, `orchestration_events`, tags & `lineage` |
 | **OpenCode** (`opencode`) | `cli` | **E5** | Yes | Yes | **Yes** | Real `opencode 2.4.1` (`session list` + `export`) verified: `opencode.db` v1/v2 (`session_v2`) + split `storage/` + MCP/skills |
 | **Pi Coding Agent** (`pi`) | `cli` | **E5** | Yes | Yes | **Yes** | Real `pi 0.73.0 --export` verified: native tree-DAG JSONL (`id`/`parentId`) preserving multi-branch topology |
 | **Gemini CLI** (`gemini-cli`) | `cli` | **E5** | Yes | Yes | **Yes** | Real `gemini 0.33.1 --list-sessions` verified: `tmp/<slug>/chats/session-*.json` + `.project_root` + lossless `projects.json` merge |
 | **AWS Kiro** (`kiro`) | `cli` / `ide` | **E5** | Yes | Yes | **Yes** | Real `kiro-cli 3.6.2` & `Kiro.app 1.5.49` verified: full 8-table + `migrations` (v0..10) `data.sqlite3` (`conversations_v2`) + `sessions/cli/<id>.jsonl` + steering/MCP |
-| **Sourcegraph Amp** (`amp`) | `cli` | **E3** | Yes | Yes | **Yes** | `~/.local/share/amp/threads/<id>.json` thread JSON |
+| **Sourcegraph Amp** (`amp`) | `cli` | **E4** | Yes | Yes | **Yes** | Verified with `amp` CLI (`threads import detect`): `~/.local/share/amp/threads/<id>.json` thread JSON |
 | **ByteDance Trae / Trae Agent** (`trae`) | `ide-ext` | **E3** | Yes | Yes | **Yes** | Trae trajectory JSON preserving workspace & alternating turns |
-| **Warp / Oz Agent** (`warp-oz`) | `terminal` | **E4** | Yes | Yes | **Yes** | Real `warp.sqlite` (`agent_conversations` + `ai_queries`, token-redacted) + `~/.warp/sessions/*.json` |
+| **Warp / Oz Agent** (`warp-oz`) | `terminal` | **E4** | Yes | Local archive | **Local archive** | Reads local `warp.sqlite` (`ai_queries`/metadata, token-redacted); writes portable `~/.warp/sessions/*.json` local archives (Warp cloud `agent_conversations` are server-hosted `server_conversation_token` pointers, not locally replayable in Warp cloud) |
 | **DeepSeek Harness (DSH)** (`dsh`) | `cli` | **E5** | Yes | Yes | **Yes** | Official `@deepseek-ai/dsh@0.2.2` verified (`Session.fromRestore`): V4 `sessions/<projectKey>/<id>/session.v4.jsonl[.zstd]` (2-frame checksummed Zstd) + legacy V4>V2 JSONL |
 | **Cline / Roo Code** (`cline-roo`) | `ide-ext` | **E4** | Yes | Yes | **Yes** | Real `cline 3.0.75 history --json` & Open VSX `rooveterinaryinc.roo-cline@3.54.0` verified: `data/db/sessions.db` + `data/tasks/<id>/{api_conversation_history,ui_messages}.json` + Cursor `globalStorage` |
 | **Goose** (`goose`) | `cli` | **E4** | Yes | Yes | **Yes** | Real `goose 1.61.1 session list & export` verified: `sessions/sessions.db` (schema v18) + legacy `.jsonl` |
 | **Continue / Zed (Z Code / ACP)** (`continue`, `zed`) | `ide-ext` | **E4** | Yes | Yes | **Yes** | Real `cn 1.5.47 ls --json` & `Zed 1.30.2`: Continue `sessions.json` + `<id>.json` and Zed `threads/threads.db` (`json`/`zstd`) + JSON |
-| **Aider** (`aider`) | `cli` | **E4** | Yes | Yes | **Yes** | Verified alongside `aider 0.86.2`: `.aider.chat.history.md` markdown turns read + write |
+| **Aider** (`aider`) | `cli` | **E4** | Yes | Yes | **Yes** | Verified with live `aider 0.86.2 --restore-chat-history`: `.aider.chat.history[.sid].md` multi-line `#### ` prompts, startup banner / `--api-key` scrubbing |
 | **ChatGPT Export (ZIP / JSON)** (`chatgpt-export`) | `web-export` | **E3** | Yes | No | Export archive | Offline web export (no local writable store); full mapping DAG, fork points, interruptions, ZIP binary assets (SHA-256) |
 | **Codex App** (`codex-app`) | `desktop` | **E5** | Yes | Yes | **Yes** | Full bidirectional read+write via shared `~/.codex` store & snapshot JSON preserving sidebar Sections separately from Projects |
-| **Windsurf** (`windsurf`) | `ide-ext` | **E3** | Yes | Yes | **Yes** | Bidirectional `~/.codeium/windsurf/cascade/<id>.json` (`windsurf.cascade.v1`) + Skills, `mcp_config.json`, `.windsurfrules` |
+| **Windsurf (Legacy / Devin)** (`windsurf`) | `ide-ext` | **E3** | Yes | Best-effort | **Legacy** | Legacy/fading IDE (rebranded into Devin Desktop); kept best-effort only for existing `~/.codeium/windsurf/cascade/<id>.json` archives |
 | **Anthropic Hosted Cloud** (`claude-cloud-hosted`) | `hosted` | **E1** | No | No | Cloud-hosted | Requires `claude.ai` account auth; explicitly excluded from local API-key/3P gateway targets |
 
 > **Lossless Portable Archive (`--to portable`):** Every migration bundle also writes `portable.json` (v2 canonical DAG + hierarchy + SHA-256 `assets/` + sanitized `resources/`) and `HANDOFF_REPORT.md`, so nothing native-unsupported (sidebar sections, multi-branch forks, tool metadata, images) is ever silently dropped.
@@ -126,7 +126,7 @@ open "dist/Nexus Memory.app"
 
 # Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb)
 python3 packaging/linux/build_deb.py
-sudo apt install ./dist/nexus-memory_0.2.4_all.deb
+sudo apt install ./dist/nexus-memory_0.2.5_all.deb
 nexus-memory --version
 nexus-memory-desktop
 ```
@@ -146,7 +146,7 @@ Windows standalone `.exe` packaging specs live in [packaging/windows/nexus_memor
 - [docs/research/supplemental-skills-managers-triage-2026-11-25.md](docs/research/supplemental-skills-managers-triage-2026-11-25.md) — 192 catalog rows triaged (177 net-new Skills managers)
 
 ```bash
-# Full automated suite: unit + 625 (25x25) individual pairwise links + 576 batch N×N + Playwright Chromium GUI E2E + real-binary CLI acceptance
+# Full automated suite: unit + 625 (25x25) individual pairwise links + 576 batch N×N + 29-hop stepped real-binary relay + Playwright Chromium GUI E2E + real-binary CLI acceptance
 python3 -m pytest -q tests
 ```
 
