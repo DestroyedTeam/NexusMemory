@@ -719,17 +719,17 @@ fn real_nexusd_and_nexus_hook_binaries_block_concurrent_harness_with_exit_code_2
         .spawn()
         .expect("spawn nexusd");
 
-    // Wait until socket is ready (< 50ms typically)
+    // Wait until socket is ready (< 50ms typically; generous on Windows CI cold start)
     let wait_start = Instant::now();
     loop {
         if send_ipc_unix(&sock_path, &IpcRequest::Ping).is_ok() {
             break;
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(3),
+            wait_start.elapsed() < Duration::from_secs(15),
             "nexusd socket did not become ready in time"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     #[cfg(unix)]

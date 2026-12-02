@@ -64,6 +64,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -89,13 +90,17 @@ fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGua
         sock: sock.to_path_buf(),
     };
 
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd did not become ready at {}", sock.display());
+    panic!(
+        "nexusd did not become ready within 15s at {}",
+        sock.display()
+    );
 }
 
 fn sample_draft(session_id: &str, event_id: &str, role: &str, text: &str) -> EventDraft {
@@ -272,7 +277,7 @@ fn user_scenario_claude_code_skill_mcp_and_session_auto_syncs_to_codex_live() {
         .join("skills")
         .join("pr-reviewer")
         .join("SKILL.md");
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 15 } else { 4 });
     let mut synced_all = false;
     while Instant::now() < deadline {
         let skill_ready = codex_skill_md.is_file();

@@ -840,8 +840,11 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
         if send_ipc_unix(&sock_path, &IpcRequest::Ping).is_ok() {
             break;
         }
-        assert!(wait_start.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(15),
+            "nexusd socket did not become ready within 15s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     // Bind shared session across `antigravity` and `gemini-cli`
@@ -892,8 +895,8 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
             }
         }
         assert!(
-            poll_deadline.elapsed() < Duration::from_secs(3),
-            "background watcher did not auto-tail and project within 3s"
+            poll_deadline.elapsed() < Duration::from_secs(if cfg!(windows) { 12 } else { 3 }),
+            "background watcher did not auto-tail and project in time"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -979,7 +982,7 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
             }
         }
         assert!(
-            q_deadline.elapsed() < Duration::from_secs(3),
+            q_deadline.elapsed() < Duration::from_secs(if cfg!(windows) { 12 } else { 3 }),
             "background watcher did not quarantine foreign-lock conflict in time"
         );
         std::thread::sleep(Duration::from_millis(20));

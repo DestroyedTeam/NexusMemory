@@ -28,7 +28,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -82,6 +82,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let child = Command::new(bin)
         .args([
@@ -102,13 +103,14 @@ fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
         child,
         sock: sock.to_path_buf(),
     };
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd not ready at {}", sock.display());
+    panic!("nexusd not ready within 15s at {}", sock.display());
 }
 
 fn run_nexus(sock: &Path, nexus_home: &Path, args: &[&str]) -> Value {

@@ -1718,6 +1718,9 @@ pub fn serve_ipc_unix_full(
     gc_interval_secs: Option<u64>,
 ) -> Result<(), StoreError> {
     use std::net::TcpListener;
+    if socket_addr_file.exists() {
+        let _ = fs::remove_file(socket_addr_file);
+    }
     let mut store = EventStore::open(db_path)?;
     let db_dir = db_path
         .parent()
@@ -1730,7 +1733,7 @@ pub fn serve_ipc_unix_full(
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
-    fs::write(socket_addr_file, addr.to_string().as_bytes())?;
+    crate::adapters::atomic_write_private(socket_addr_file, addr.to_string().as_bytes())?;
     listener.set_nonblocking(true)?;
     let probe = OsProcessProbe;
     let gc_policy = GcPolicy::default();
@@ -1801,10 +1804,15 @@ pub fn serve_ipc_unix_full(
 
 #[cfg(not(unix))]
 pub fn send_ipc_unix(socket_addr_file: &Path, req: &IpcRequest) -> Result<IpcResponse, StoreError> {
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream};
     let addr_text = fs::read_to_string(socket_addr_file)?;
-    let mut stream = TcpStream::connect(addr_text.trim())?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let sock_addr: SocketAddr = addr_text
+        .trim()
+        .parse()
+        .map_err(|e| StoreError::State(format!("invalid loopback IPC address: {e}")))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut payload = serde_json::to_vec(req)
         .map_err(|e| StoreError::State(format!("serialize IPC request: {e}")))?;
     payload.push(b'\n');

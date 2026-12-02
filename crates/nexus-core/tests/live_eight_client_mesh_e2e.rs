@@ -58,6 +58,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -82,13 +83,14 @@ fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGua
         child,
         sock: sock.to_path_buf(),
     };
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd failed to start at {}", sock.display());
+    panic!("nexusd failed to start within 15s at {}", sock.display());
 }
 
 fn run_nexus_cli(sock: &Path, nexus_home: &Path, args: &[&str]) -> Value {
@@ -223,7 +225,8 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
         proj.join(".t3/AGENTS.md"),
     ];
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait_secs = if cfg!(windows) { 20 } else { 5 };
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let mut resources_ready = false;
     while Instant::now() < deadline {
         let all_sk = expected_skills.iter().all(|p| p.is_file());
@@ -271,14 +274,14 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
     assert!(!String::from_utf8_lossy(&fs::read(&db).unwrap()).contains(raw_secret));
 
     // 3. REVERSE-EDIT LWW TEST: Edit the Skill in CODEX (newer mtime) -> must propagate back to CLAUDE CODE & ALL 8!
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(if cfg!(windows) { 100 } else { 30 }));
     fs::write(
         proj.join(".codex/skills/deploy-guard/SKILL.md"),
         "---\nname: deploy-guard\ndescription: Safe release verifier\n---\nCheck tests before deploy (v2 edited in Codex!).\n",
     )
     .unwrap();
 
-    let deadline_lww = Instant::now() + Duration::from_secs(4);
+    let deadline_lww = Instant::now() + Duration::from_secs(if cfg!(windows) { 15 } else { 4 });
     let mut lww_ok = false;
     while Instant::now() < deadline_lww {
         if expected_skills.iter().all(|p| {
@@ -323,7 +326,7 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
     fs::write(&cc_session_file, cc_seed).unwrap();
 
     // Wait for `nexusd` mesh auto-discovery to auto-project to ALL 7 sibling clients!
-    let deadline_mesh = Instant::now() + Duration::from_secs(5);
+    let deadline_mesh = Instant::now() + Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
     let mut codex_rollout_found: Option<PathBuf> = None;
     let mut all7_ready = false;
     let find_first_jsonl = |root_dir: PathBuf| -> Option<PathBuf> {
@@ -449,7 +452,7 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
         .unwrap();
     }
 
-    let deadline_rev = Instant::now() + Duration::from_secs(4);
+    let deadline_rev = Instant::now() + Duration::from_secs(if cfg!(windows) { 15 } else { 4 });
     let mut rev_ok = false;
     while Instant::now() < deadline_rev {
         let cc_txt = fs::read_to_string(&cc_session_file).unwrap_or_default();
