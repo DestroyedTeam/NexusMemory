@@ -14,14 +14,14 @@ use crate::{ProtocolError, SessionEvent, GENESIS_HASH};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, fs,
     path::{Path, PathBuf},
     time::Duration,
 };
-#[cfg(unix)]
-use std::{fs, os::unix::fs::PermissionsExt};
 
 pub const CURRENT_STORE_SCHEMA_VERSION: i64 = 7;
 
@@ -160,13 +160,15 @@ impl EventStore {
                 )));
             }
         }
-        #[cfg(unix)]
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent)?;
-                let mut dir_perm = fs::metadata(parent)?.permissions();
-                dir_perm.set_mode(0o700);
-                let _ = fs::set_permissions(parent, dir_perm);
+                #[cfg(unix)]
+                {
+                    let mut dir_perm = fs::metadata(parent)?.permissions();
+                    dir_perm.set_mode(0o700);
+                    let _ = fs::set_permissions(parent, dir_perm);
+                }
             }
         }
         let conn = Connection::open(db_path)?;
