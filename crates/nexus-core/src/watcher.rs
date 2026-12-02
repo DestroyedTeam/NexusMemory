@@ -14,7 +14,7 @@
 //!    automatically redacts credentials to `${ENV_VAR}`, updates canonical registries, and projects
 //!    to sibling Harnesses (e.g. Codex `.codex/skills` & `.codex/config.toml`) in real time!
 
-use crate::adapters::{streaming_file_sha256, HarnessBinding};
+use crate::adapters::{sha256_hex, streaming_file_sha256, HarnessBinding};
 use crate::adapters_tier1::{resolve_3p_local_agent_paths, resolve_antigravity_paths};
 use crate::coordinator::{reap_and_promote_in_tx, ProcessLivenessProbe};
 use crate::mesh_sync::infer_extra_home_from_locator;
@@ -23,7 +23,7 @@ use crate::resources::{
     t3_embedded_antigravity_profile_dirs,
 };
 use crate::store::{EventStore, StoreError};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -149,18 +149,8 @@ fn stat_binding_locator(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)>
                 .filter(|x| x.file_name().and_then(|n| n.to_str()) == Some("session"))
                 .and_then(|x| x.parent());
             if let Some(sroot) = storage_root {
-                if let Some(oc_root) = sroot.parent() {
-                    let oc_db = oc_root.join("opencode.db");
-                    if let Some((dm, ds)) = file_mtime_and_size(&oc_db) {
-                        max_mtime = max_mtime.max(dm);
-                        total_size = total_size.saturating_add(ds);
-                    }
-                    let oc_wal = oc_root.join("opencode.db-wal");
-                    if let Some((wm, ws)) = file_mtime_and_size(&oc_wal) {
-                        max_mtime = max_mtime.max(wm);
-                        total_size = total_size.saturating_add(ws);
-                    }
-                }
+                // Only track THIS session's own split message/part files — NEVER mix in the
+                // shared `opencode.db` mtime, which mutates whenever ANY unrelated session updates!
                 let mdir = sroot.join("message").join(&binding.native_session_id);
                 if let Some((md_m, _)) = file_mtime_and_size(&mdir) {
                     max_mtime = max_mtime.max(md_m);
@@ -733,6 +723,25 @@ impl EventStore {
                     {
                         continue;
                     }
+                    // Verify that THIS SPECIFIC session actually has an unseen non-echo mutation
+                    // before quarantining! Shared multi-session stores (`cursor/state.vscdb`,
+                    // `opencode`, `t3code/statev2.sqlite`, `warp.sqlite`) change file mtime/size
+                    // whenever ANY unrelated session updates — never falsely quarantine unchanged
+                    // or echo-guarded sibling sessions!
+                    if !self
+                        .binding_has_real_unseen_mutation(&binding, &stat_path)
+                        .unwrap_or(false)
+                    {
+                        self.save_watcher_cursor(
+                            &cursor_key,
+                            "session",
+                            mtime_ms,
+                            size_bytes,
+                            now_ms,
+                        )?;
+                        report.echo_skipped += 1;
+                        continue;
+                    }
                     // Unhooked concurrent mutation while locked by a DIFFERENT Harness -> Quarantine!
                     let mut conflict_payload = BTreeMap::new();
                     conflict_payload.insert(
@@ -744,9 +753,21 @@ impl EventStore {
                         Value::String(binding.native_session_id.clone()),
                     );
                     if stat_path.is_file()
-                        && !matches!(
+                        && matches!(
                             binding.harness_id.as_str(),
-                            "t3code" | "t3-code" | "cursor" | "warp-oz"
+                            "claude-code"
+                                | "codex"
+                                | "codex-cli"
+                                | "codex-app"
+                                | "pi"
+                                | "workbuddy"
+                                | "antigravity"
+                                | "claude-desktop-3p-chat"
+                                | "claude-desktop-3p-cowork"
+                                | "claude-desktop-3p-code"
+                                | "dsh"
+                                | "kiro"
+                                | "goose"
                         )
                     {
                         if let Ok(tail) = crate::adapters::read_tail_from_offset(
@@ -983,5 +1004,308 @@ impl EventStore {
         }
 
         Ok(report)
+    }
+
+    /// Per-session mutation verifier invoked before quarantining a foreign-lock conflict.
+    /// Shared multi-session stores (`cursor/state.vscdb`, `opencode`, `t3code/statev2.sqlite`,
+    /// `warp.sqlite`) change file mtime/size whenever ANY unrelated session writes; this helper
+    /// inspects THIS SPECIFIC session's exact per-session digest & turn cursor so unchanged or
+    /// Nexus-projected echo siblings NEVER generate false conflicts.
+    fn binding_has_real_unseen_mutation(
+        &self,
+        binding: &HarnessBinding,
+        stat_path: &Path,
+    ) -> Result<bool, StoreError> {
+        match binding.harness_id.as_str() {
+            "cursor" => {
+                if !stat_path.is_file() {
+                    return Ok(false);
+                }
+                let Ok(ro) = Connection::open_with_flags(
+                    stat_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    return Ok(false);
+                };
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(200));
+                let has_disk: i64 = ro
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cursorDiskKV'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let kv_table = if has_disk > 0 {
+                    "cursorDiskKV"
+                } else {
+                    "ItemTable"
+                };
+                let comp_key = format!("composerData:{}", binding.native_session_id);
+                let Ok(Some(raw_comp)) = ro
+                    .query_row(
+                        &format!("SELECT CAST(value AS TEXT) FROM {kv_table} WHERE key = ?1"),
+                        [&comp_key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                else {
+                    return Ok(false);
+                };
+                let Ok(comp) = serde_json::from_str::<Value>(&raw_comp) else {
+                    return Ok(false);
+                };
+                let entries = comp
+                    .get("conversation")
+                    .or_else(|| comp.get("fullConversationHeadersOnly"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut digest_buf = raw_comp.as_bytes().to_vec();
+                let mut non_empty_turns: u64 = 0;
+                for ent in &entries {
+                    let bubble_val = if let Some(bid) = ent.get("bubbleId").and_then(Value::as_str)
+                    {
+                        let bkey = format!("bubbleId:{}:{bid}", binding.native_session_id);
+                        if let Ok(Some(braw)) = ro
+                            .query_row(
+                                &format!(
+                                    "SELECT CAST(value AS TEXT) FROM {kv_table} WHERE key = ?1"
+                                ),
+                                [&bkey],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                        {
+                            digest_buf.extend_from_slice(braw.as_bytes());
+                            serde_json::from_str::<Value>(&braw).unwrap_or_else(|_| ent.clone())
+                        } else {
+                            ent.clone()
+                        }
+                    } else {
+                        ent.clone()
+                    };
+                    let txt = bubble_val
+                        .get("text")
+                        .or_else(|| bubble_val.get("content"))
+                        .or_else(|| bubble_val.get("rawText"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !txt.trim().is_empty() {
+                        non_empty_turns += 1;
+                    }
+                }
+                let digest = sha256_hex(&digest_buf);
+                if self
+                    .check_echo_guard(
+                        &binding.session_id,
+                        "cursor",
+                        &binding.native_locator,
+                        &digest,
+                        non_empty_turns,
+                    )?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                Ok(non_empty_turns > binding.ingest_byte_offset)
+            }
+            "opencode" => {
+                if !stat_path.is_file() {
+                    return Ok(false);
+                }
+                let Ok(sess_bytes) = fs::read(stat_path) else {
+                    return Ok(false);
+                };
+                let Ok(data) = serde_json::from_slice::<Value>(&sess_bytes) else {
+                    return Ok(false);
+                };
+                let info = data.get("info").unwrap_or(&data);
+                let sid = info
+                    .get("id")
+                    .or_else(|| info.get("sessionID"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&binding.native_session_id);
+                let mut composite_bytes = sess_bytes.clone();
+                let mut total_msgs: u64 = 0;
+                if let Some(Value::Array(msgs)) = data.get("messages") {
+                    total_msgs = msgs.len() as u64;
+                } else {
+                    let storage_root = stat_path
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("session"))
+                        .and_then(|p| p.parent());
+                    if let Some(sroot) = storage_root {
+                        let msg_dir = sroot.join("message").join(sid);
+                        if msg_dir.is_dir() {
+                            let mut mfiles: Vec<PathBuf> = fs::read_dir(&msg_dir)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| e.ok().map(|x| x.path()))
+                                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                                .collect();
+                            mfiles.sort();
+                            for mf in mfiles {
+                                let Ok(mb) = fs::read(&mf) else {
+                                    continue;
+                                };
+                                composite_bytes.extend_from_slice(&mb);
+                                let Ok(m_info) = serde_json::from_slice::<Value>(&mb) else {
+                                    continue;
+                                };
+                                let mid = m_info.get("id").and_then(Value::as_str).unwrap_or("");
+                                let pdir = sroot.join("part").join(mid);
+                                let mut has_text = false;
+                                if pdir.is_dir() {
+                                    let mut pfiles: Vec<PathBuf> = fs::read_dir(&pdir)
+                                        .ok()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|e| e.ok().map(|x| x.path()))
+                                        .filter(|p| {
+                                            p.extension().and_then(|e| e.to_str()) == Some("json")
+                                        })
+                                        .collect();
+                                    pfiles.sort();
+                                    for pf in pfiles {
+                                        if let Ok(pb) = fs::read(&pf) {
+                                            composite_bytes.extend_from_slice(&pb);
+                                            if let Ok(pv) = serde_json::from_slice::<Value>(&pb) {
+                                                let ptype = pv
+                                                    .get("type")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("");
+                                                if (ptype == "text" || ptype == "reasoning")
+                                                    && pv
+                                                        .get("text")
+                                                        .and_then(Value::as_str)
+                                                        .map(|t| !t.trim().is_empty())
+                                                        .unwrap_or(false)
+                                                {
+                                                    has_text = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if has_text {
+                                    total_msgs += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let digest = sha256_hex(&composite_bytes);
+                if self
+                    .check_echo_guard(
+                        &binding.session_id,
+                        "opencode",
+                        &binding.native_locator,
+                        &digest,
+                        composite_bytes.len() as u64,
+                    )?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                Ok(total_msgs > binding.ingest_byte_offset)
+            }
+            "t3code" | "t3-code" => {
+                if !stat_path.is_file() {
+                    return Ok(false);
+                }
+                let Ok(ro) = Connection::open_with_flags(
+                    stat_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    return Ok(false);
+                };
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(200));
+                let title: String = match ro
+                    .query_row(
+                        "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+                        [&binding.native_session_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                {
+                    Ok(Some(t)) => t,
+                    _ => return Ok(false),
+                };
+                let Ok(mut stmt) = ro.prepare(
+                    "SELECT message_id, payload_json FROM orchestration_v2_projection_messages
+                     WHERE thread_id = ?1 AND streaming = 0
+                     ORDER BY created_at ASC, rowid ASC",
+                ) else {
+                    return Ok(false);
+                };
+                let mut digest_buf = Vec::new();
+                digest_buf.extend_from_slice(title.as_bytes());
+                digest_buf.push(b'\n');
+                let mut msg_count: u64 = 0;
+                if let Ok(rows) = stmt.query_map([&binding.native_session_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        digest_buf.extend_from_slice(row.0.as_bytes());
+                        digest_buf.extend_from_slice(row.1.as_bytes());
+                        digest_buf.push(b'\n');
+                        msg_count += 1;
+                    }
+                }
+                let digest = sha256_hex(&digest_buf);
+                if self
+                    .check_echo_guard(
+                        &binding.session_id,
+                        &binding.harness_id,
+                        &binding.native_locator,
+                        &digest,
+                        msg_count,
+                    )?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                Ok(msg_count > binding.ingest_byte_offset)
+            }
+            "warp-oz" => {
+                if !stat_path.is_file() {
+                    return Ok(false);
+                }
+                let Ok(ro) = Connection::open_with_flags(
+                    stat_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    return Ok(false);
+                };
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(200));
+                let cnt: i64 = ro
+                    .query_row(
+                        "SELECT COUNT(*) FROM ai_queries WHERE conversation_id = ?1",
+                        [&binding.native_session_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                Ok(cnt.max(0) as u64 > binding.ingest_byte_offset)
+            }
+            "claude-code"
+            | "codex"
+            | "codex-cli"
+            | "codex-app"
+            | "pi"
+            | "workbuddy"
+            | "antigravity"
+            | "claude-desktop-3p-chat"
+            | "claude-desktop-3p-cowork"
+            | "claude-desktop-3p-code"
+            | "dsh"
+            | "kiro"
+            | "goose" => {
+                let sz = fs::metadata(stat_path).map(|m| m.len()).unwrap_or(0);
+                Ok(sz > binding.ingest_byte_offset)
+            }
+            _ => Ok(true),
+        }
     }
 }

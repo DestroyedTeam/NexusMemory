@@ -12,8 +12,10 @@
 //!   nexus-mcp-broker --shutdown [--socket <broker.sock>]
 
 use nexus_core::ipc::{default_db_path, default_nexus_home};
+#[cfg(unix)]
+use nexus_core::mcp_broker::BrokerResponse;
 use nexus_core::mcp_broker::{
-    send_broker_unix, serve_mcp_broker_unix, BrokerRequest, BrokerResponse, McpBrokerPool,
+    send_broker_unix, serve_mcp_broker_unix, BrokerRequest, McpBrokerPool,
 };
 use nexus_core::vault::{
     default_private_vault_path, OsKeychainVault, PrivateFileVault, SecretVault,
@@ -226,6 +228,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(unix))]
             {
+                let _ = (&scope, &project_id);
                 eprintln!("nexus-mcp-broker --connect requires Unix domain socket support");
                 ExitCode::from(1)
             }

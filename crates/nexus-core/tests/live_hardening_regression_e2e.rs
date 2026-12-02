@@ -1090,3 +1090,202 @@ enabled = true
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug27_shared_db_cursor_and_opencode_never_false_quarantine_on_unrelated_session_updates() {
+    let dir = fresh_tmp_dir("bug27-shared-db-conflicts");
+    let cursor_db = dir.join("Cursor/User/globalStorage/state.vscdb");
+    let oc_root = dir.join(".local/share/opencode");
+    let oc_sess_a = oc_root.join("storage/session/default/sess-a.json");
+    let oc_sess_b = oc_root.join("storage/session/default/sess-b.json");
+    let claude_a = dir.join(".claude/projects/p/sess-a.jsonl");
+    fs::create_dir_all(cursor_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(oc_sess_a.parent().unwrap()).unwrap();
+    fs::create_dir_all(claude_a.parent().unwrap()).unwrap();
+
+    // Seed Session A and Session B into canonical store and project both to shared Cursor `state.vscdb` + OpenCode!
+    let mut store = EventStore::open(dir.join("canonical.sqlite")).unwrap();
+    let now = 1_796_230_000_000i64;
+    for (sid, txt) in [("sess-a", "Alpha task"), ("sess-b", "Beta unrelated task")] {
+        let mut p1 = BTreeMap::new();
+        p1.insert("role".into(), Value::String("user".into()));
+        p1.insert("text".into(), Value::String(txt.into()));
+        p1.insert("source_harness".into(), Value::String("claude-code".into()));
+        store
+            .append_next(EventDraft {
+                event_id: format!("ev-{sid}-1"),
+                session_id: sid.into(),
+                actor_id: "ingest:claude-code".into(),
+                fencing_token: "1".into(),
+                event_type: "message.appended".into(),
+                recorded_at: "2026-12-03T00:50:00Z".into(),
+                payload: p1,
+            })
+            .unwrap();
+        let mut p2 = BTreeMap::new();
+        p2.insert("role".into(), Value::String("assistant".into()));
+        p2.insert("text".into(), Value::String(format!("Ack {txt}")));
+        p2.insert("source_harness".into(), Value::String("claude-code".into()));
+        store
+            .append_next(EventDraft {
+                event_id: format!("ev-{sid}-2"),
+                session_id: sid.into(),
+                actor_id: "ingest:claude-code".into(),
+                fencing_token: "1".into(),
+                event_type: "message.appended".into(),
+                recorded_at: "2026-12-03T00:50:01Z".into(),
+                payload: p2,
+            })
+            .unwrap();
+    }
+
+    store
+        .project_harness_session_guarded(
+            "sess-a",
+            "cursor",
+            "sess-a",
+            &cursor_db,
+            None,
+            dir.to_str().unwrap(),
+            now,
+            &NoGuiRunningProbe,
+        )
+        .unwrap();
+    store
+        .project_harness_session_guarded(
+            "sess-a",
+            "opencode",
+            "sess-a",
+            &oc_sess_a,
+            Some(&oc_root),
+            dir.to_str().unwrap(),
+            now,
+            &NoGuiRunningProbe,
+        )
+        .unwrap();
+    store
+        .project_harness_session_guarded(
+            "sess-a",
+            "claude-code",
+            "sess-a",
+            &claude_a,
+            None,
+            dir.to_str().unwrap(),
+            now,
+            &NoGuiRunningProbe,
+        )
+        .unwrap();
+
+    // Baseline watch tick records initial watcher cursors
+    let tick0 = store
+        .run_watch_tick(false, now + 10, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(tick0.conflicts_quarantined, 0);
+
+    // Claude Code acquires active write lock on Session A
+    let acq = store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: "sess-a".into(),
+                actor_id: "harness:claude-code:pid:4473".into(),
+                harness_id: "claude-code".into(),
+                owner_pid: Some(4473),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: 30_000,
+                wait_timeout_ms: 0,
+                now_ms: now + 20,
+            },
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert!(matches!(
+        acq,
+        nexus_core::coordinator::AcquireOutcome::Granted { .. }
+    ));
+
+    // Unrelated Session B projects into the SAME shared `Cursor/state.vscdb` and `opencode.db`!
+    store
+        .project_harness_session_guarded(
+            "sess-b",
+            "cursor",
+            "sess-b",
+            &cursor_db,
+            None,
+            dir.to_str().unwrap(),
+            now + 50,
+            &NoGuiRunningProbe,
+        )
+        .unwrap();
+    store
+        .project_harness_session_guarded(
+            "sess-b",
+            "opencode",
+            "sess-b",
+            &oc_sess_b,
+            Some(&oc_root),
+            dir.to_str().unwrap(),
+            now + 50,
+            &NoGuiRunningProbe,
+        )
+        .unwrap();
+    // Even if `sess-a.json` has a metadata-only mtime touch without content change, zero false conflict!
+    let orig_oc_a = fs::read(&oc_sess_a).unwrap();
+    fs::write(&oc_sess_a, &orig_oc_a).unwrap();
+
+    // Watch tick MUST report ZERO false conflicts for Cursor and OpenCode!
+    let tick1 = store
+        .run_watch_tick(false, now + 100, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(
+        tick1.conflicts_quarantined, 0,
+        "Unrelated shared-DB updates to Cursor/OpenCode must NEVER trigger false conflicts on locked Session A!"
+    );
+
+    // NOW simulate a REAL concurrent mutation of Session A inside Cursor `state.vscdb` while locked!
+    {
+        let cconn = Connection::open(&cursor_db).unwrap();
+        let raw_comp: String = cconn
+            .query_row(
+                "SELECT CAST(value AS TEXT) FROM cursorDiskKV WHERE key = 'composerData:sess-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut comp: Value = serde_json::from_str(&raw_comp).unwrap();
+        let new_bid = "bubble-real-conflict-3";
+        comp["fullConversationHeadersOnly"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bubbleId": new_bid, "type": 1}));
+        cconn
+            .execute(
+                "INSERT OR REPLACE INTO cursorDiskKV(key, value) VALUES (?1, ?2)",
+                [
+                    format!("bubbleId:sess-a:{new_bid}"),
+                    json!({"type": 1, "text": "Genuine concurrent user message in Cursor!"})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        cconn
+            .execute(
+                "UPDATE cursorDiskKV SET value = ?1 WHERE key = 'composerData:sess-a'",
+                [comp.to_string()],
+            )
+            .unwrap();
+    }
+
+    let tick2 = store
+        .run_watch_tick(false, now + 200, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(
+        tick2.conflicts_quarantined, 1,
+        "A genuine concurrent Cursor mutation on locked Session A MUST still be quarantined!"
+    );
+    let conflicts = store.list_quarantined_conflicts("sess-a").unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].source_harness, "cursor");
+
+    let _ = fs::remove_dir_all(&dir);
+}
