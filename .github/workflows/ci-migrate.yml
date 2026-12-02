@@ -1,4 +1,4 @@
-name: CI (macOS + Windows + Linux)
+name: CI — Nexus Memory Migrate (macOS + Windows + Linux)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   test-and-package:
-    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    name: Migrate · ${{ matrix.os }} (Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -43,23 +43,23 @@ jobs:
           python -m playwright install chromium
           python -m pytest -q -p no:cacheprovider tests/test_gui_playwright_e2e.py
 
-      - name: Build & install-test universal Debian .deb package
+      - name: Build & install-test universal Debian .deb package (nexus-memory-migrate)
         if: runner.os == 'Linux' && matrix.python-version == '3.12'
         run: |
-          python packaging/linux/build_deb.py
-          DEB=$(ls dist/nexus-memory_*_all.deb)
+          python packaging/migrate/linux/build_deb.py
+          DEB=$(ls dist/nexus-memory-migrate_*_all.deb)
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB"
           sudo dpkg -i "$DEB"
-          nexus-memory --version
-          nexus-memory matrix --from codex-cli --to antigravity
-          nexus-memory-desktop --self-test
+          nexus-memory-migrate --version
+          nexus-memory-migrate matrix --from codex-cli --to antigravity
+          nexus-memory-migrate-desktop --self-test
           python -c '
           import json, subprocess, tempfile, time, urllib.request
           from pathlib import Path
           with tempfile.TemporaryDirectory() as td:
               ready_f = Path(td) / "ready.json"
-              p = subprocess.Popen(["nexus-memory-desktop", "--server-only", "--ready-file", str(ready_f)])
+              p = subprocess.Popen(["nexus-memory-migrate-desktop", "--server-only", "--ready-file", str(ready_f)])
               try:
                   deadline = time.time() + 15
                   while time.time() < deadline and not ready_f.is_file():
@@ -70,46 +70,46 @@ jobs:
                   with urllib.request.urlopen(info["url"] + "api/health", timeout=10) as r:
                       assert r.status == 200 and json.loads(r.read().decode("utf-8"))["ok"] is True
                   with urllib.request.urlopen(info["url"], timeout=10) as r:
-                      assert r.status == 200 and "Nexus Memory" in r.read().decode("utf-8")
-                  print("DEBIAN_DEB_LIVE_UI_SERVER_OK:", info["url"])
+                      assert r.status == 200 and "Nexus Memory Migrate" in r.read().decode("utf-8")
+                  print("DEBIAN_MIGRATE_DEB_LIVE_UI_SERVER_OK:", info["url"])
               finally:
                   p.terminate()
                   p.wait(timeout=5)
           '
 
-      - name: Build & verify native macOS Nexus Memory.app
+      - name: Build & verify native macOS Nexus Memory Migrate.app
         if: runner.os == 'macOS' && matrix.python-version == '3.12'
         run: |
-          python packaging/macos/build_macos_app.py
-          codesign --verify --deep --strict "dist/Nexus Memory.app"
-          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
-          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --cli matrix --from codex-cli --to antigravity
+          python packaging/migrate/macos/build_macos_app.py
+          codesign --verify --deep --strict "dist/Nexus Memory Migrate.app"
+          "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --self-test
+          "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --cli matrix --from codex-cli --to antigravity
 
-      - name: Build & smoke-test standalone Windows NexusMemory.exe
+      - name: Build & smoke-test standalone Windows NexusMemoryMigrate.exe
         if: runner.os == 'Windows' && matrix.python-version == '3.12'
         shell: pwsh
         run: |
           python -m pip install --upgrade pyinstaller
-          python -m PyInstaller --clean --noconfirm packaging/windows/nexus_memory.spec
-          if (!(Test-Path "dist/NexusMemory.exe")) { throw "Missing dist/NexusMemory.exe" }
+          python -m PyInstaller --clean --noconfirm packaging/migrate/windows/nexus_memory_migrate.spec
+          if (!(Test-Path "dist/NexusMemoryMigrate.exe")) { throw "Missing dist/NexusMemoryMigrate.exe" }
           python -c @"
           import json, subprocess, tempfile, time, urllib.request
           from pathlib import Path
           with tempfile.TemporaryDirectory() as td:
               t = Path(td)
               st_out = t / 'selftest.json'
-              subprocess.run(['dist/NexusMemory.exe', '--self-test', '--out-file', str(st_out)], timeout=30, check=True)
+              subprocess.run(['dist/NexusMemoryMigrate.exe', '--self-test', '--out-file', str(st_out)], timeout=30, check=True)
               st = json.loads(st_out.read_text(encoding='utf-8'))
-              print('WINDOWS_SELF_TEST:', st)
+              print('WINDOWS_MIGRATE_SELF_TEST:', st)
               assert st['self_test'] == 'ok'
 
               mat_out = t / 'matrix.json'
-              subprocess.run(['dist/NexusMemory.exe', '--out-file', str(mat_out), '--cli', 'matrix', '--from', 'codex-cli', '--to', 'antigravity'], timeout=30, check=True)
+              subprocess.run(['dist/NexusMemoryMigrate.exe', '--out-file', str(mat_out), '--cli', 'matrix', '--from', 'codex-cli', '--to', 'antigravity'], timeout=30, check=True)
               mat = json.loads(mat_out.read_text(encoding='utf-8'))
               assert mat['overall_mode'] == 'native_projection_plus_lossless_sidecar'
 
               ready_f = t / 'ready.json'
-              p = subprocess.Popen(['dist/NexusMemory.exe', '--server-only', '--ready-file', str(ready_f)])
+              p = subprocess.Popen(['dist/NexusMemoryMigrate.exe', '--server-only', '--ready-file', str(ready_f)])
               try:
                   deadline = time.time() + 20
                   while time.time() < deadline and not ready_f.is_file():
@@ -120,8 +120,8 @@ jobs:
                   with urllib.request.urlopen(info['url'] + 'api/health', timeout=10) as r:
                       assert r.status == 200 and json.loads(r.read().decode('utf-8'))['ok'] is True
                   with urllib.request.urlopen(info['url'], timeout=10) as r:
-                      assert r.status == 200 and 'Nexus Memory' in r.read().decode('utf-8')
-                  print('WINDOWS_EXE_LIVE_UI_SERVER_OK:', info['url'])
+                      assert r.status == 200 and 'Nexus Memory Migrate' in r.read().decode('utf-8')
+                  print('WINDOWS_MIGRATE_LIVE_UI_SERVER_OK:', info['url'])
               finally:
                   p.terminate()
                   p.wait(timeout=5)

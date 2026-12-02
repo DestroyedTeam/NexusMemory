@@ -1,24 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building standalone Windows GUI `NexusMemory.exe`.
+"""PyInstaller spec for building standalone Windows GUI `NexusMemoryMigrate.exe`.
 
-Launches the futuristic Obsidian Neural Console desktop UI in chromeless Edge/Chrome app mode
-(with native Windows file/folder pickers and zero console window flash), plus `--cli` passthrough.
+Launches the Nexus Memory Migrate Obsidian Neural Console desktop UI in chromeless Edge/Chrome/Vivaldi
+app mode (with native Windows file/folder pickers and zero console window flash), plus `--cli` passthrough.
 
 Build on Windows (PowerShell):
     pip install pyinstaller
-    pyinstaller packaging/windows/nexus_memory.spec
+    pyinstaller packaging/migrate/windows/nexus_memory_migrate.spec
 """
 
 from pathlib import Path
 
-REPO_ROOT = Path(SPECPATH).resolve().parents[1]
+REPO_ROOT = Path(SPECPATH).resolve().parents[2]
 
 a = Analysis(
-    [str(REPO_ROOT / "packaging" / "windows" / "win_entry.py")],
+    [str(REPO_ROOT / "packaging" / "migrate" / "windows" / "win_entry.py")],
     pathex=[str(REPO_ROOT / "src")],
     binaries=[],
     datas=[],
     hiddenimports=[
+        "nexus_memory._t3code_ddl",
         "nexus_memory.bundle",
         "nexus_memory.chatgpt",
         "nexus_memory.claude_code",
@@ -29,6 +30,7 @@ a = Analysis(
         "nexus_memory.discovery",
         "nexus_memory.ecosystem",
         "nexus_memory.harnesses_extended",
+        "nexus_memory.lifecycle",
         "nexus_memory.matrix",
         "nexus_memory.model",
         "nexus_memory.resources",
@@ -52,7 +54,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NexusMemory",
+    name="NexusMemoryMigrate",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Build a native, self-contained macOS `Nexus Memory.app` bundle (Swift AppKit + WKWebView + custom .icns icon).
+"""Build a native, self-contained macOS `Nexus Memory Migrate.app` bundle (Swift AppKit + WKWebView + custom .icns icon).
 
 Bundles:
-- `Contents/MacOS/nexus-memory-app`: Compiled native Swift/AppKit + WKWebView macOS binary
+- `Contents/MacOS/nexus-memory-migrate-app`: Compiled native Swift/AppKit + WKWebView macOS binary
   (dark unified full-size titlebar, native `NSOpenPanel` file/folder picker bridge, native `⌘Q/⌘W/⌘R` menu,
   plus `--self-test` and `--cli ...` zero-GUI passthrough).
 - `Contents/Resources/AppIcon.icns`: High-res futuristic Obsidian Neural macOS app icon (generated via `iconutil`).
-- `Contents/Resources/app/nexus_memory/`: Self-contained pure-stdlib Python package.
+- `Contents/Resources/app/nexus_memory/`: Self-contained pure-stdlib Python migration engine.
 - `Contents/Resources/backend_entry.py`: Local `127.0.0.1` desktop backend entrypoint.
 - Ad-hoc `codesign --force --deep --sign -` for clean local macOS execution.
+- Distinct Bundle ID (`io.nexusmemory.migrate`) so `Nexus Memory Migrate.app` installs side-by-side with `Nexus Memory.app` (System).
 """
 
 from __future__ import annotations
@@ -108,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "Quit Nexus Memory", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Quit Nexus Memory Migrate", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -152,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             try proc.run()
             self.backendProcess = proc
         } catch {
-            showFatalAlert("无法启动 Nexus Memory 本地引擎: \(error.localizedDescription)")
+            showFatalAlert("无法启动 Nexus Memory Migrate 本地迁移引擎: \(error.localizedDescription)")
             return
         }
 
@@ -187,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let rect = NSRect(x: 0, y: 0, width: 1260, height: 820)
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
-        window.title = "Nexus Memory"
+        window.title = "Nexus Memory Migrate"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -239,7 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func showFatalAlert(_ msg: String) {
         let alert = NSAlert()
-        alert.messageText = "Nexus Memory"
+        alert.messageText = "Nexus Memory Migrate"
         alert.informativeText = msg
         alert.alertStyle = .critical
         alert.runModal()
@@ -296,7 +297,8 @@ def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--self-test":
         print(json.dumps({
-            "app": "Nexus Memory.app",
+            "app": "Nexus Memory Migrate.app",
+            "product": "Nexus Memory Migrate",
             "version": __version__,
             "ui_engine": "Native Swift AppKit + WKWebView (Obsidian Neural Console)",
             "bundled_package_dir": str(APP_DIR),
@@ -431,7 +433,7 @@ def _generate_icns(dst_icns: Path) -> bool:
 
 
 def build_macos_app(repo_root: Path, out_dir: Path, *, adhoc_sign: bool = True) -> Path:
-    app_path = out_dir / "Nexus Memory.app"
+    app_path = out_dir / "Nexus Memory Migrate.app"
     if app_path.exists():
         shutil.rmtree(app_path)
 
@@ -458,7 +460,7 @@ def build_macos_app(repo_root: Path, out_dir: Path, *, adhoc_sign: bool = True) 
     has_icon = _generate_icns(res_dir / "AppIcon.icns")
 
     # 4. Compile native Swift AppKit + WKWebView binary (fallback to shell wrapper if swiftc absent)
-    bin_path = macos_dir / "nexus-memory-app"
+    bin_path = macos_dir / "nexus-memory-migrate-app"
     swiftc = shutil.which("swiftc")
     if sys.platform == "darwin" and swiftc:
         with tempfile.TemporaryDirectory(prefix="nexus_swift_") as td:
@@ -477,15 +479,15 @@ def build_macos_app(repo_root: Path, out_dir: Path, *, adhoc_sign: bool = True) 
     sys.path.insert(0, str(repo_root / "src"))
     from nexus_memory import __version__ as app_version
 
-    # 5. Write Info.plist
+    # 5. Write Info.plist (distinct bundle ID so Migrate coexists side-by-side with Nexus Memory System)
     plist_data = {
-        "CFBundleName": "Nexus Memory",
-        "CFBundleDisplayName": "Nexus Memory",
-        "CFBundleIdentifier": "io.nexusmemory.desktop",
+        "CFBundleName": "Nexus Memory Migrate",
+        "CFBundleDisplayName": "Nexus Memory Migrate",
+        "CFBundleIdentifier": "io.nexusmemory.migrate",
         "CFBundleVersion": app_version,
         "CFBundleShortVersionString": app_version,
         "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "nexus-memory-app",
+        "CFBundleExecutable": "nexus-memory-migrate-app",
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
@@ -506,11 +508,11 @@ def build_macos_app(repo_root: Path, out_dir: Path, *, adhoc_sign: bool = True) 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build native macOS Nexus Memory.app bundle")
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[2] / "dist")
+    parser = argparse.ArgumentParser(description="Build native macOS Nexus Memory Migrate.app bundle")
+    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[3] / "dist")
     parser.add_argument("--no-sign", action="store_true")
     args = parser.parse_args()
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     app = build_macos_app(repo_root, args.out_dir.expanduser().resolve(), adhoc_sign=not args.no_sign)
     print(f"Built native macOS app bundle: {app}")
     return 0

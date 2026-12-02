@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Build a universal Debian/Ubuntu `.deb` package (`Architecture: all`) for Nexus Memory.
+"""Build a universal Debian/Ubuntu `.deb` package (`Architecture: all`) for Nexus Memory Migrate.
 
+Package name is `nexus-memory-migrate` so it installs cleanly side-by-side with `nexus-memory`
+(the Rust Nexus Memory System daemon package) with zero file conflicts.
 Works on Debian 12/13, Ubuntu 22.04/24.04+, Linux Mint, etc. across both `amd64` and `arm64`.
 Uses `dpkg-deb --root-owner-group` when available on Linux, or writes an exact Debian `ar`
 archive (`debian-binary` + `control.tar.gz` + `data.tar.gz`) in pure Python stdlib so it
@@ -46,28 +48,28 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" v
 
 DESKTOP_ENTRY = """[Desktop Entry]
 Type=Application
-Name=Nexus Memory
+Name=Nexus Memory Migrate
 GenericName=AI Harness Migration Console
-Comment=Local-first, zero-AI deterministic migration across 23 AI agent Harnesses
-Exec=/usr/bin/nexus-memory-desktop
-Icon=nexus-memory
+Comment=Local-first, zero-AI deterministic migration across AI agent Harnesses
+Exec=/usr/bin/nexus-memory-migrate-desktop
+Icon=nexus-memory-migrate
 Terminal=false
 Categories=Development;Utility;
-Keywords=AI;Agent;Migration;Codex;Claude;Antigravity;Cursor;Windsurf;
+Keywords=AI;Agent;Migration;Codex;Claude;Antigravity;Cursor;OpenCode;T3Code;
 StartupNotify=true
 """
 
 CLI_WRAPPER = """#!/usr/bin/env sh
 set -eu
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="/usr/lib/nexus-memory${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="/usr/lib/nexus-memory-migrate${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 -m nexus_memory "$@"
 """
 
 DESKTOP_WRAPPER = """#!/usr/bin/env sh
 set -eu
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="/usr/lib/nexus-memory${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="/usr/lib/nexus-memory-migrate${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 -m nexus_memory.desktop_ui "$@"
 """
 
@@ -117,16 +119,16 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
     from nexus_memory import __version__ as version
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    deb_path = out_dir / f"nexus-memory_{version}_all.deb"
+    deb_path = out_dir / f"nexus-memory-migrate_{version}_all.deb"
 
-    with tempfile.TemporaryDirectory(prefix="nexus_deb_") as td:
+    with tempfile.TemporaryDirectory(prefix="nexus_migrate_deb_") as td:
         stage = Path(td) / "pkg"
         debian_dir = stage / "DEBIAN"
-        lib_dir = stage / "usr" / "lib" / "nexus-memory" / "nexus_memory"
+        lib_dir = stage / "usr" / "lib" / "nexus-memory-migrate" / "nexus_memory"
         bin_dir = stage / "usr" / "bin"
         apps_dir = stage / "usr" / "share" / "applications"
         icons_dir = stage / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
-        doc_dir = stage / "usr" / "share" / "doc" / "nexus-memory"
+        doc_dir = stage / "usr" / "share" / "doc" / "nexus-memory-migrate"
 
         for d in (debian_dir, bin_dir, apps_dir, icons_dir, doc_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -137,16 +139,16 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
 
-        cli_bin = bin_dir / "nexus-memory"
+        cli_bin = bin_dir / "nexus-memory-migrate"
         cli_bin.write_text(CLI_WRAPPER, encoding="utf-8")
         cli_bin.chmod(0o755)
 
-        gui_bin = bin_dir / "nexus-memory-desktop"
+        gui_bin = bin_dir / "nexus-memory-migrate-desktop"
         gui_bin.write_text(DESKTOP_WRAPPER, encoding="utf-8")
         gui_bin.chmod(0o755)
 
-        (apps_dir / "nexus-memory.desktop").write_text(DESKTOP_ENTRY, encoding="utf-8")
-        (icons_dir / "nexus-memory.svg").write_text(ICON_SVG, encoding="utf-8")
+        (apps_dir / "nexus-memory-migrate.desktop").write_text(DESKTOP_ENTRY, encoding="utf-8")
+        (icons_dir / "nexus-memory-migrate.svg").write_text(ICON_SVG, encoding="utf-8")
         if (repo_root / "README.md").is_file():
             shutil.copy2(repo_root / "README.md", doc_dir / "README.md")
 
@@ -154,7 +156,7 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
         installed_kb = max(1, (total_bytes + 1023) // 1024)
 
         control = (
-            f"Package: nexus-memory\n"
+            f"Package: nexus-memory-migrate\n"
             f"Version: {version}\n"
             f"Section: devel\n"
             f"Priority: optional\n"
@@ -164,10 +166,10 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
             f"Recommends: xdg-utils\n"
             f"Maintainer: DestroyedTeam <https://github.com/DestroyedTeam/NexusMemory>\n"
             f"Homepage: https://github.com/DestroyedTeam/NexusMemory\n"
-            f"Description: Local-first deterministic AI Harness migration tool\n"
-            f" Migrates Projects, Section Groups, Session DAGs, attachments, Skills,\n"
-            f" and secret-stripped MCP configs across 23 bidirectional AI agent\n"
-            f" Harnesses (Codex, Claude Code, Antigravity, Cursor, Windsurf, etc.).\n"
+            f"Description: Nexus Memory Migrate — deterministic AI Harness migration tool\n"
+            f" Standalone local-first tool migrating Projects, Section Groups, Session\n"
+            f" DAGs, attachments, Skills, and secret-stripped MCP configs across 25 AI\n"
+            f" agent Harnesses. Installs cleanly alongside Nexus Memory System.\n"
         )
         (debian_dir / "control").write_text(control, encoding="utf-8")
 
@@ -196,10 +198,10 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Debian/Ubuntu .deb package for Nexus Memory")
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[2] / "dist")
+    parser = argparse.ArgumentParser(description="Build Debian/Ubuntu .deb package for Nexus Memory Migrate")
+    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[3] / "dist")
     args = parser.parse_args()
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     deb = build_deb(repo_root, args.out_dir.expanduser().resolve())
     print(f"Built Debian package: {deb} ({deb.stat().st_size} bytes)")
     return 0

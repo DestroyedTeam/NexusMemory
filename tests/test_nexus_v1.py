@@ -591,8 +591,8 @@ class NexusV1EndToEndTests(unittest.TestCase):
         from nexus_memory import __version__ as expected_version
 
         # Agent Skill wrapper smoke test
-        skill_script = REPO_ROOT / "skills/nexus-memory/scripts/run_nexus.sh"
-        self.assertTrue((REPO_ROOT / "skills/nexus-memory/SKILL.md").is_file())
+        skill_script = REPO_ROOT / "skills/nexus-memory-migrate/scripts/run_nexus.sh"
+        self.assertTrue((REPO_ROOT / "skills/nexus-memory-migrate/SKILL.md").is_file())
         if sys.platform != "win32":
             proc = subprocess.run([str(skill_script), "--version"], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -603,8 +603,8 @@ class NexusV1EndToEndTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(expected_version, proc.stdout)
 
-        # macOS .app bundle smoke test (built in dist/Nexus Memory.app)
-        app_bin = REPO_ROOT / "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app"
+        # macOS .app bundle smoke test (built in dist/Nexus Memory Migrate.app)
+        app_bin = REPO_ROOT / "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app"
         if sys.platform == "darwin" and app_bin.is_file():
             ap = subprocess.run([str(app_bin), "--self-test"], capture_output=True, text=True, check=False)
             self.assertEqual(ap.returncode, 0, ap.stderr)
