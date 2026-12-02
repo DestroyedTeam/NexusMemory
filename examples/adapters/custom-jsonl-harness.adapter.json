@@ -1,0 +1,43 @@
+{
+  "schema": "nexus.adapter/v1",
+  "adapter_id": "custom-jsonl-harness",
+  "display_name": "Custom JSONL Coding Agent",
+  "version": "1.0.0",
+  "storage_kind": "jsonl",
+  "session_dir_rel": ".custom-agent/sessions",
+  "file_extension": "jsonl",
+  "field_mapping": {
+    "role_pointer": "/role",
+    "text_pointer": "/content",
+    "timestamp_pointer": "/timestamp",
+    "title_pointer": "/title",
+    "cwd_pointer": "/cwd",
+    "role_map": {
+      "human": "user",
+      "model": "assistant"
+    }
+  },
+  "projection": {
+    "format": "jsonl_records",
+    "role_key": "role",
+    "text_key": "content",
+    "timestamp_key": "timestamp",
+    "title_key": "title",
+    "cwd_key": "cwd",
+    "session_id_key": "session_id"
+  },
+  "skills_rel_paths": {
+    "user": ".custom-agent/skills",
+    "project": ".custom-agent/skills"
+  },
+  "mcp_config_rel_paths": {
+    "user": ".custom-agent/mcp.json",
+    "project": ".custom-agent/mcp.json"
+  },
+  "rules_rel_paths": {
+    "user": ".custom-agent/AGENTS.md",
+    "project": "AGENTS.md"
+  },
+  "gui_process_tokens": [],
+  "notes": "Reference zero-AI declarative adapter manifest for onboarding any new JSONL AI coding Harness."
+}

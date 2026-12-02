@@ -9,6 +9,9 @@ __pycache__/
 .DS_Store
 build/
 dist/
+target/
+**/target/
+docs/.nexus_memory_research_txn/
 artifacts/
 .codegraph/
 .ui-os/

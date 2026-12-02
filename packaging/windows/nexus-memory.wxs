@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Nexus Memory"
+    Manufacturer="DestroyedTeam"
+    Version="1.0.0.0"
+    UpgradeCode="8E3B9A14-4C9E-4B11-94D8-7C64E29D1A10"
+    Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Nexus Memory is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="NexusMemory">
+        <Directory Id="SDKFOLDER" Name="sdk" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="NexusCoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="NexusCli" Guid="1A2B3C4D-1111-4A11-9111-000000000001">
+        <File Source="$(var.StageDir)\nexus.exe" KeyPath="yes" />
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="no" />
+      </Component>
+      <Component Id="NexusDaemon" Guid="1A2B3C4D-1111-4A11-9111-000000000002">
+        <File Source="$(var.StageDir)\nexusd.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NexusHook" Guid="1A2B3C4D-1111-4A11-9111-000000000003">
+        <File Source="$(var.StageDir)\nexus-hook.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NexusAcpProxy" Guid="1A2B3C4D-1111-4A11-9111-000000000004">
+        <File Source="$(var.StageDir)\nexus-acp-proxy.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NexusMcpBroker" Guid="1A2B3C4D-1111-4A11-9111-000000000005">
+        <File Source="$(var.StageDir)\nexus-mcp-broker.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NexusDesktopGui" Guid="1A2B3C4D-1111-4A11-9111-000000000006">
+        <File Source="$(var.StageDir)\NexusMemory.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="NexusSdkComponents" Directory="SDKFOLDER">
+      <Component Id="AdapterSdkSchema" Guid="1A2B3C4D-1111-4A11-9111-000000000007">
+        <File Source="$(var.StageDir)\sdk\nexus.adapter.v1.schema.json" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Non-destructive uninstall: %USERPROFILE%\.nexus-memory and all Harness histories are NEVER touched. -->
+    <Feature Id="MainFeature" Title="Nexus Memory v2" Level="1">
+      <ComponentGroupRef Id="NexusCoreComponents" />
+      <ComponentGroupRef Id="NexusSdkComponents" />
+    </Feature>
+  </Package>
+</Wix>
