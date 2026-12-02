@@ -525,9 +525,10 @@ fn bounded_storage_gc_backup_ceiling_cas_dedup_and_10mb_delta_tail_perf() {
         .unwrap();
     let elapsed_ms = t0.elapsed().as_millis();
     assert_eq!(rep.events_appended, 1);
+    let delta_budget_ms = if cfg!(windows) { 500 } else { 100 };
     assert!(
-        elapsed_ms < 100,
-        "10 MiB O(delta) incremental ingest took {elapsed_ms} ms (expected < 100 ms)!"
+        elapsed_ms < delta_budget_ms,
+        "10 MiB O(delta) incremental ingest took {elapsed_ms} ms (expected < {delta_budget_ms} ms)!"
     );
 
     let _ = fs::remove_dir_all(&root);

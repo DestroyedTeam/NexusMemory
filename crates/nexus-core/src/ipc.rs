@@ -1717,7 +1717,9 @@ pub fn serve_ipc_unix_full(
     eager_watch_sync: bool,
     gc_interval_secs: Option<u64>,
 ) -> Result<(), StoreError> {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
     if socket_addr_file.exists() {
         let _ = fs::remove_file(socket_addr_file);
     }
@@ -1734,7 +1736,15 @@ pub fn serve_ipc_unix_full(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     crate::adapters::atomic_write_private(socket_addr_file, addr.to_string().as_bytes())?;
-    listener.set_nonblocking(true)?;
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let accept_handle = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if tx.send(stream).is_err() {
+                break;
+            }
+        }
+    });
+
     let probe = OsProcessProbe;
     let gc_policy = GcPolicy::default();
     let watch_interval = watch_interval_ms
@@ -1763,16 +1773,32 @@ pub fn serve_ipc_unix_full(
                 last_watch_tick = std::time::Instant::now();
             }
         }
-        let stream = match listener.accept() {
-            Ok((s, _)) => s,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(15));
-                continue;
-            }
-            Err(_) => continue,
+
+        let mut next_wait: Option<Duration> = None;
+        if let Some(interval) = watch_interval {
+            let rem = interval.saturating_sub(last_watch_tick.elapsed());
+            next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
+        }
+        if let Some(g_int) = gc_interval {
+            let rem = g_int.saturating_sub(last_gc_tick.elapsed());
+            next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
+        }
+
+        let stream = match next_wait {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(s) => s,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(s) => s,
+                Err(_) => break,
+            },
         };
-        let _ = stream.set_nonblocking(false);
+
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -1798,6 +1824,9 @@ pub fn serve_ipc_unix_full(
             break;
         }
     }
+    drop(rx);
+    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    let _ = accept_handle.join();
     let _ = fs::remove_file(socket_addr_file);
     Ok(())
 }
@@ -1811,6 +1840,7 @@ pub fn send_ipc_unix(socket_addr_file: &Path, req: &IpcRequest) -> Result<IpcRes
         .parse()
         .map_err(|e| StoreError::State(format!("invalid loopback IPC address: {e}")))?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut payload = serde_json::to_vec(req)
