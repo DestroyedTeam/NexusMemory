@@ -460,7 +460,7 @@ app.run()
 
 BACKEND_ENTRY_PY = """#!/usr/bin/env python3
 from __future__ import annotations
-import json, subprocess, sys
+import json, plistlib, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -497,13 +497,28 @@ def _probe_rust_binaries() -> dict[str, object]:
     }
 
 
+def _bundle_version() -> str:
+    plist_path = RES_DIR.parent / "Info.plist"
+    if plist_path.is_file():
+        try:
+            with plist_path.open("rb") as fh:
+                data = plistlib.load(fh)
+            ver = str(data.get("CFBundleShortVersionString") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return __version__
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--self-test":
         rust_info = _probe_rust_binaries()
         print(json.dumps({
             "app": "Nexus Memory.app",
-            "version": __version__,
+            "version": _bundle_version(),
+            "python_engine_version": __version__,
             "ui_engine": "Native Swift AppKit + NSStatusBar Menu Bar + WKWebView (Live Rust v2 + Offline v0.0.1)",
             "bundled_package_dir": str(APP_DIR),
             "rust_core": rust_info,

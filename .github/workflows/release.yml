@@ -5,6 +5,16 @@ on:
     tags:
       - "v[1-9]*"
       - "system-v*"
+  workflow_call:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: true
+        type: string
+      ref:
+        description: "Git ref or SHA to build and release"
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
@@ -20,6 +30,8 @@ jobs:
         os: [macos-latest, windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -30,7 +42,7 @@ jobs:
       - run: cargo clippy --manifest-path crates/nexus-core/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path crates/nexus-core/Cargo.toml
       - run: python -m pip install --upgrade pip pytest
-      - run: python -W error -m compileall -q src tests
+      - run: python -W error -m compileall -q src tests scripts
       - env:
           PYTHONPATH: src
         run: python -m pytest -q -p no:cacheprovider --ignore=tests/test_gui_playwright_e2e.py tests
@@ -40,6 +52,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -58,18 +72,21 @@ jobs:
           cp dist/Nexus-Memory-macOS-*.dmg release-assets/
           (cd release-assets && shasum -a 256 Nexus-Memory-macOS-* > SHA256SUMS-macos.txt)
       - name: Optional Apple notarization (when credentials configured)
-        if: env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          DMG=$(ls release-assets/Nexus-Memory-macOS-*.dmg)
-          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-          xcrun stapler staple "$DMG"
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            DMG=$(ls release-assets/Nexus-Memory-macOS-*.dmg)
+            xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            xcrun stapler staple "$DMG"
+          else
+            echo "Skipping Apple notarization (APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID secrets not configured)."
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-bundle
+          name: system-macos-bundle
           path: release-assets/*
 
   build-windows:
@@ -77,6 +94,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -99,7 +118,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-assets\SHA256SUMS-windows.txt"), ($lines -join "`n") + "`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-bundle
+          name: system-windows-bundle
           path: release-assets/*
 
   build-linux:
@@ -107,6 +126,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -138,7 +159,7 @@ jobs:
           (cd release-assets && sha256sum nexus-memory* > SHA256SUMS-linux.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-bundle
+          name: system-linux-bundle
           path: release-assets/*
 
   build-skill:
@@ -146,6 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - name: Package self-contained Cross-Harness Agent Skill + Adapter SDK Schema
         run: |
           mkdir -p /tmp/skill-stage/nexus-memory/lib /tmp/skill-stage/nexus-memory/schemas release-assets
@@ -157,16 +180,17 @@ jobs:
           sha256sum release-assets/nexus-memory-skill.zip | sed 's|release-assets/||' > release-assets/SHA256SUMS-skill.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: skill-bundle
+          name: system-skill-bundle
           path: release-assets/*
 
   publish:
     needs: [build-macos, build-windows, build-linux, build-skill]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/system-v')
+    if: inputs.tag_name != '' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/system-v')
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: system-*-bundle
           path: artifacts
           merge-multiple: true
       - name: Merge SHA256SUMS
@@ -177,6 +201,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "Nexus Memory System ${{ inputs.tag_name || github.ref_name }}"
+          make_latest: "true"
           generate_release_notes: true
           files: |
             artifacts/Nexus-Memory-macOS-*

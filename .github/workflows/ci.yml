@@ -63,7 +63,7 @@ jobs:
         run: python -m pip install --upgrade pip pytest
 
       - name: Compile check (warnings as errors)
-        run: python -W error -m compileall -q src tests
+        run: python -W error -m compileall -q src tests scripts
 
       - name: Run full Python Oracle & live-bridge test suite
         env:

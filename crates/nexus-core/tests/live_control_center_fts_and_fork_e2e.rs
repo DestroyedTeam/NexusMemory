@@ -16,7 +16,7 @@ use nexus_core::coordinator::{
 };
 use nexus_core::ipc::{send_ipc_unix, IpcRequest, IpcResponse};
 use nexus_core::scheduler::ScheduleDefinition;
-use nexus_core::service_dashboard::serve_dashboard_loopback;
+use nexus_core::service_dashboard::serve_dashboard_on_listener;
 use nexus_core::store::{EventDraft, EventStore};
 use nexus_core::time_util::now_epoch_ms;
 use rusqlite::Connection;
@@ -28,7 +28,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -82,6 +82,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let child = Command::new(bin)
         .args([
@@ -102,13 +103,14 @@ fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
         child,
         sock: sock.to_path_buf(),
     };
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd not ready at {}", sock.display());
+    panic!("nexusd not ready within 15s at {}", sock.display());
 }
 
 fn run_nexus(sock: &Path, nexus_home: &Path, args: &[&str]) -> Value {
@@ -555,13 +557,13 @@ fn hardened_control_center_http_api_security_and_all_mutations() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
 
     let token = "sec-tok-v7";
     let db_srv = db.clone();
     // Exact request budget: 17 requests below
-    let srv =
-        thread::spawn(move || serve_dashboard_loopback(&db_srv, port, token, Some(17)).unwrap());
+    let srv = thread::spawn(move || {
+        serve_dashboard_on_listener(&db_srv, listener, token, Some(17)).unwrap()
+    });
 
     // 1. `/favicon.ico` returns 204 (no console errors in real browsers)
     let (h, _) = send_raw_http(

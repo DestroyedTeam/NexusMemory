@@ -5,6 +5,16 @@ on:
     tags:
       - "migrate-v*"
       - "v0.*"
+  workflow_call:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.2.9)"
+        required: true
+        type: string
+      ref:
+        description: "Git ref or SHA to build and release"
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
@@ -16,6 +26,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,7 +52,7 @@ jobs:
           (cd release-assets && shasum -a 256 Nexus-Memory-Migrate-macOS-arm64.zip > SHA256SUMS-macos.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-migrate-bundle
+          name: migrate-macos-bundle
           path: release-assets/*
 
   windows:
@@ -48,6 +60,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -101,7 +115,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-assets/SHA256SUMS-windows.txt"), "$h1  NexusMemoryMigrate-Windows-x64.exe`n$h2  NexusMemoryMigrate-Windows-x64.zip`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-migrate-bundle
+          name: migrate-windows-bundle
           path: release-assets/*
 
   linux:
@@ -109,6 +123,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -143,16 +159,17 @@ jobs:
           sha256sum release-assets/nexus-memory-migrate-skill.zip | sed 's|release-assets/||' > release-assets/SHA256SUMS-skill.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-and-skill-migrate-bundle
+          name: migrate-linux-and-skill-bundle
           path: release-assets/*
 
   publish:
     needs: [macos, windows, linux]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: inputs.tag_name != '' || startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: migrate-*-bundle
           path: artifacts
           merge-multiple: true
       - name: Merge SHA256SUMS
@@ -163,7 +180,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Nexus Memory Migrate ${{ github.ref_name }}"
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "Nexus Memory Migrate ${{ inputs.tag_name || github.ref_name }}"
+          make_latest: "false"
           generate_release_notes: true
           files: |
             artifacts/Nexus-Memory-Migrate-macOS-arm64.zip

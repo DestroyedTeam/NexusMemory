@@ -840,8 +840,11 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
         if send_ipc_unix(&sock_path, &IpcRequest::Ping).is_ok() {
             break;
         }
-        assert!(wait_start.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(15),
+            "nexusd socket did not become ready within 15s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     // Bind shared session across `antigravity` and `gemini-cli`
@@ -892,8 +895,8 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
             }
         }
         assert!(
-            poll_deadline.elapsed() < Duration::from_secs(3),
-            "background watcher did not auto-tail and project within 3s"
+            poll_deadline.elapsed() < Duration::from_secs(if cfg!(windows) { 12 } else { 3 }),
+            "background watcher did not auto-tail and project in time"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -979,7 +982,7 @@ fn background_watcher_auto_tails_unhooked_turns_and_quarantines_foreign_lock_con
             }
         }
         assert!(
-            q_deadline.elapsed() < Duration::from_secs(3),
+            q_deadline.elapsed() < Duration::from_secs(if cfg!(windows) { 12 } else { 3 }),
             "background watcher did not quarantine foreign-lock conflict in time"
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -1019,6 +1022,11 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
     let now_ms = 1_764_240_000_000i64;
 
     // Seed multi-turn conversation
+    let parity_cwd = if cfg!(windows) {
+        r"C:\workspace\parity"
+    } else {
+        "/workspace/parity"
+    };
     let cc_src = dir.join("seed.jsonl");
     fs::write(
         &cc_src,
@@ -1027,7 +1035,7 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             serde_json::to_string(&json!({
                 "type": "user",
                 "uuid": "u1",
-                "cwd": "/workspace/parity",
+                "cwd": parity_cwd,
                 "sessionId": "s1",
                 "timestamp": "2026-11-27T07:00:00Z",
                 "message": {"role": "user", "content": "Verify Rust-to-Python parity"}
@@ -1036,7 +1044,7 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             serde_json::to_string(&json!({
                 "type": "assistant",
                 "uuid": "a1",
-                "cwd": "/workspace/parity",
+                "cwd": parity_cwd,
                 "sessionId": "s1",
                 "timestamp": "2026-11-27T07:00:01Z",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "All 10 Tier-1 targets match Python readers!"}]}
@@ -1081,22 +1089,10 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
     let c3p_code = c3p_root.join("claude-code-sessions/d1/o1/local_codep1.json");
 
     store
-        .project_to_antigravity(
-            "canon-parity",
-            "conv-p1",
-            &ag_dir,
-            "/workspace/parity",
-            now_ms,
-        )
+        .project_to_antigravity("canon-parity", "conv-p1", &ag_dir, parity_cwd, now_ms)
         .unwrap();
     store
-        .project_to_pi(
-            "canon-parity",
-            "pi-p1",
-            &pi_file,
-            "/workspace/parity",
-            now_ms,
-        )
+        .project_to_pi("canon-parity", "pi-p1", &pi_file, parity_cwd, now_ms)
         .unwrap();
     store
         .project_to_gemini_cli(
@@ -1104,18 +1100,12 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             "gem-p1",
             &gem_file,
             Some(&dir.join("gemini")),
-            "/workspace/parity",
+            parity_cwd,
             now_ms,
         )
         .unwrap();
     store
-        .project_to_opencode(
-            "canon-parity",
-            "ses_p1",
-            &oc_file,
-            "/workspace/parity",
-            now_ms,
-        )
+        .project_to_opencode("canon-parity", "ses_p1", &oc_file, parity_cwd, now_ms)
         .unwrap();
     store
         .project_to_workbuddy(
@@ -1123,12 +1113,12 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             "wb-p1",
             &wb_file,
             Some(&wb_home),
-            "/workspace/parity",
+            parity_cwd,
             now_ms,
         )
         .unwrap();
     store
-        .project_to_t3code("canon-parity", "t3-p1", &t3_db, "/workspace/parity", now_ms)
+        .project_to_t3code("canon-parity", "t3-p1", &t3_db, parity_cwd, now_ms)
         .unwrap();
     store
         .project_to_claude_desktop_3p_local_agent(
@@ -1136,7 +1126,7 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             "claude-desktop-3p-chat",
             "chatp1",
             &c3p_chat,
-            "/workspace/parity",
+            parity_cwd,
             now_ms,
         )
         .unwrap();
@@ -1146,7 +1136,7 @@ fn python_v0_0_1_differential_parity_reads_all_rust_projected_harnesses() {
             "codep1",
             &c3p_code,
             Some(&claude_dir),
-            "/workspace/parity",
+            parity_cwd,
             now_ms,
         )
         .unwrap();

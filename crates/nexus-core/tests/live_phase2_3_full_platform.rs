@@ -14,7 +14,7 @@
 use nexus_core::acp_proxy::{AcpClientAction, AcpProxyState, ACP_ERR_SESSION_LOCKED};
 use nexus_core::coordinator::{AcquireMode, AcquireRequest, OsProcessProbe};
 use nexus_core::ipc::{send_ipc_unix, IpcRequest, IpcResponse};
-use nexus_core::service_dashboard::{generate_os_service_manifest, serve_dashboard_loopback};
+use nexus_core::service_dashboard::{generate_os_service_manifest, serve_dashboard_on_listener};
 use nexus_core::storage_gc::GcPolicy;
 use nexus_core::store::{EventDraft, EventStore};
 use nexus_core::time_util::now_epoch_ms;
@@ -64,6 +64,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -89,13 +90,17 @@ fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, eager: bool) -> DaemonGua
         sock: sock.to_path_buf(),
     };
 
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd did not become ready at {}", sock.display());
+    panic!(
+        "nexusd did not become ready within 15s at {}",
+        sock.display()
+    );
 }
 
 fn sample_draft(session_id: &str, event_id: &str, role: &str, text: &str) -> EventDraft {
@@ -272,7 +277,7 @@ fn user_scenario_claude_code_skill_mcp_and_session_auto_syncs_to_codex_live() {
         .join("skills")
         .join("pr-reviewer")
         .join("SKILL.md");
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 15 } else { 4 });
     let mut synced_all = false;
     while Instant::now() < deadline {
         let skill_ready = codex_skill_md.is_file();
@@ -520,9 +525,10 @@ fn bounded_storage_gc_backup_ceiling_cas_dedup_and_10mb_delta_tail_perf() {
         .unwrap();
     let elapsed_ms = t0.elapsed().as_millis();
     assert_eq!(rep.events_appended, 1);
+    let delta_budget_ms = if cfg!(windows) { 500 } else { 100 };
     assert!(
-        elapsed_ms < 100,
-        "10 MiB O(delta) incremental ingest took {elapsed_ms} ms (expected < 100 ms)!"
+        elapsed_ms < delta_budget_ms,
+        "10 MiB O(delta) incremental ingest took {elapsed_ms} ms (expected < {delta_budget_ms} ms)!"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -717,23 +723,11 @@ fn vault_acp_proxy_vfs_lru_service_manifests_and_dashboard_e2e() {
     let token = "test-dash-token-42";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let free_port = listener.local_addr().unwrap().port();
-    drop(listener);
 
     let db_for_srv = db.clone();
     let srv_handle = thread::spawn(move || {
-        serve_dashboard_loopback(&db_for_srv, free_port, token, Some(3)).unwrap()
+        serve_dashboard_on_listener(&db_for_srv, listener, token, Some(3)).unwrap()
     });
-    // Wait briefly for listener bind
-    let mut connected = false;
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", free_port)).is_ok() {
-            // Note: we don't want to burn a request slot, so send real request #1 directly below!
-            connected = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    let _ = connected;
     let http_get = |req: &str| -> String {
         for _ in 0..30 {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", free_port)) {

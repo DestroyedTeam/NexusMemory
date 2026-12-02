@@ -673,11 +673,21 @@ pub fn serve_dashboard_loopback(
     auth_token: &str,
     max_requests: Option<usize>,
 ) -> Result<std::net::SocketAddr, StoreError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", bind_port))?;
+    serve_dashboard_on_listener(db_path, listener, auth_token, max_requests)
+}
+
+/// Same as [`serve_dashboard_loopback`], but accepts a pre-bound `TcpListener` (eliminating
+/// ephemeral port TOCTOU races in parallel tests and embedded callers).
+pub fn serve_dashboard_on_listener(
+    db_path: &Path,
+    listener: std::net::TcpListener,
+    auth_token: &str,
+    max_requests: Option<usize>,
+) -> Result<std::net::SocketAddr, StoreError> {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
     use std::time::Duration;
 
-    let listener = TcpListener::bind(("127.0.0.1", bind_port))?;
     let addr = listener.local_addr()?;
     let mut store = EventStore::open(db_path)?;
     let db_dir = db_path

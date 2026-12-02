@@ -1417,9 +1417,9 @@ fn real_installed_cli_gate1_sandbox_verification() {
 
 #[test]
 fn dual_daemon_concurrency_stop_hook_fencing_and_http_hardening() {
-    use nexus_core::service_dashboard::serve_dashboard_loopback;
+    use nexus_core::service_dashboard::serve_dashboard_on_listener;
     use std::io::Read;
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
 
     let root = tmp_dir("dual-hardening");
     let db = root.join("canonical.sqlite");
@@ -1645,23 +1645,15 @@ fn dual_daemon_concurrency_stop_hook_fencing_and_http_hardening() {
         );
     }
 
-    // 4. Dual-daemon live concurrency (`nexusd` + `serve_dashboard_loopback` on SAME DB) + HTTP hardening!
+    // 4. Dual-daemon live concurrency (`nexusd` + `serve_dashboard_on_listener` on SAME DB) + HTTP hardening!
     let token = "dual-tok-123";
-    let port: u16 = 17900 + ((std::process::id() % 900) as u16);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let db_for_http = db.clone();
     // 5 HTTP requests: bad Host port (403), >64 headers (431), GET /api/status (200), POST /api/sessions/fork (200), POST /api/gc (200)
     let http_thread = thread::spawn(move || {
-        serve_dashboard_loopback(&db_for_http, port, token, Some(5)).unwrap()
+        serve_dashboard_on_listener(&db_for_http, listener, token, Some(5)).unwrap()
     });
-    let mut ready = false;
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            ready = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(ready, "dashboard server did not bind in time");
 
     let send_raw_http = |req: &str| -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();

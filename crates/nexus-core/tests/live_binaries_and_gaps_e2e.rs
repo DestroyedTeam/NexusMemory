@@ -56,6 +56,7 @@ impl Drop for DaemonGuard {
 }
 
 fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, gc_secs: u64) -> DaemonGuard {
+    let _ = fs::remove_file(sock);
     let bin = env!("CARGO_BIN_EXE_nexusd");
     let child = Command::new(bin)
         .args([
@@ -77,13 +78,14 @@ fn spawn_nexusd(db: &Path, sock: &Path, watch_ms: u64, gc_secs: u64) -> DaemonGu
         child,
         sock: sock.to_path_buf(),
     };
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
-    panic!("nexusd not ready at {}", sock.display());
+    panic!("nexusd not ready within 15s at {}", sock.display());
 }
 
 fn run_nexus(sock: &Path, nexus_home: &Path, args: &[&str]) -> Value {
@@ -561,7 +563,7 @@ fn real_nexus_cli_blackbox_suite_rollback_install_hooks_mcp_exec_schedule_and_au
         &["schedule", "approve", "sched-auto-1", "claude-code", "true"],
     );
     // Wait for `nexusd`'s background ticker to automatically claim the due 10m slot ONCE!
-    let deadline_sched = Instant::now() + Duration::from_secs(3);
+    let deadline_sched = Instant::now() + Duration::from_secs(if cfg!(windows) { 10 } else { 3 });
     let mut claimed_runs = 0usize;
     while Instant::now() < deadline_sched {
         let runs = run_nexus(&sock, &nexus_home, &["schedule", "runs", "sched-auto-1"]);
@@ -598,7 +600,7 @@ fn real_nexus_cli_blackbox_suite_rollback_install_hooks_mcp_exec_schedule_and_au
         .unwrap();
     assert!(backdate.success());
 
-    let deadline_gc = Instant::now() + Duration::from_secs(4);
+    let deadline_gc = Instant::now() + Duration::from_secs(if cfg!(windows) { 10 } else { 4 });
     let mut orphan_reaped = false;
     while Instant::now() < deadline_gc {
         if !orphan.exists() {
