@@ -27,7 +27,7 @@ use nexus_core::runtime_guards::{
 };
 use nexus_core::scheduler::ScheduleDefinition;
 use nexus_core::service_dashboard::{
-    render_dashboard_snapshot_with_token, serve_dashboard_loopback,
+    render_dashboard_snapshot_with_token, serve_dashboard_on_listener,
 };
 use nexus_core::store::{detect_cloud_sync_provider, EventDraft, EventStore, StoreError};
 use nexus_core::time_util::now_epoch_ms;
@@ -714,16 +714,12 @@ fn gate3_preflight_schema_guard_running_gui_deferred_queue_and_acp_load_catchup(
     drop(store);
 
     // Verify Control Center `POST /api/deferred/flush` endpoint returns 200 OK cleanly
-    let port: u16 = 18850 + ((std::process::id() % 400) as u16);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let db_c = db.clone();
-    let http_srv =
-        thread::spawn(move || serve_dashboard_loopback(&db_c, port, "tok-def", Some(1)).unwrap());
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let http_srv = thread::spawn(move || {
+        serve_dashboard_on_listener(&db_c, listener, "tok-def", Some(1)).unwrap()
+    });
     let flush_http = raw_http(
         port,
         &format!(

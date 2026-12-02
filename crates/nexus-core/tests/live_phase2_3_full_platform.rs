@@ -14,7 +14,7 @@
 use nexus_core::acp_proxy::{AcpClientAction, AcpProxyState, ACP_ERR_SESSION_LOCKED};
 use nexus_core::coordinator::{AcquireMode, AcquireRequest, OsProcessProbe};
 use nexus_core::ipc::{send_ipc_unix, IpcRequest, IpcResponse};
-use nexus_core::service_dashboard::{generate_os_service_manifest, serve_dashboard_loopback};
+use nexus_core::service_dashboard::{generate_os_service_manifest, serve_dashboard_on_listener};
 use nexus_core::storage_gc::GcPolicy;
 use nexus_core::store::{EventDraft, EventStore};
 use nexus_core::time_util::now_epoch_ms;
@@ -723,23 +723,11 @@ fn vault_acp_proxy_vfs_lru_service_manifests_and_dashboard_e2e() {
     let token = "test-dash-token-42";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let free_port = listener.local_addr().unwrap().port();
-    drop(listener);
 
     let db_for_srv = db.clone();
     let srv_handle = thread::spawn(move || {
-        serve_dashboard_loopback(&db_for_srv, free_port, token, Some(3)).unwrap()
+        serve_dashboard_on_listener(&db_for_srv, listener, token, Some(3)).unwrap()
     });
-    // Wait briefly for listener bind
-    let mut connected = false;
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", free_port)).is_ok() {
-            // Note: we don't want to burn a request slot, so send real request #1 directly below!
-            connected = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    let _ = connected;
     let http_get = |req: &str| -> String {
         for _ in 0..30 {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", free_port)) {
