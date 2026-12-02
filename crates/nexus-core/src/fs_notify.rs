@@ -393,6 +393,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
+    #[cfg(unix)]
     use super::WaitWakeup;
     use std::path::PathBuf;
 

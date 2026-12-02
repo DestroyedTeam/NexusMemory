@@ -34,7 +34,11 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 fn short_sock(tag: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/nxmb-{tag}-{}.sock", std::process::id()))
+    if cfg!(unix) {
+        PathBuf::from(format!("/tmp/nxmb-{tag}-{}.sock", std::process::id()))
+    } else {
+        std::env::temp_dir().join(format!("nxmb-{tag}-{}.sock", std::process::id()))
+    }
 }
 
 struct DaemonGuard {

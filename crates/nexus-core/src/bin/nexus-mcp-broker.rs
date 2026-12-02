@@ -18,7 +18,9 @@ use nexus_core::mcp_broker::{
 use nexus_core::vault::{
     default_private_vault_path, OsKeychainVault, PrivateFileVault, SecretVault,
 };
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;

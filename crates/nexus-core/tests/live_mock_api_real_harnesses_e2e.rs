@@ -67,12 +67,20 @@ impl Drop for ChildGuard {
 }
 
 fn bin_path(name: &str) -> PathBuf {
-    let cur = std::env::current_exe().expect("current_exe");
-    let target_dir = cur
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target debug dir");
-    target_dir.join(name)
+    match name {
+        "nexus" => PathBuf::from(env!("CARGO_BIN_EXE_nexus")),
+        "nexusd" => PathBuf::from(env!("CARGO_BIN_EXE_nexusd")),
+        "nexus-hook" => PathBuf::from(env!("CARGO_BIN_EXE_nexus-hook")),
+        "nexus-acp-proxy" => PathBuf::from(env!("CARGO_BIN_EXE_nexus-acp-proxy")),
+        "nexus-mcp-broker" => PathBuf::from(env!("CARGO_BIN_EXE_nexus-mcp-broker")),
+        other => {
+            let cur = std::env::current_exe().expect("current_exe");
+            cur.parent()
+                .and_then(|p| p.parent())
+                .expect("target debug dir")
+                .join(other)
+        }
+    }
 }
 
 fn cli_available(bin: &str) -> bool {

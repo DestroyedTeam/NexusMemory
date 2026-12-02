@@ -766,7 +766,17 @@ fn phase4_packaging_artifacts_and_macos_app_bundle_smoke_e2e() {
             .unwrap_or(false)
     {
         let app_out_dir = tmp.path().join("mac-out");
-        let debug_bin_dir = bin_path("nexus").parent().unwrap().to_path_buf();
+        let staged_bin_dir = tmp.path().join("rust-debug-bins");
+        fs::create_dir_all(&staged_bin_dir).unwrap();
+        for name in [
+            "nexus",
+            "nexusd",
+            "nexus-hook",
+            "nexus-acp-proxy",
+            "nexus-mcp-broker",
+        ] {
+            fs::copy(bin_path(name), staged_bin_dir.join(name)).expect("stage debug binary");
+        }
         let build_app = Command::new("python3")
             .args([
                 root.join("packaging/macos/build_macos_app.py")
@@ -775,7 +785,7 @@ fn phase4_packaging_artifacts_and_macos_app_bundle_smoke_e2e() {
                 "--out-dir",
                 app_out_dir.to_string_lossy().as_ref(),
                 "--rust-bin-dir",
-                debug_bin_dir.to_string_lossy().as_ref(),
+                staged_bin_dir.to_string_lossy().as_ref(),
             ])
             .output()
             .expect("build_macos_app.py");

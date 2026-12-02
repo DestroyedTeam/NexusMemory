@@ -42,7 +42,11 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 fn short_sock(tag: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/nxms1-{tag}-{}.sock", std::process::id()))
+    if cfg!(unix) {
+        PathBuf::from(format!("/tmp/nxms1-{tag}-{}.sock", std::process::id()))
+    } else {
+        std::env::temp_dir().join(format!("nxms1-{tag}-{}.sock", std::process::id()))
+    }
 }
 
 fn msg_draft(sid: &str, eid: &str, role: &str, text: &str, title: Option<&str>) -> EventDraft {

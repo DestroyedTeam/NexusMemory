@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 pub const VAULT_SERVICE_NAME: &str = "nexus-memory";
@@ -134,6 +135,7 @@ impl SecretVault for PrivateFileVault {
 /// OS-native Keychain bridge (`security` on macOS, `secret-tool` on Linux) with optional fallback path.
 #[derive(Debug, Clone)]
 pub struct OsKeychainVault {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     service: String,
     index_path: Option<PathBuf>,
 }
@@ -146,6 +148,7 @@ impl OsKeychainVault {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     fn record_key_index(&self, key: &str, add: bool) {
         let Some(ref p) = self.index_path else { return };
         let mut keys: Vec<String> = p
