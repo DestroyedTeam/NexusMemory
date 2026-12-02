@@ -1,0 +1,860 @@
+//! Stage 1 Comprehensive E2E Suite (`v0.7.0` / Schema v6):
+//! 1. SQLite FTS5 Full-Text Search (English, punctuated `"PR #42"`, CJK `"实时同步"` fallback,
+//!    project filtering, and idempotent v5 -> v6 FTS5 backfill migration).
+//! 2. Safe One-Click Session Fork (`relation_kind = "fork"`) on locked sessions & Quarantined
+//!    Conflict Resolution (`promote_fork` with secret redaction + `dismiss`).
+//! 3. Hardened Local Control Center (`127.0.0.1`) HTTP REST API & Security Defenses
+//!    (401 unauthenticated, 403 DNS-rebinding Host, 403 cross-origin POST CSRF, 405 Method,
+//!    204 `/favicon.ico`, CSP/X-Frame-Options/nosniff/no-store headers, and all interactive
+//!    `GET`/`POST` endpoints with zero secret leakage).
+//! 4. Real `nexusd` + `nexus` CLI Black-Box Suite (`sessions`, `search`, `fork`, `conflicts`,
+//!    `conflict-resolve`).
+
+use nexus_core::coordinator::{
+    AcquireMode, AcquireOutcome, AcquireRequest, OsProcessProbe, DEFAULT_LEASE_TTL_MS,
+    DEFAULT_WAIT_TIMEOUT_MS,
+};
+use nexus_core::ipc::{send_ipc_unix, IpcRequest, IpcResponse};
+use nexus_core::scheduler::ScheduleDefinition;
+use nexus_core::service_dashboard::serve_dashboard_loopback;
+use nexus_core::store::{EventDraft, EventStore};
+use nexus_core::time_util::now_epoch_ms;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nxm-s1-{tag}-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn short_sock(tag: &str) -> PathBuf {
+    if cfg!(unix) {
+        PathBuf::from(format!("/tmp/nxms1-{tag}-{}.sock", std::process::id()))
+    } else {
+        std::env::temp_dir().join(format!("nxms1-{tag}-{}.sock", std::process::id()))
+    }
+}
+
+fn msg_draft(sid: &str, eid: &str, role: &str, text: &str, title: Option<&str>) -> EventDraft {
+    let mut payload = BTreeMap::new();
+    payload.insert("role".into(), Value::String(role.into()));
+    payload.insert("text".into(), Value::String(text.into()));
+    if let Some(t) = title {
+        payload.insert("title".into(), Value::String(t.into()));
+    }
+    EventDraft {
+        event_id: eid.into(),
+        session_id: sid.into(),
+        actor_id: "test:seed".into(),
+        fencing_token: "1".into(),
+        event_type: "message.appended".into(),
+        recorded_at: "2026-12-01T10:00:00Z".into(),
+        payload,
+    }
+}
+
+struct DaemonGuard {
+    child: Child,
+    sock: PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = send_ipc_unix(&self.sock, &IpcRequest::Shutdown);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.sock);
+    }
+}
+
+fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
+    let bin = env!("CARGO_BIN_EXE_nexusd");
+    let child = Command::new(bin)
+        .args([
+            "--db",
+            &db.to_string_lossy(),
+            "--socket",
+            &sock.to_string_lossy(),
+            "--watch-interval-ms",
+            "0",
+            "--gc-interval-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nexusd");
+    let guard = DaemonGuard {
+        child,
+        sock: sock.to_path_buf(),
+    };
+    for _ in 0..100 {
+        if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
+            return guard;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("nexusd not ready at {}", sock.display());
+}
+
+fn run_nexus(sock: &Path, nexus_home: &Path, args: &[&str]) -> Value {
+    let bin = env!("CARGO_BIN_EXE_nexus");
+    let out = Command::new(bin)
+        .env("NEXUS_MEMORY_HOME", nexus_home)
+        .arg("--socket")
+        .arg(sock)
+        .args(args)
+        .output()
+        .expect("run nexus");
+    assert!(
+        out.status.success(),
+        "nexus {:?} failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON from nexus CLI")
+}
+
+fn send_raw_http(port: u16, raw_req: &str) -> (String, String) {
+    for _ in 0..40 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if let Some((head, body)) = resp.split_once("\r\n\r\n") {
+                return (head.to_string(), body.to_string());
+            }
+            return (resp, String::new());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("HTTP server on 127.0.0.1:{port} did not respond");
+}
+
+#[test]
+fn fts5_search_english_cjk_punctuation_project_filter_and_v5_backfill() {
+    let root = tmp_dir("fts5");
+    let db = root.join("canonical.sqlite");
+    let now = now_epoch_ms();
+
+    {
+        let mut store = EventStore::open(&db).unwrap();
+        assert_eq!(
+            store.doctor_report().unwrap().schema_version,
+            nexus_core::store::CURRENT_STORE_SCHEMA_VERSION
+        );
+
+        store
+            .upsert_project("proj-core", "/ws/core", "Core Engine", None, now)
+            .unwrap();
+        store
+            .upsert_project("proj-sec", "/ws/sec", "Security Vault", None, now)
+            .unwrap();
+
+        store
+            .append_next(msg_draft(
+                "sess-en",
+                "e-en-1",
+                "user",
+                "Investigate wal_checkpoint truncation in PR #42 before shipping.",
+                Some("WAL Truncation Audit"),
+            ))
+            .unwrap();
+        store
+            .assign_session_project("sess-en", "proj-core", Some("/ws/core"), now)
+            .unwrap();
+
+        store
+            .append_next(msg_draft(
+                "sess-cjk",
+                "e-cjk-1",
+                "assistant",
+                "已完成多客户端实时同步架构验证与加密审计。",
+                Some("中文实时同步验证"),
+            ))
+            .unwrap();
+        store
+            .assign_session_project("sess-cjk", "proj-sec", Some("/ws/sec"), now)
+            .unwrap();
+
+        // 1. English FTS5 bm25 query
+        let hits_en = store
+            .search_sessions_fts("wal_checkpoint", None, 20)
+            .unwrap();
+        assert_eq!(hits_en.len(), 1);
+        assert_eq!(hits_en[0].session_id, "sess-en");
+        assert_eq!(hits_en[0].match_mode, "fts5");
+        assert!(hits_en[0].snippet.contains("[wal_checkpoint]"));
+
+        // 2. Punctuated token query (`PR #42`)
+        let hits_pr = store.search_sessions_fts("PR #42", None, 20).unwrap();
+        assert_eq!(hits_pr.len(), 1);
+        assert_eq!(hits_pr[0].session_id, "sess-en");
+
+        // 3. Chinese substring query (`实时同步`)
+        let hits_cjk = store.search_sessions_fts("实时同步", None, 20).unwrap();
+        assert_eq!(hits_cjk.len(), 1);
+        assert_eq!(hits_cjk[0].session_id, "sess-cjk");
+        assert!(hits_cjk[0].snippet.contains("[实时同步]"));
+
+        // 4. Project filtering isolates results cleanly
+        let hits_filtered_miss = store
+            .search_sessions_fts("wal_checkpoint", Some("proj-sec"), 20)
+            .unwrap();
+        assert!(hits_filtered_miss.is_empty());
+        let hits_filtered_ok = store
+            .search_sessions_fts("实时同步", Some("proj-sec"), 20)
+            .unwrap();
+        assert_eq!(hits_filtered_ok.len(), 1);
+    }
+
+    // 5. Simulate an existing Schema v5 DB (wipe FTS table + set version=5) and prove
+    //    `EventStore::open` upgrades cleanly to v6 and backfills every existing event!
+    {
+        let raw = Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM session_events_fts", []).unwrap();
+        raw.execute_batch("PRAGMA user_version = 5;").unwrap();
+    }
+    {
+        let store = EventStore::open(&db).unwrap();
+        assert_eq!(
+            store.doctor_report().unwrap().schema_version,
+            nexus_core::store::CURRENT_STORE_SCHEMA_VERSION
+        );
+        let backfilled_en = store
+            .search_sessions_fts("wal_checkpoint", None, 10)
+            .unwrap();
+        assert_eq!(backfilled_en.len(), 1);
+        let backfilled_cjk = store.search_sessions_fts("加密审计", None, 10).unwrap();
+        assert_eq!(backfilled_cjk.len(), 1);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_fork_and_quarantined_conflict_promote_and_dismiss() {
+    let root = tmp_dir("fork-conflict");
+    let db = root.join("canonical.sqlite");
+    let mut store = EventStore::open(&db).unwrap();
+    let probe = OsProcessProbe;
+    let now = now_epoch_ms();
+
+    store
+        .upsert_project("proj-main", "/ws/main", "Main App", None, now)
+        .unwrap();
+    store
+        .append_next(msg_draft(
+            "sess-parent",
+            "p-1",
+            "user",
+            "Initial architecture plan for Nexus Memory.",
+            Some("Parent Locked Session"),
+        ))
+        .unwrap();
+    store
+        .append_next(msg_draft(
+            "sess-parent",
+            "p-2",
+            "assistant",
+            "Locked by Claude Code while executing refactor.",
+            None,
+        ))
+        .unwrap();
+    store
+        .assign_session_project("sess-parent", "proj-main", Some("/ws/main"), now)
+        .unwrap();
+
+    // Acquire live write lock on parent session
+    let lock = store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: "sess-parent".into(),
+                actor_id: "harness:claude-code:pid:live".into(),
+                harness_id: "claude-code".into(),
+                owner_pid: Some(std::process::id()),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+                wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+                now_ms: now,
+            },
+            &probe,
+        )
+        .unwrap();
+    assert!(matches!(lock, AcquireOutcome::Granted { .. }));
+
+    // Fork the locked parent session -> produces an UNLOCKED child with full lineage & history!
+    let fork_rep = store
+        .fork_session(
+            "sess-parent",
+            Some("sess-fork-custom"),
+            Some("Safe Parallel Branch"),
+            now + 10,
+        )
+        .unwrap();
+    assert_eq!(fork_rep.new_session_id, "sess-fork-custom");
+    assert_eq!(fork_rep.root_session_id, "sess-parent");
+    assert_eq!(fork_rep.copied_events, 2);
+    assert_eq!(fork_rep.head_sequence, 3); // 1 session.forked + 2 copied message.appended
+
+    let summaries = store.list_all_sessions(50).unwrap();
+    let fork_sum = summaries
+        .iter()
+        .find(|s| s.session_id == "sess-fork-custom")
+        .expect("fork summary present");
+    assert!(!fork_sum.is_locked);
+    assert_eq!(fork_sum.relation_kind.as_deref(), Some("fork"));
+    assert_eq!(fork_sum.parent_session_id.as_deref(), Some("sess-parent"));
+    assert_eq!(fork_sum.project_id.as_deref(), Some("proj-main"));
+
+    // Quarantined conflicts with a secret embedded in divergent delta preview -> MUST be redacted!
+    let fake_secret = "sk-proj-FAKE_SECRET_TOKEN_9876543210abcdef";
+    let mut c_payload = BTreeMap::new();
+    c_payload.insert(
+        "divergent_delta_preview".into(),
+        Value::String(format!(
+            "Unhooked Codex edit referencing {fake_secret} and unique_fork_marker"
+        )),
+    );
+    let c1 = store
+        .record_conflict_quarantine(
+            "sess-parent",
+            "codex",
+            "watcher:codex",
+            None,
+            "unhooked_concurrent_mutation_during_foreign_lock",
+            &c_payload,
+            now + 20,
+        )
+        .unwrap();
+    let c2 = store
+        .record_conflict_quarantine(
+            "sess-parent",
+            "cursor",
+            "watcher:cursor",
+            None,
+            "unhooked_concurrent_mutation_during_foreign_lock",
+            &BTreeMap::new(),
+            now + 21,
+        )
+        .unwrap();
+
+    // `list_all_quarantined_conflicts` redacts secrets on read!
+    let all_c = store.list_all_quarantined_conflicts().unwrap();
+    assert_eq!(all_c.len(), 2);
+    for c in &all_c {
+        assert!(
+            !c.raw_payload_json.contains(fake_secret),
+            "plaintext secret leaked in conflict listing!"
+        );
+    }
+
+    // Promote conflict #1 into a safe fork session (redacted!)
+    let res1 = store
+        .resolve_quarantined_conflict(&c1.conflict_id, "promote_fork", now + 30)
+        .unwrap();
+    assert_eq!(res1.remaining_conflicts, 1);
+    let promoted_sid = res1.created_fork_session_id.expect("promoted fork id");
+    let promoted_events = store.list_session(&promoted_sid).unwrap();
+    let last_text = promoted_events
+        .last()
+        .unwrap()
+        .payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(last_text.contains("unique_fork_marker"));
+    assert!(
+        !last_text.contains(fake_secret),
+        "plaintext secret leaked into promoted fork!"
+    );
+
+    // Dismiss conflict #2 cleanly
+    let res2 = store
+        .resolve_quarantined_conflict(&c2.conflict_id, "dismiss", now + 40)
+        .unwrap();
+    assert_eq!(res2.remaining_conflicts, 0);
+    assert!(res2.created_fork_session_id.is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hardened_control_center_http_api_security_and_all_mutations() {
+    let root = tmp_dir("http-api");
+    let db = root.join("canonical.sqlite");
+    let probe = OsProcessProbe;
+    let now = now_epoch_ms();
+    let fake_gh_token = "ghp_SUPERSECRETGITHUBTOKEN1234567890abcd";
+
+    let c1_id: String;
+    let c2_id: String;
+    {
+        let mut store = EventStore::open(&db).unwrap();
+        store
+            .upsert_project("proj-demo", "/ws/demo", "Demo App", None, now)
+            .unwrap();
+        store
+            .append_next(msg_draft(
+                "sess-api-1",
+                "a1",
+                "user",
+                "Check github MCP integration and 实时同步 status",
+                Some("Control Center Demo Session"),
+            ))
+            .unwrap();
+        store
+            .assign_session_project("sess-api-1", "proj-demo", Some("/ws/demo"), now)
+            .unwrap();
+        store
+            .upsert_section_membership(
+                "sec-sprint",
+                "Core Sprint",
+                "t3code",
+                "sess-api-1",
+                None,
+                now,
+            )
+            .unwrap();
+
+        // Active lock
+        store
+            .acquire_session_lock(
+                AcquireRequest {
+                    session_id: "sess-api-1".into(),
+                    actor_id: "harness:claude-code:pid:live".into(),
+                    harness_id: "claude-code".into(),
+                    owner_pid: Some(std::process::id()),
+                    proc_start_tag: None,
+                    mode: AcquireMode::InteractiveFailFast,
+                    lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+                    wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+                    now_ms: now,
+                },
+                &probe,
+            )
+            .unwrap();
+
+        // 2 conflicts
+        let mut cp = BTreeMap::new();
+        cp.insert(
+            "divergent_delta_preview".into(),
+            Value::String(format!("Codex conflict with {fake_gh_token}")),
+        );
+        c1_id = store
+            .record_conflict_quarantine(
+                "sess-api-1",
+                "codex",
+                "watcher:codex",
+                None,
+                "foreign_lock",
+                &cp,
+                now,
+            )
+            .unwrap()
+            .conflict_id;
+        c2_id = store
+            .record_conflict_quarantine(
+                "sess-api-1",
+                "pi",
+                "watcher:pi",
+                None,
+                "foreign_lock",
+                &BTreeMap::new(),
+                now + 1,
+            )
+            .unwrap()
+            .conflict_id;
+
+        // Sanitized MCP servers (BOTH GITHUB_TOKEN and postgres:// DATABASE_URL must be stripped!)
+        let fake_db_url = "postgres://admin:supersecretpw@db.internal:5432/prod";
+        let spec = json!({
+            "command": "npx",
+            "args": ["-y", "@mcp/github"],
+            "env": {
+                "GITHUB_TOKEN": fake_gh_token,
+                "DATABASE_URL": fake_db_url
+            }
+        });
+        let (mcp_entry, _) = store
+            .upsert_mcp_server_raw("github", "user", "", "claude-code", &spec, now)
+            .unwrap();
+        assert_eq!(mcp_entry.stripped_secret_keys.len(), 2);
+        assert_eq!(
+            mcp_entry
+                .env_template
+                .get("DATABASE_URL")
+                .map(String::as_str),
+            Some("${DATABASE_URL}")
+        );
+
+        // Rule, P2 Plugin (starts disabled), Schedule (starts disabled)
+        store
+            .upsert_rule_raw(
+                "global-style",
+                "user",
+                "",
+                "claude-code",
+                "# Always run tests\n",
+                now,
+            )
+            .unwrap();
+        store
+            .register_plugin(
+                "plug-p2-hook",
+                "Audit Hook",
+                "P2_hook",
+                "shell",
+                "claude-code",
+                "user",
+                BTreeMap::new(),
+                now,
+            )
+            .unwrap();
+        store
+            .register_schedule(
+                ScheduleDefinition {
+                    schedule_id: "sched-nightly".into(),
+                    name: "Nightly Lint".into(),
+                    trigger_kind: "interval".into(),
+                    trigger_expr: "3600000".into(),
+                    timezone: "UTC".into(),
+                    session_mode: "fresh_session".into(),
+                    bound_session_id: None,
+                    workspace_cwd: Some("/ws/demo".into()),
+                    prompt_template: "Run nightly lint".into(),
+                    on_lock_conflict: "queue_fifo".into(),
+                    ownership_mode: "nexus_central".into(),
+                    active_executor_harness: "codex".into(),
+                    enabled: false,
+                    approved_at_ms: None,
+                    updated_at_ms: now,
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let token = "sec-tok-v7";
+    let db_srv = db.clone();
+    // Exact request budget: 17 requests below
+    let srv =
+        thread::spawn(move || serve_dashboard_loopback(&db_srv, port, token, Some(17)).unwrap());
+
+    // 1. `/favicon.ico` returns 204 (no console errors in real browsers)
+    let (h, _) = send_raw_http(
+        port,
+        &format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 204 No Content"), "got {h}");
+
+    // 2. Unauthenticated GET /api/status -> 401
+    let (h, _) = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 3. DNS rebinding evil Host header -> 403
+    let (h, _) = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: evil.attacker.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 4. Unsupported HTTP method -> 405
+    let (h, _) = send_raw_http(
+        port,
+        &format!("DELETE /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+    // 5. Cross-origin POST CSRF attempt -> 403
+    let csrf_body = r#"{"session_id":"sess-api-1"}"#;
+    let (h, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/locks/force-unlock HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{csrf_body}",
+            csrf_body.len()
+        ),
+    );
+    assert!(h.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 6. POST with query token only (missing Bearer header) -> 401
+    let (h, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/locks/force-unlock?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{csrf_body}",
+            csrf_body.len()
+        ),
+    );
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 7. Authenticated GET / -> HTML UI + strict security headers
+    let (h, html) = send_raw_http(
+        port,
+        &format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"));
+    assert!(h.contains("X-Content-Type-Options: nosniff"));
+    assert!(h.contains("X-Frame-Options: DENY"));
+    assert!(h.contains("Content-Security-Policy:"));
+    assert!(h.contains("Cache-Control: no-store"));
+    assert!(html.contains("Nexus Memory v2 Control Center"));
+    assert!(html.contains(&format!("\"{token}\"")));
+
+    // 8. GET /api/status -> complete JSON + ZERO plaintext secrets!
+    let (h, body) = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        !body.contains(fake_gh_token),
+        "secret leaked in /api/status!"
+    );
+    assert!(
+        !body.contains("supersecretpw"),
+        "DATABASE_URL password leaked in /api/status!"
+    );
+    let st: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st["schema"], "nexus.dashboard.v1");
+    assert_eq!(st["active_locks"].as_array().unwrap().len(), 1);
+    assert_eq!(st["conflicts"].as_array().unwrap().len(), 2);
+    assert_eq!(st["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(st["sections"].as_array().unwrap().len(), 1);
+    assert_eq!(st["mcp_servers"].as_array().unwrap().len(), 1);
+    assert_eq!(st["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(st["plugins"][0]["enabled"], false);
+    assert_eq!(st["schedules"][0]["enabled"], false);
+
+    // 9. GET /api/search with percent-encoded Chinese (`%E5%90%8C%E6%AD%A5` = "同步")
+    let (h, body) = send_raw_http(
+        port,
+        &format!("GET /api/search?q=%E5%90%8C%E6%AD%A5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"));
+    let sr: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sr["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(sr["hits"][0]["session_id"], "sess-api-1");
+
+    // 10. GET /api/sessions/sess-api-1 -> full timeline
+    let (h, body) = send_raw_http(
+        port,
+        &format!("GET /api/sessions/sess-api-1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"));
+    let det: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(det["events"].as_array().unwrap().len(), 1);
+
+    let post_json = |path: &str, payload: Value| -> Value {
+        let s = serde_json::to_string(&payload).unwrap();
+        let (hdr, resp_body) = send_raw_http(
+            port,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}",
+                s.len()
+            ),
+        );
+        assert!(
+            hdr.starts_with("HTTP/1.1 200 OK"),
+            "POST {path} failed: {hdr}\n{resp_body}"
+        );
+        assert!(
+            !resp_body.contains(fake_gh_token),
+            "secret leaked in POST {path}!"
+        );
+        serde_json::from_str(&resp_body).unwrap()
+    };
+
+    // 11. POST /api/sessions/fork
+    let fork_r = post_json(
+        "/api/sessions/fork",
+        json!({"source_session_id": "sess-api-1"}),
+    );
+    assert_eq!(fork_r["fork"]["copied_events"], 1);
+
+    // 12. POST /api/locks/force-unlock
+    let unlock_r = post_json(
+        "/api/locks/force-unlock",
+        json!({"session_id": "sess-api-1"}),
+    );
+    assert!(unlock_r["new_fencing_token"].as_str().is_some());
+
+    // 13 & 14. POST /api/conflicts/resolve (`promote_fork` + `dismiss`)
+    let cr1 = post_json(
+        "/api/conflicts/resolve",
+        json!({"conflict_id": c1_id, "action": "promote_fork"}),
+    );
+    assert_eq!(cr1["resolution"]["remaining_conflicts"], 1);
+    assert!(cr1["resolution"]["created_fork_session_id"]
+        .as_str()
+        .is_some());
+    let cr2 = post_json(
+        "/api/conflicts/resolve",
+        json!({"conflict_id": c2_id, "action": "dismiss"}),
+    );
+    assert_eq!(cr2["resolution"]["remaining_conflicts"], 0);
+
+    // 15. POST /api/plugins/approve
+    let pr = post_json(
+        "/api/plugins/approve",
+        json!({"plugin_id": "plug-p2-hook", "enabled": true}),
+    );
+    assert_eq!(pr["plugin"]["enabled"], true);
+
+    // 16. POST /api/schedules/approve
+    let scr = post_json(
+        "/api/schedules/approve",
+        json!({"schedule_id": "sched-nightly", "active_executor_harness": "codex", "enabled": true}),
+    );
+    assert_eq!(scr["schedule"]["enabled"], true);
+
+    // 17. POST /api/gc
+    let gcr = post_json("/api/gc", json!({}));
+    assert_eq!(gcr["report"]["wal_checkpoint_busy"], 0);
+
+    srv.join().unwrap();
+
+    // Verify all mutations persisted cleanly to SQLite!
+    let mut verify = EventStore::open(&db).unwrap();
+    assert!(verify
+        .list_active_locks(now_epoch_ms(), &probe)
+        .unwrap()
+        .is_empty());
+    assert!(verify.list_all_quarantined_conflicts().unwrap().is_empty());
+    assert_eq!(verify.list_all_sessions(50).unwrap().len(), 3); // original + manual fork + conflict fork
+    assert!(verify.list_plugins().unwrap()[0].enabled);
+    assert!(verify.list_schedules().unwrap()[0].enabled);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_nexus_cli_sessions_search_fork_and_conflict_resolve_blackbox() {
+    let root = tmp_dir("cli-s1");
+    let nexus_home = root.join("nexus-home");
+    let db = nexus_home.join("canonical.sqlite");
+    let sock = short_sock("clis1");
+    fs::create_dir_all(&nexus_home).unwrap();
+
+    let now = now_epoch_ms();
+    let cid1: String;
+    let cid2: String;
+    {
+        let mut store = EventStore::open(&db).unwrap();
+        store
+            .upsert_project("proj-cli", "/ws/cli", "CLI Project", None, now)
+            .unwrap();
+        store
+            .append_next(msg_draft(
+                "sess-cli-1",
+                "c1",
+                "user",
+                "CLI blackbox search verifies FTS5 and 跨端同步!",
+                Some("CLI Session Alpha"),
+            ))
+            .unwrap();
+        store
+            .assign_session_project("sess-cli-1", "proj-cli", Some("/ws/cli"), now)
+            .unwrap();
+        cid1 = store
+            .record_conflict_quarantine(
+                "sess-cli-1",
+                "codex",
+                "watcher:codex",
+                None,
+                "busy",
+                &BTreeMap::new(),
+                now,
+            )
+            .unwrap()
+            .conflict_id;
+        cid2 = store
+            .record_conflict_quarantine(
+                "sess-cli-1",
+                "zed",
+                "watcher:zed",
+                None,
+                "busy",
+                &BTreeMap::new(),
+                now + 1,
+            )
+            .unwrap()
+            .conflict_id;
+    }
+
+    let _daemon = spawn_nexusd(&db, &sock);
+
+    // 1. `nexus sessions`
+    let s_list = run_nexus(&sock, &nexus_home, &["sessions", "20"]);
+    assert_eq!(s_list["kind"], "sessions_listed");
+    assert_eq!(s_list["sessions"].as_array().unwrap().len(), 1);
+
+    // 2. `nexus search` (English + CJK + project filter)
+    let hit_en = run_nexus(
+        &sock,
+        &nexus_home,
+        &["search", "FTS5", "--project-id", "proj-cli"],
+    );
+    assert_eq!(hit_en["kind"], "search_results");
+    assert_eq!(hit_en["hits"].as_array().unwrap().len(), 1);
+
+    let hit_cjk = run_nexus(&sock, &nexus_home, &["search", "跨端同步"]);
+    assert_eq!(hit_cjk["hits"].as_array().unwrap().len(), 1);
+
+    // 3. `nexus fork`
+    let forked = run_nexus(
+        &sock,
+        &nexus_home,
+        &[
+            "fork",
+            "sess-cli-1",
+            "--title",
+            "CLI Forked Branch",
+            "--new-id",
+            "sess-cli-fork1",
+        ],
+    );
+    assert_eq!(forked["kind"], "session_forked");
+    assert_eq!(forked["report"]["new_session_id"], "sess-cli-fork1");
+
+    // 4. `nexus conflicts` (all) + `nexus conflict-resolve` (promote_fork & dismiss)
+    let confs = run_nexus(&sock, &nexus_home, &["conflicts"]);
+    assert_eq!(confs["conflicts"].as_array().unwrap().len(), 2);
+
+    let prom = run_nexus(
+        &sock,
+        &nexus_home,
+        &["conflict-resolve", &cid1, "promote_fork"],
+    );
+    assert_eq!(prom["kind"], "conflict_resolved");
+    assert_eq!(prom["report"]["remaining_conflicts"], 1);
+
+    let dism = run_nexus(&sock, &nexus_home, &["conflict-resolve", &cid2, "dismiss"]);
+    assert_eq!(dism["report"]["remaining_conflicts"], 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

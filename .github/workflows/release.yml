@@ -1,0 +1,185 @@
+name: Release — Nexus Memory System (macOS .app/.dmg + Windows .exe/.msi + Linux .deb/.rpm/.tar.gz + Agent Skill)
+
+on:
+  push:
+    tags:
+      - "v[1-9]*"
+      - "system-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --manifest-path crates/nexus-core/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/nexus-core/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/nexus-core/Cargo.toml
+      - run: python -m pip install --upgrade pip pytest
+      - run: python -W error -m compileall -q src tests
+      - env:
+          PYTHONPATH: src
+        run: python -m pytest -q -p no:cacheprovider --ignore=tests/test_gui_playwright_e2e.py tests
+
+  build-macos:
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Rust v2 release binaries & native macOS Nexus Memory.app + .dmg
+        env:
+          NEXUS_MACOS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          cargo build --release --manifest-path crates/nexus-core/Cargo.toml
+          python packaging/macos/build_macos_app.py --dmg
+          codesign --verify --deep --strict "dist/Nexus Memory.app"
+          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
+          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --nexus --version
+          mkdir -p release-assets
+          ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory.app" "release-assets/Nexus-Memory-macOS-arm64.zip"
+          cp dist/Nexus-Memory-macOS-*.dmg release-assets/
+          (cd release-assets && shasum -a 256 Nexus-Memory-macOS-* > SHA256SUMS-macos.txt)
+      - name: Optional Apple notarization (when credentials configured)
+        if: env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          DMG=$(ls release-assets/Nexus-Memory-macOS-*.dmg)
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-bundle
+          path: release-assets/*
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Windows Rust v2 + NexusMemory.exe + optional WiX MSI
+        shell: pwsh
+        run: |
+          .\packaging\windows\build_windows.ps1
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "dist\NexusMemory.exe" "release-assets\NexusMemory-Windows-x64.exe"
+          Copy-Item "dist\NexusMemory-Windows-x64.zip" "release-assets\NexusMemory-Windows-x64.zip"
+          if (Test-Path "dist\NexusMemory-Windows-x64.msi") {
+            Copy-Item "dist\NexusMemory-Windows-x64.msi" "release-assets\NexusMemory-Windows-x64.msi"
+          }
+          $lines = @()
+          Get-ChildItem release-assets\NexusMemory-* | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-assets\SHA256SUMS-windows.txt"), ($lines -join "`n") + "`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-bundle
+          path: release-assets/*
+
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Linux Rust v2 + .deb + portable .tar.gz + optional .rpm
+        run: |
+          cargo build --release --manifest-path crates/nexus-core/Cargo.toml
+          python packaging/linux/build_deb.py
+          python packaging/linux/build_tarball_and_rpm.py
+          mkdir -p release-assets
+          DEB=$(ls dist/nexus-memory_*.deb)
+          TAR=$(ls dist/nexus-memory-*.tar.gz)
+          dpkg-deb --info "$DEB"
+          sudo dpkg -i "$DEB"
+          nexus --version
+          nexusd --version
+          nexus-memory --version
+          nexus-memory-desktop --self-test
+          cp "$DEB" "$TAR" release-assets/
+          if command -v rpmbuild >/dev/null 2>&1; then
+            mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            mkdir -p /tmp/rpmbuild/SOURCES/{bin,systemd,sdk}
+            cp crates/nexus-core/target/release/{nexus,nexusd,nexus-hook,nexus-acp-proxy,nexus-mcp-broker} /tmp/rpmbuild/SOURCES/bin/
+            cp schemas/nexus.adapter.v1.schema.json /tmp/rpmbuild/SOURCES/sdk/
+            printf '[Unit]\nDescription=Nexus Memory v2 Daemon\n[Service]\nExecStart=/usr/bin/nexusd\n[Install]\nWantedBy=default.target\n' > /tmp/rpmbuild/SOURCES/systemd/nexusd.service
+            rpmbuild --define "_topdir /tmp/rpmbuild" -bb packaging/linux/nexus-memory.spec
+            cp /tmp/rpmbuild/RPMS/*/*.rpm release-assets/
+          fi
+          (cd release-assets && sha256sum nexus-memory* > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-bundle
+          path: release-assets/*
+
+  build-skill:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package self-contained Cross-Harness Agent Skill + Adapter SDK Schema
+        run: |
+          mkdir -p /tmp/skill-stage/nexus-memory/lib /tmp/skill-stage/nexus-memory/schemas release-assets
+          cp -R skills/nexus-memory-migrate/* /tmp/skill-stage/nexus-memory/
+          cp -R src/nexus_memory /tmp/skill-stage/nexus-memory/lib/nexus_memory
+          cp schemas/nexus.adapter.v1.schema.json /tmp/skill-stage/nexus-memory/schemas/
+          chmod +x /tmp/skill-stage/nexus-memory/scripts/run_nexus.sh
+          (cd /tmp/skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-skill.zip" nexus-memory)
+          sha256sum release-assets/nexus-memory-skill.zip | sed 's|release-assets/||' > release-assets/SHA256SUMS-skill.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skill-bundle
+          path: release-assets/*
+
+  publish:
+    needs: [build-macos, build-windows, build-linux, build-skill]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/system-v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Merge SHA256SUMS
+        run: |
+          cat artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
+          rm -f artifacts/SHA256SUMS-*.txt
+          ls -la artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/Nexus-Memory-macOS-*
+            artifacts/NexusMemory-Windows-x64.*
+            artifacts/nexus-memory*
+            artifacts/SHA256SUMS.txt

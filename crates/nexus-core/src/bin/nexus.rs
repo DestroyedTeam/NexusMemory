@@ -1,0 +1,1592 @@
+//! `nexus` — Operator CLI for Nexus Memory v2 (`nexusd` status, locks, live sync, resources, watcher, schedules, GC/doctor, Vault, service manifests, dashboard, hooks).
+use nexus_core::adapter_sdk::{
+    ingest_declarative_session, install_adapter_manifest, list_installed_adapters,
+    load_adapter_manifest_file, load_installed_adapter, project_declarative_session,
+    remove_adapter_manifest, validate_adapter_manifest,
+};
+use nexus_core::adapters::build_harness_hooks_config;
+use nexus_core::coordinator::{AcquireMode, OsProcessProbe};
+use nexus_core::ipc::{
+    default_db_path, default_nexus_home, default_socket_path, send_ipc_unix, IpcRequest,
+};
+use nexus_core::mesh_sync::{ALL_TWENTY_TWO_CLIENTS, TIER1_EIGHT_CLIENTS};
+use nexus_core::onboarding::{
+    execute_lossless_detach, execute_zero_downtime_onboard, list_pristine_snapshots, DetachOptions,
+    OnboardOptions,
+};
+use nexus_core::runtime_guards::OsGuiProcessProbe;
+use nexus_core::scheduler::ScheduleDefinition;
+use nexus_core::service_dashboard::{
+    generate_os_service_manifest, install_os_service_manifest, serve_dashboard_loopback,
+    uninstall_os_service_manifest,
+};
+use nexus_core::store::EventStore;
+use nexus_core::time_util::now_epoch_ms;
+use nexus_core::vault::{resolve_mcp_env_template, OsKeychainVault, PrivateFileVault, SecretVault};
+use nexus_core::vfs_server::serve_vfs_webdav_loopback;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn print_usage() {
+    println!(
+        "Usage: nexus [--socket <nexusd.sock>] <subcommand> [options]
+
+Subcommands:
+  ping                                                      Health-check nexusd daemon
+  doctor                                                    Show storage, WAL, CAS, backup, lock & RSS diagnostics
+  gc                                                        Run bounded backup/CAS/WAL/orphan-tmp garbage collection
+  locks                                                     List all active exclusive session locks
+  sessions [limit]                                          List canonical sessions (newest updated first)
+  search <query> [--project-id <id>] [--limit <N>]          FTS5 full-text search (English & CJK) across sessions
+  fork <session_id> [--title <title>] [--new-id <id>]       Safely fork a canonical session into an unlocked branch
+  conflicts [session_id]                                    List quarantined concurrent conflicts (all or one session)
+  conflict-resolve <conflict_id> <dismiss|promote_fork>     Dismiss or promote a quarantined conflict into a fork
+  acquire <session_id> <harness> [pid]                      Acquire exclusive session lock (fail-fast)
+  release <session_id> <actor_id>                           Release active session lock
+  force-unlock <session_id>                                 Bump fencing epoch & force-reclaim lock
+  bind <session_id> <harness> <native_id> <path>
+  ingest <session_id> <harness> <native_id> <path>
+  project <session_id> <target_harness> <native_id> <target_path> <cwd> [extra_home]
+  projects                                                  List canonical registered projects
+  project-add <project_id> <root_path> <title> [git_remote] Register/update canonical project
+  sections                                                  List sidebar Section Groups & memberships
+  section-bind <sec_id> <sec_name> <session_id> [origin]    Bind session to a Section Group
+  watch-tick [--eager]                                      Run incremental auto-tail, mesh & resource sync tick
+  watch-mesh <id> <home_root> <harnesses_csv> [--project-root <dir>] [--project-id <id>]
+  watch-resources <id> <user|project> <base_root> <harnesses_csv> [project_id]
+  bootstrap --home <dir> [--project <dir>] [--project-id <id>] [--harnesses <csv> | --all-harnesses]
+  resources-scan [--home <dir>] [--project <dir>] [--project-id <id>]
+  skills | mcp | rules | plugins                            List canonical resources
+  approve-plugin <plugin_id> <true|false>                   Approve or disable a P2/P3 plugin
+  sync-skills <target_harness> <user|project> <target_base_root> [project_id]
+  sync-mcp <target_harness> <user|project> <config_path> [project_id]
+  sync-rules <target_harness> <user|project> <target_base_root> [project_id]
+  skill-remove <name> <user|project> [project_id]           Remove Skill from registry & all synced harnesses
+  mcp-remove <name> <user|project> [project_id]             Remove MCP server from registry & all synced configs
+  rule-remove <rule_key> <user|project> [project_id]        Remove Rule from registry & synced rule files
+  rollback <target_path>                                    Atomically restore latest pristine backup of target file
+  install-hooks <harness> <config_path> <nexus_hook_bin>    Backup & surgically install nexus-hook into config JSON
+  uninstall-hooks <config_path>                             Backup & surgically remove hooks block from config JSON
+  schedule <list|register|approve|claim|project|runs|dispatch> ...
+  workspace-check <session_id> <cwd>                        Verify session workspace root guard against incoming cwd
+  schema-check <harness> <sqlite_path>                      Run Pre-Flight Schema Guard on an external Harness SQLite DB
+  deferred-list | deferred-flush                            Inspect or flush deferred desktop-GUI SQLite projections
+  vfs-serve [--port <N>] [--token <tok>] [--db <path>]      Start zero-driver Mode A 127.0.0.1 WebDAV VFS server
+  vault [--os-keychain] [--vault <path>] <set|get|delete|list> [key] [val]
+  mcp-exec <server_name> [--db <path>] [--vault <path>] [--os-keychain] [--scope <user|project>] [--project-id <id>]
+  service-manifest <macos|linux|windows> <nexusd_bin>       Emit native background service manifest
+  service-install <macos|linux|windows> <nexusd_bin> [--target-dir <dir>]
+  service-uninstall <macos|linux|windows> [--target-dir <dir>]
+  dashboard [--port <N>] [--token <tok>] [--db <path>]      Start interactive 127.0.0.1 Control Center & FTS5 UI
+  onboard --home <dir> [--project <dir>] [--project-id <id>] [--harnesses <csv>] [--install-hooks --hook-bin <path>] [--install-service --nexusd-bin <path>] [--nexus-home <dir>] [--db <path>] [--dry-run]
+  snapshots [--nexus-home <dir>]                            List 0600 pristine onboarding config snapshots
+  detach [--nexus-home <dir>] [--db <path>] [--snapshot-id <id>] [--restore-configs] [--keep-hooks] [--keep-watch-roots]
+  adapter <validate|install|list|remove|ingest|project> ... Open Nexus Adapter SDK (nexus.adapter/v1) commands
+  hook-config <harness> <nexus_hook_bin>                    Emit JSON hooks block for settings.json / hooks.json
+  shutdown                                                  Stop running nexusd cleanly"
+    );
+}
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("nexus {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let mut socket_path = default_socket_path();
+    if args.len() >= 2 && args[0] == "--socket" {
+        socket_path = PathBuf::from(&args[1]);
+        args.drain(0..2);
+    }
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(64);
+    }
+
+    let cmd = args[0].as_str();
+    if cmd == "onboard" {
+        let mut home_root: Option<PathBuf> = None;
+        let mut project_root: Option<PathBuf> = None;
+        let mut project_id = "default".to_string();
+        let mut nexus_home = default_nexus_home();
+        let mut db_path_override: Option<PathBuf> = None;
+        let mut harnesses: Option<Vec<String>> = None;
+        let mut install_hooks = false;
+        let mut hook_bin: Option<PathBuf> = None;
+        let mut install_service = false;
+        let mut nexusd_bin: Option<PathBuf> = None;
+        let mut service_platform: Option<String> = None;
+        let mut service_target_dir: Option<PathBuf> = None;
+        let mut dry_run = false;
+        let mut recent_hours: Option<u64> = None;
+        let mut all_history = false;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--home" if idx + 1 < args.len() => {
+                    home_root = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--project" if idx + 1 < args.len() => {
+                    project_root = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--project-id" if idx + 1 < args.len() => {
+                    project_id = args[idx + 1].clone();
+                    idx += 2;
+                }
+                "--nexus-home" if idx + 1 < args.len() => {
+                    nexus_home = PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                "--db" if idx + 1 < args.len() => {
+                    db_path_override = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--harnesses" if idx + 1 < args.len() => {
+                    harnesses = Some(
+                        args[idx + 1]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect(),
+                    );
+                    idx += 2;
+                }
+                "--install-hooks" => {
+                    install_hooks = true;
+                    idx += 1;
+                }
+                "--hook-bin" if idx + 1 < args.len() => {
+                    hook_bin = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--install-service" => {
+                    install_service = true;
+                    idx += 1;
+                }
+                "--nexusd-bin" if idx + 1 < args.len() => {
+                    nexusd_bin = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--service-platform" if idx + 1 < args.len() => {
+                    service_platform = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--service-dir" if idx + 1 < args.len() => {
+                    service_target_dir = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--dry-run" => {
+                    dry_run = true;
+                    idx += 1;
+                }
+                "--recent-hours" if idx + 1 < args.len() => {
+                    recent_hours = args[idx + 1].parse::<u64>().ok();
+                    idx += 2;
+                }
+                "--all-history" => {
+                    all_history = true;
+                    idx += 1;
+                }
+                other => {
+                    eprintln!("unknown onboard option: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+        let Some(home_dir) = home_root.or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        else {
+            eprintln!("usage: nexus onboard --home <dir> [options]");
+            return ExitCode::from(64);
+        };
+        let db_path = db_path_override.unwrap_or_else(|| nexus_home.join("canonical.sqlite"));
+        let mut store = match EventStore::open(&db_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("onboard open store error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let opts = OnboardOptions {
+            home_root: home_dir,
+            project_root,
+            project_id,
+            nexus_home: nexus_home.clone(),
+            harnesses,
+            install_hooks,
+            nexus_hook_bin: hook_bin,
+            socket_path: Some(socket_path.clone()),
+            install_service,
+            service_platform,
+            nexusd_bin,
+            service_target_dir,
+            dry_run,
+            recent_hours,
+            all_history,
+        };
+        match execute_zero_downtime_onboard(&mut store, &opts, now_epoch_ms(), &OsGuiProcessProbe) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("onboard error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "snapshots" {
+        let mut nexus_home = default_nexus_home();
+        if args.len() >= 3 && args[1] == "--nexus-home" {
+            nexus_home = PathBuf::from(&args[2]);
+        }
+        match list_pristine_snapshots(&nexus_home.join("snapshots")) {
+            Ok(list) => {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("snapshots error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "detach" {
+        let mut nexus_home = default_nexus_home();
+        let mut db_path_override: Option<PathBuf> = None;
+        let mut snapshot_id: Option<String> = None;
+        let mut restore_snapshot_configs = false;
+        let mut unregister_watch_roots = true;
+        let mut remove_service_manifests = true;
+        let mut uninstall_hooks = true;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--nexus-home" if idx + 1 < args.len() => {
+                    nexus_home = PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                "--db" if idx + 1 < args.len() => {
+                    db_path_override = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--snapshot-id" if idx + 1 < args.len() => {
+                    snapshot_id = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--restore-configs" => {
+                    restore_snapshot_configs = true;
+                    idx += 1;
+                }
+                "--keep-watch-roots" => {
+                    unregister_watch_roots = false;
+                    idx += 1;
+                }
+                "--keep-service" => {
+                    remove_service_manifests = false;
+                    idx += 1;
+                }
+                "--keep-hooks" => {
+                    uninstall_hooks = false;
+                    idx += 1;
+                }
+                other => {
+                    eprintln!("unknown detach option: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+        let db_path = db_path_override.unwrap_or_else(|| nexus_home.join("canonical.sqlite"));
+        let mut store_opt = if db_path.is_file() {
+            EventStore::open(&db_path).ok()
+        } else {
+            None
+        };
+        let opts = DetachOptions {
+            nexus_home,
+            snapshot_id,
+            restore_snapshot_configs,
+            unregister_watch_roots,
+            remove_service_manifests,
+            uninstall_hooks,
+        };
+        match execute_lossless_detach(store_opt.as_mut(), &opts, now_epoch_ms()) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("detach error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "adapter" {
+        if args.len() < 2 {
+            eprintln!("usage: nexus adapter <validate|install|list|remove|ingest|project> ...");
+            return ExitCode::from(64);
+        }
+        let mut adapters_dir = default_nexus_home().join("adapters");
+        let mut db_path = default_db_path();
+        let mut pos = Vec::new();
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--adapters-dir" if idx + 1 < args.len() => {
+                    adapters_dir = PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                "--db" if idx + 1 < args.len() => {
+                    db_path = PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                _ => {
+                    pos.push(args[idx].clone());
+                    idx += 1;
+                }
+            }
+        }
+        if pos.is_empty() {
+            eprintln!("usage: nexus adapter <validate|install|list|remove|ingest|project> ...");
+            return ExitCode::from(64);
+        }
+        match pos[0].as_str() {
+            "validate" => {
+                if pos.len() < 2 {
+                    eprintln!("usage: nexus adapter validate <manifest.json>");
+                    return ExitCode::from(64);
+                }
+                match load_adapter_manifest_file(Path::new(&pos[1])) {
+                    Ok(m) => {
+                        let rep = validate_adapter_manifest(&m);
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        return if rep.valid {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        };
+                    }
+                    Err(e) => {
+                        eprintln!("adapter validate error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "install" => {
+                if pos.len() < 2 {
+                    eprintln!(
+                        "usage: nexus adapter install <manifest.json> [--adapters-dir <dir>]"
+                    );
+                    return ExitCode::from(64);
+                }
+                let manifest = match load_adapter_manifest_file(Path::new(&pos[1])) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("adapter install parse error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match install_adapter_manifest(&adapters_dir, &manifest) {
+                    Ok(dst) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "installed": true,
+                                "adapter_id": manifest.adapter_id,
+                                "installed_path": dst.to_string_lossy()
+                            }))
+                            .unwrap()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("adapter install error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "list" => match list_installed_adapters(&adapters_dir) {
+                Ok(list) => {
+                    println!("{}", serde_json::to_string_pretty(&list).unwrap());
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("adapter list error: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            "remove" => {
+                if pos.len() < 2 {
+                    eprintln!("usage: nexus adapter remove <adapter_id> [--adapters-dir <dir>]");
+                    return ExitCode::from(64);
+                }
+                match remove_adapter_manifest(&adapters_dir, &pos[1]) {
+                    Ok(removed) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "adapter_id": pos[1],
+                                "removed": removed
+                            }))
+                            .unwrap()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("adapter remove error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "ingest" => {
+                if pos.len() < 5 {
+                    eprintln!("usage: nexus adapter ingest <adapter_id> <session_id> <native_id> <path> [--adapters-dir <dir>] [--db <path>]");
+                    return ExitCode::from(64);
+                }
+                let manifest = match load_installed_adapter(&adapters_dir, &pos[1]) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("adapter load error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut store = match EventStore::open(&db_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("adapter open db error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match ingest_declarative_session(
+                    &mut store,
+                    &manifest,
+                    &pos[2],
+                    &pos[3],
+                    Path::new(&pos[4]),
+                    None,
+                    now_epoch_ms(),
+                    &OsProcessProbe,
+                ) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("adapter ingest error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "project" => {
+                if pos.len() < 6 {
+                    eprintln!("usage: nexus adapter project <adapter_id> <session_id> <native_id> <target_path> <cwd> [--adapters-dir <dir>] [--db <path>]");
+                    return ExitCode::from(64);
+                }
+                let manifest = match load_installed_adapter(&adapters_dir, &pos[1]) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("adapter load error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut store = match EventStore::open(&db_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("adapter open db error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match project_declarative_session(
+                    &mut store,
+                    &manifest,
+                    &pos[2],
+                    &pos[3],
+                    Path::new(&pos[4]),
+                    &pos[5],
+                    now_epoch_ms(),
+                ) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("adapter project error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            other => {
+                eprintln!("unknown adapter subcommand: {other}");
+                return ExitCode::from(64);
+            }
+        }
+    }
+    if cmd == "hook-config" {
+        if args.len() < 3 {
+            eprintln!("usage: nexus hook-config <harness> <nexus_hook_bin>");
+            return ExitCode::from(64);
+        }
+        let cfg = build_harness_hooks_config(&args[1], Path::new(&args[2]), &socket_path);
+        println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+        return ExitCode::SUCCESS;
+    }
+    if cmd == "service-manifest" {
+        if args.len() < 3 {
+            eprintln!("usage: nexus service-manifest <macos|linux|windows> <nexusd_bin>");
+            return ExitCode::from(64);
+        }
+        match generate_os_service_manifest(
+            &args[1],
+            Path::new(&args[2]),
+            &default_db_path(),
+            &socket_path,
+            500,
+        ) {
+            Ok(m) => {
+                println!("{}", serde_json::to_string_pretty(&m).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("service-manifest error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "service-install" {
+        if args.len() < 3 {
+            eprintln!("usage: nexus service-install <macos|linux|windows> <nexusd_bin> [--target-dir <dir>]");
+            return ExitCode::from(64);
+        }
+        let mut target_dir: Option<PathBuf> = None;
+        let mut idx = 3;
+        while idx < args.len() {
+            if args[idx] == "--target-dir" {
+                target_dir = args.get(idx + 1).map(PathBuf::from);
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        match install_os_service_manifest(
+            &args[1],
+            Path::new(&args[2]),
+            &default_db_path(),
+            &socket_path,
+            500,
+            target_dir.as_deref(),
+        ) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("service-install error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "service-uninstall" {
+        if args.len() < 2 {
+            eprintln!("usage: nexus service-uninstall <macos|linux|windows> [--target-dir <dir>]");
+            return ExitCode::from(64);
+        }
+        let mut target_dir: Option<PathBuf> = None;
+        let mut idx = 2;
+        while idx < args.len() {
+            if args[idx] == "--target-dir" {
+                target_dir = args.get(idx + 1).map(PathBuf::from);
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        match uninstall_os_service_manifest(&args[1], target_dir.as_deref()) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("service-uninstall error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "vault" {
+        let mut use_os = false;
+        let mut vault_file = default_nexus_home().join("vault.json");
+        let mut rest: Vec<String> = Vec::new();
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--os-keychain" => {
+                    use_os = true;
+                    idx += 1;
+                }
+                "--vault" => {
+                    if let Some(p) = args.get(idx + 1) {
+                        vault_file = PathBuf::from(p);
+                    }
+                    idx += 2;
+                }
+                _ => {
+                    rest.push(args[idx].clone());
+                    idx += 1;
+                }
+            }
+        }
+        let Some(sub) = rest.first().map(String::as_str) else {
+            eprintln!("usage: nexus vault [--os-keychain] [--vault <path>] <set|get|delete|list> [key] [val]");
+            return ExitCode::from(64);
+        };
+        let os_vault = OsKeychainVault::new(Some(default_nexus_home().join("vault.keys.json")));
+        let file_vault = PrivateFileVault::new(vault_file);
+        let vault: &dyn SecretVault = if use_os { &os_vault } else { &file_vault };
+        let res = match sub {
+            "set" => {
+                if rest.len() < 3 {
+                    eprintln!("usage: nexus vault set <key> <value>");
+                    return ExitCode::from(64);
+                }
+                vault
+                    .set_secret(&rest[1], &rest[2])
+                    .map(|_| serde_json::json!({"ok": true, "key": rest[1]}))
+            }
+            "get" => {
+                if rest.len() < 2 {
+                    eprintln!("usage: nexus vault get <key>");
+                    return ExitCode::from(64);
+                }
+                vault
+                    .get_secret(&rest[1])
+                    .map(|v| serde_json::json!({"key": rest[1], "present": v.is_some()}))
+            }
+            "delete" => {
+                if rest.len() < 2 {
+                    eprintln!("usage: nexus vault delete <key>");
+                    return ExitCode::from(64);
+                }
+                vault
+                    .delete_secret(&rest[1])
+                    .map(|deleted| serde_json::json!({"key": rest[1], "deleted": deleted}))
+            }
+            "list" => vault
+                .list_secret_keys()
+                .map(|keys| serde_json::json!({"keys": keys})),
+            other => {
+                eprintln!("unknown vault action: {other}");
+                return ExitCode::from(64);
+            }
+        };
+        match res {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("vault error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "dashboard" {
+        let mut port = 7337u16;
+        let mut token = format!("nxm-{}", std::process::id());
+        let mut db = default_db_path();
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--port" => {
+                    if let Some(p) = args.get(idx + 1).and_then(|s| s.parse::<u16>().ok()) {
+                        port = p;
+                    }
+                    idx += 2;
+                }
+                "--token" => {
+                    if let Some(t) = args.get(idx + 1) {
+                        token = t.clone();
+                    }
+                    idx += 2;
+                }
+                "--db" => {
+                    if let Some(d) = args.get(idx + 1) {
+                        db = PathBuf::from(d);
+                    }
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        }
+        eprintln!(
+            "Nexus Memory v2 Control Center listening on http://127.0.0.1:{port}/?token={token}"
+        );
+        if let Err(e) = serve_dashboard_loopback(&db, port, &token, None) {
+            eprintln!("dashboard error: {e}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if cmd == "vfs-serve" {
+        let mut port = 7338u16;
+        let mut token = String::new();
+        let mut db = default_db_path();
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--port" => {
+                    if let Some(p) = args.get(idx + 1).and_then(|s| s.parse::<u16>().ok()) {
+                        port = p;
+                    }
+                    idx += 2;
+                }
+                "--token" => {
+                    if let Some(t) = args.get(idx + 1) {
+                        token = t.clone();
+                    }
+                    idx += 2;
+                }
+                "--db" => {
+                    if let Some(d) = args.get(idx + 1) {
+                        db = PathBuf::from(d);
+                    }
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        }
+        eprintln!("Nexus Memory Mode A WebDAV VFS listening on http://127.0.0.1:{port}/");
+        if let Err(e) = serve_vfs_webdav_loopback(&db, port, &token, None) {
+            eprintln!("vfs-serve error: {e}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if cmd == "mcp-exec" {
+        if args.len() < 2 {
+            eprintln!("usage: nexus mcp-exec <server_name> [--db <path>] [--vault <path>] [--os-keychain] [--scope <user|project>] [--project-id <id>]");
+            return ExitCode::from(64);
+        }
+        let server_name = args[1].clone();
+        let mut db = default_db_path();
+        let mut vault_file = default_nexus_home().join("vault.json");
+        let mut use_os = false;
+        let mut scope: Option<String> = None;
+        let mut project_id: Option<String> = None;
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--db" => {
+                    if let Some(d) = args.get(idx + 1) {
+                        db = PathBuf::from(d);
+                    }
+                    idx += 2;
+                }
+                "--vault" => {
+                    if let Some(v) = args.get(idx + 1) {
+                        vault_file = PathBuf::from(v);
+                    }
+                    idx += 2;
+                }
+                "--os-keychain" => {
+                    use_os = true;
+                    idx += 1;
+                }
+                "--scope" => {
+                    scope = args.get(idx + 1).cloned();
+                    idx += 2;
+                }
+                "--project-id" => {
+                    project_id = args.get(idx + 1).cloned();
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        }
+        let store = match EventStore::open(&db) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("mcp-exec failed to open db {}: {e}", db.display());
+                return ExitCode::from(1);
+            }
+        };
+        let servers = match store.list_mcp_servers(scope.as_deref(), project_id.as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("mcp-exec failed to read mcp_registry: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let Some(entry) = servers.into_iter().find(|s| s.server_name == server_name) else {
+            eprintln!("mcp-exec: MCP server '{server_name}' not found in registry");
+            return ExitCode::from(1);
+        };
+        let Some(program) = entry.command else {
+            eprintln!(
+                "mcp-exec: MCP server '{server_name}' has no stdio command (transport={})",
+                entry.transport
+            );
+            return ExitCode::from(1);
+        };
+        let os_vault = OsKeychainVault::new(Some(default_nexus_home().join("vault.keys.json")));
+        let file_vault = PrivateFileVault::new(vault_file);
+        let vault: &dyn SecretVault = if use_os { &os_vault } else { &file_vault };
+        let resolved = match resolve_mcp_env_template(&entry.env_template, vault) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("mcp-exec vault resolution error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if !resolved.missing_placeholders.is_empty() {
+            eprintln!(
+                "[Nexus Memory] warning: unresolved MCP secret placeholders: {:?}",
+                resolved.missing_placeholders
+            );
+        }
+        let mut child_cmd = Command::new(&program);
+        child_cmd.args(&entry.args);
+        for (k, v) in resolved.env {
+            child_cmd.env(k, v);
+        }
+        match child_cmd.status() {
+            Ok(st) if st.success() => return ExitCode::SUCCESS,
+            Ok(st) => return ExitCode::from(st.code().unwrap_or(1) as u8),
+            Err(e) => {
+                eprintln!("mcp-exec spawn '{program}' failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cmd == "bootstrap" {
+        let mut home_root: Option<String> = None;
+        let mut project_root: Option<String> = None;
+        let mut project_id: Option<String> = None;
+        let mut harnesses: Vec<String> = TIER1_EIGHT_CLIENTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--home" => {
+                    home_root = args.get(idx + 1).cloned();
+                    idx += 2;
+                }
+                "--project" => {
+                    project_root = args.get(idx + 1).cloned();
+                    idx += 2;
+                }
+                "--project-id" => {
+                    project_id = args.get(idx + 1).cloned();
+                    idx += 2;
+                }
+                "--all-harnesses" => {
+                    harnesses = ALL_TWENTY_TWO_CLIENTS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    idx += 1;
+                }
+                "--harnesses" => {
+                    if let Some(csv) = args.get(idx + 1) {
+                        harnesses = csv
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                    }
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        }
+        let Some(home) = home_root else {
+            eprintln!("usage: nexus bootstrap --home <dir> [--project <dir>] [--project-id <id>] [--harnesses <csv>]");
+            return ExitCode::from(64);
+        };
+        let mut out = serde_json::Map::new();
+        let mesh_r = send_ipc_unix(
+            &socket_path,
+            &IpcRequest::RegisterSessionMesh {
+                mesh_id: "default-mesh".into(),
+                home_root: home.clone(),
+                project_root: project_root.clone(),
+                project_id: project_id.clone(),
+                harnesses: harnesses.clone(),
+                auto_project_siblings: true,
+            },
+        );
+        let user_rw_r = send_ipc_unix(
+            &socket_path,
+            &IpcRequest::RegisterResourceWatch {
+                watch_id: "default-user-resources".into(),
+                scope: "user".into(),
+                project_id: None,
+                base_root: home,
+                canonical_skills_root: None,
+                harnesses: harnesses.clone(),
+                auto_sync_skills: true,
+                auto_sync_mcp: true,
+                auto_sync_rules: true,
+            },
+        );
+        if let Some(proj) = project_root {
+            let pid = project_id.clone().unwrap_or_else(|| {
+                Path::new(&proj)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("project")
+                    .to_string()
+            });
+            let _ = send_ipc_unix(
+                &socket_path,
+                &IpcRequest::RegisterResourceWatch {
+                    watch_id: format!("project-{pid}"),
+                    scope: "project".into(),
+                    project_id: Some(pid),
+                    base_root: proj,
+                    canonical_skills_root: None,
+                    harnesses,
+                    auto_sync_skills: true,
+                    auto_sync_mcp: true,
+                    auto_sync_rules: true,
+                },
+            );
+        }
+        let tick_r = send_ipc_unix(&socket_path, &IpcRequest::WatchTick { eager_sync: true });
+        match (mesh_r, user_rw_r, tick_r) {
+            (Ok(m), Ok(u), Ok(t)) => {
+                out.insert("mesh".into(), serde_json::to_value(m).unwrap());
+                out.insert("user_resources".into(), serde_json::to_value(u).unwrap());
+                out.insert("initial_tick".into(), serde_json::to_value(t).unwrap());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::Value::Object(out)).unwrap()
+                );
+                return ExitCode::SUCCESS;
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                eprintln!("bootstrap IPC error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let req = match cmd {
+        "ping" => IpcRequest::Ping,
+        "doctor" => IpcRequest::Doctor,
+        "gc" => IpcRequest::RunMaintenanceGc {
+            extra_tmp_dirs: Vec::new(),
+        },
+        "locks" => IpcRequest::ListLocks,
+        "projects" => IpcRequest::ListProjects,
+        "project-add" => {
+            if args.len() < 4 {
+                eprintln!("usage: nexus project-add <project_id> <root_path> <title> [git_remote]");
+                return ExitCode::from(64);
+            }
+            IpcRequest::UpsertProject {
+                project_id: args[1].clone(),
+                canonical_root_path: args[2].clone(),
+                title: args[3].clone(),
+                git_remote: args.get(4).cloned(),
+            }
+        }
+        "sections" => IpcRequest::ListSections,
+        "section-bind" => {
+            if args.len() < 4 {
+                eprintln!("usage: nexus section-bind <sec_id> <sec_name> <session_id> [origin]");
+                return ExitCode::from(64);
+            }
+            IpcRequest::UpsertSection {
+                section_id: args[1].clone(),
+                section_name: args[2].clone(),
+                session_id: args[3].clone(),
+                source_origin: args.get(4).cloned().unwrap_or_else(|| "cli".into()),
+            }
+        }
+        "skills" => IpcRequest::ListSkills {
+            scope: None,
+            project_id: None,
+        },
+        "mcp" => IpcRequest::ListMcp {
+            scope: None,
+            project_id: None,
+        },
+        "rules" => IpcRequest::ListRules {
+            scope: None,
+            project_id: None,
+        },
+        "plugins" => IpcRequest::ListPlugins,
+        "approve-plugin" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus approve-plugin <plugin_id> <true|false>");
+                return ExitCode::from(64);
+            }
+            let enabled = matches!(args[2].as_str(), "true" | "1" | "yes");
+            IpcRequest::ApprovePlugin {
+                plugin_id: args[1].clone(),
+                enabled,
+            }
+        }
+        "rollback" => {
+            if args.len() < 2 {
+                eprintln!("usage: nexus rollback <target_path>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::RollbackTarget {
+                target_path: args[1].clone(),
+            }
+        }
+        "install-hooks" => {
+            if args.len() < 4 {
+                eprintln!("usage: nexus install-hooks <harness> <config_path> <nexus_hook_bin>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::InstallHooks {
+                target_harness: args[1].clone(),
+                config_path: args[2].clone(),
+                nexus_hook_bin: args[3].clone(),
+                socket_path: socket_path.to_string_lossy().into_owned(),
+            }
+        }
+        "uninstall-hooks" => {
+            if args.len() < 2 {
+                eprintln!("usage: nexus uninstall-hooks <config_path>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::UninstallHooks {
+                config_path: args[1].clone(),
+            }
+        }
+        "skill-remove" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus skill-remove <name> <user|project> [project_id]");
+                return ExitCode::from(64);
+            }
+            IpcRequest::RemoveSkill {
+                skill_name: args[1].clone(),
+                scope: args[2].clone(),
+                project_id: args.get(3).cloned(),
+            }
+        }
+        "mcp-remove" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus mcp-remove <name> <user|project> [project_id]");
+                return ExitCode::from(64);
+            }
+            IpcRequest::RemoveMcp {
+                server_name: args[1].clone(),
+                scope: args[2].clone(),
+                project_id: args.get(3).cloned(),
+            }
+        }
+        "rule-remove" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus rule-remove <rule_key> <user|project> [project_id]");
+                return ExitCode::from(64);
+            }
+            IpcRequest::RemoveRule {
+                rule_key: args[1].clone(),
+                scope: args[2].clone(),
+                project_id: args.get(3).cloned(),
+            }
+        }
+        "sync-rules" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "usage: nexus sync-rules <target_harness> <user|project> <target_base_root> [project_id]"
+                );
+                return ExitCode::from(64);
+            }
+            IpcRequest::SyncRules {
+                target_harness: args[1].clone(),
+                scope: args[2].clone(),
+                target_base_root: args[3].clone(),
+                project_id: args.get(4).cloned(),
+            }
+        }
+        "watch-mesh" => {
+            if args.len() < 4 {
+                eprintln!("usage: nexus watch-mesh <id> <home_root> <harnesses_csv> [--project-root <dir>] [--project-id <id>]");
+                return ExitCode::from(64);
+            }
+            let harnesses: Vec<String> = args[3]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let mut project_root = None;
+            let mut project_id = None;
+            let mut idx = 4;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--project-root" => {
+                        project_root = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    "--project-id" => {
+                        project_id = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            IpcRequest::RegisterSessionMesh {
+                mesh_id: args[1].clone(),
+                home_root: args[2].clone(),
+                project_root,
+                project_id,
+                harnesses,
+                auto_project_siblings: true,
+            }
+        }
+        "schedule" => {
+            let Some(sub) = args.get(1).map(String::as_str) else {
+                eprintln!("usage: nexus schedule <list|register|approve|claim|project|runs> ...");
+                return ExitCode::from(64);
+            };
+            match sub {
+                "list" => IpcRequest::ListSchedules,
+                "runs" => IpcRequest::ListScheduleRuns {
+                    schedule_id: args.get(2).cloned(),
+                },
+                "register" => {
+                    if args.len() < 7 {
+                        eprintln!("usage: nexus schedule register <id> <name> <interval|once|cron> <expr> <executor_harness> [prompt] [--cwd <dir>] [--session <id>] [--mode <fresh_session|bound_session>] [--timezone <tz>] [--on-conflict <queue_fifo|skip|fail_fast>]");
+                        return ExitCode::from(64);
+                    }
+                    let mut prompt_template = String::from("Scheduled check");
+                    let mut workspace_cwd: Option<String> = None;
+                    let mut bound_session_id: Option<String> = None;
+                    let mut session_mode = String::from("fresh_session");
+                    let mut timezone = String::from("UTC");
+                    let mut on_lock_conflict = String::from("queue_fifo");
+                    let mut idx = 7;
+                    let mut got_positional_prompt = false;
+                    while idx < args.len() {
+                        match args[idx].as_str() {
+                            "--cwd" => {
+                                workspace_cwd = args.get(idx + 1).cloned();
+                                idx += 2;
+                            }
+                            "--session" => {
+                                bound_session_id = args.get(idx + 1).cloned();
+                                if session_mode == "fresh_session" && bound_session_id.is_some() {
+                                    session_mode = "bound_session".into();
+                                }
+                                idx += 2;
+                            }
+                            "--mode" => {
+                                if let Some(m) = args.get(idx + 1) {
+                                    session_mode = m.clone();
+                                }
+                                idx += 2;
+                            }
+                            "--timezone" => {
+                                if let Some(tz) = args.get(idx + 1) {
+                                    timezone = tz.clone();
+                                }
+                                idx += 2;
+                            }
+                            "--on-conflict" => {
+                                if let Some(c) = args.get(idx + 1) {
+                                    on_lock_conflict = c.clone();
+                                }
+                                idx += 2;
+                            }
+                            "--prompt" => {
+                                if let Some(p) = args.get(idx + 1) {
+                                    prompt_template = p.clone();
+                                    got_positional_prompt = true;
+                                }
+                                idx += 2;
+                            }
+                            other if !other.starts_with("--") && !got_positional_prompt => {
+                                prompt_template = other.to_string();
+                                got_positional_prompt = true;
+                                idx += 1;
+                            }
+                            _ => idx += 1,
+                        }
+                    }
+                    IpcRequest::RegisterSchedule {
+                        definition: ScheduleDefinition {
+                            schedule_id: args[2].clone(),
+                            name: args[3].clone(),
+                            trigger_kind: args[4].clone(),
+                            trigger_expr: args[5].clone(),
+                            timezone,
+                            session_mode,
+                            bound_session_id,
+                            workspace_cwd,
+                            prompt_template,
+                            on_lock_conflict,
+                            ownership_mode: "nexus_central".into(),
+                            active_executor_harness: args[6].clone(),
+                            enabled: false,
+                            approved_at_ms: None,
+                            updated_at_ms: now_epoch_ms(),
+                        },
+                    }
+                }
+                "approve" => {
+                    if args.len() < 5 {
+                        eprintln!(
+                            "usage: nexus schedule approve <id> <executor_harness> <true|false>"
+                        );
+                        return ExitCode::from(64);
+                    }
+                    IpcRequest::ApproveSchedule {
+                        schedule_id: args[2].clone(),
+                        active_executor_harness: args[3].clone(),
+                        enabled: matches!(args[4].as_str(), "true" | "1" | "yes"),
+                    }
+                }
+                "claim" => {
+                    if args.len() < 5 {
+                        eprintln!("usage: nexus schedule claim <id> <slot_utc> <caller_harness>");
+                        return ExitCode::from(64);
+                    }
+                    IpcRequest::ClaimScheduleSlot {
+                        schedule_id: args[2].clone(),
+                        scheduled_slot_utc: args[3].clone(),
+                        caller_executor_harness: args[4].clone(),
+                    }
+                }
+                "project" => {
+                    if args.len() < 4 {
+                        eprintln!("usage: nexus schedule project <id> <target_harness>");
+                        return ExitCode::from(64);
+                    }
+                    IpcRequest::ProjectSchedule {
+                        schedule_id: args[2].clone(),
+                        target_harness: args[3].clone(),
+                    }
+                }
+                "dispatch" => {
+                    let mut runner_bin: Option<String> = None;
+                    let mut timeout_ms: Option<u64> = None;
+                    let mut idx = 2;
+                    while idx < args.len() {
+                        match args[idx].as_str() {
+                            "--runner" => {
+                                runner_bin = args.get(idx + 1).cloned();
+                                idx += 2;
+                            }
+                            "--timeout-ms" => {
+                                timeout_ms = args.get(idx + 1).and_then(|s| s.parse::<u64>().ok());
+                                idx += 2;
+                            }
+                            _ => idx += 1,
+                        }
+                    }
+                    IpcRequest::DispatchSchedules {
+                        runner_bin,
+                        timeout_ms,
+                    }
+                }
+                other => {
+                    eprintln!("unknown schedule action: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+        "workspace-check" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus workspace-check <session_id> <cwd>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::CheckWorkspaceGuard {
+                session_id: args[1].clone(),
+                cwd: args[2].clone(),
+            }
+        }
+        "schema-check" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus schema-check <harness> <sqlite_path>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::CheckExternalSchema {
+                harness_id: args[1].clone(),
+                db_path: args[2].clone(),
+            }
+        }
+        "deferred-list" => IpcRequest::ListDeferredProjections,
+        "deferred-flush" => IpcRequest::FlushDeferredProjections,
+        "shutdown" => IpcRequest::Shutdown,
+        "sessions" => IpcRequest::ListSessions {
+            limit: args.get(1).and_then(|s| s.parse::<usize>().ok()),
+        },
+        "search" => {
+            if args.len() < 2 {
+                eprintln!("usage: nexus search <query> [--project-id <id>] [--limit <N>]");
+                return ExitCode::from(64);
+            }
+            let mut query_parts: Vec<String> = Vec::new();
+            let mut project_id: Option<String> = None;
+            let mut limit: Option<usize> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--project-id" => {
+                        project_id = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    "--limit" => {
+                        limit = args.get(idx + 1).and_then(|s| s.parse::<usize>().ok());
+                        idx += 2;
+                    }
+                    _ => {
+                        query_parts.push(args[idx].clone());
+                        idx += 1;
+                    }
+                }
+            }
+            IpcRequest::SearchSessions {
+                query: query_parts.join(" "),
+                project_id,
+                limit,
+            }
+        }
+        "fork" => {
+            if args.len() < 2 {
+                eprintln!("usage: nexus fork <session_id> [--title <title>] [--new-id <id>]");
+                return ExitCode::from(64);
+            }
+            let source_session_id = args[1].clone();
+            let mut title: Option<String> = None;
+            let mut new_session_id: Option<String> = None;
+            let mut idx = 2;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--title" => {
+                        title = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    "--new-id" => {
+                        new_session_id = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            IpcRequest::ForkSession {
+                source_session_id,
+                new_session_id,
+                title,
+            }
+        }
+        "conflicts" => {
+            if args.len() < 2 {
+                IpcRequest::ListAllConflicts
+            } else {
+                IpcRequest::ListConflicts {
+                    session_id: args[1].clone(),
+                }
+            }
+        }
+        "conflict-resolve" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus conflict-resolve <conflict_id> <dismiss|promote_fork>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::ResolveConflict {
+                conflict_id: args[1].clone(),
+                action: args[2].clone(),
+            }
+        }
+        "watch-tick" => IpcRequest::WatchTick {
+            eager_sync: args.iter().any(|a| a == "--eager"),
+        },
+        "watch-resources" => {
+            if args.len() < 5 {
+                eprintln!(
+                    "usage: nexus watch-resources <id> <user|project> <base_root> <harnesses_csv> [project_id]"
+                );
+                return ExitCode::from(64);
+            }
+            let harnesses: Vec<String> = args[4]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            IpcRequest::RegisterResourceWatch {
+                watch_id: args[1].clone(),
+                scope: args[2].clone(),
+                project_id: args.get(5).cloned(),
+                base_root: args[3].clone(),
+                canonical_skills_root: None,
+                harnesses,
+                auto_sync_skills: true,
+                auto_sync_mcp: true,
+                auto_sync_rules: true,
+            }
+        }
+        "resources-scan" => {
+            let mut home_root = None;
+            let mut project_root = None;
+            let mut project_id = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--home" => {
+                        home_root = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    "--project" => {
+                        project_root = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    "--project-id" => {
+                        project_id = args.get(idx + 1).cloned();
+                        idx += 2;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            IpcRequest::ScanResources {
+                home_root,
+                project_root,
+                canonical_skills_root: None,
+                project_id,
+            }
+        }
+        "sync-skills" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "usage: nexus sync-skills <target_harness> <user|project> <target_base_root> [project_id]"
+                );
+                return ExitCode::from(64);
+            }
+            IpcRequest::SyncSkills {
+                target_harness: args[1].clone(),
+                scope: args[2].clone(),
+                target_base_root: args[3].clone(),
+                project_id: args.get(4).cloned(),
+            }
+        }
+        "sync-mcp" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "usage: nexus sync-mcp <target_harness> <user|project> <config_path> [project_id]"
+                );
+                return ExitCode::from(64);
+            }
+            IpcRequest::SyncMcp {
+                target_harness: args[1].clone(),
+                scope: args[2].clone(),
+                config_path: args[3].clone(),
+                project_id: args.get(4).cloned(),
+            }
+        }
+        "acquire" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus acquire <session_id> <harness> [pid]");
+                return ExitCode::from(64);
+            }
+            let pid = args.get(3).and_then(|s| s.parse::<u32>().ok());
+            let actor_id = match pid {
+                Some(p) => format!("harness:{}:pid:{p}", args[2]),
+                None => format!("cli:{}", args[2]),
+            };
+            IpcRequest::AcquireLock {
+                session_id: args[1].clone(),
+                actor_id,
+                harness_id: args[2].clone(),
+                owner_pid: pid,
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: None,
+            }
+        }
+        "release" => {
+            if args.len() < 3 {
+                eprintln!("usage: nexus release <session_id> <actor_id>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::ReleaseLock {
+                session_id: args[1].clone(),
+                lease_id: None,
+                actor_id: Some(args[2].clone()),
+                owner_pid: None,
+            }
+        }
+        "force-unlock" => {
+            if args.len() < 2 {
+                eprintln!("usage: nexus force-unlock <session_id>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::ForceUnlock {
+                session_id: args[1].clone(),
+            }
+        }
+        "bind" => {
+            if args.len() < 5 {
+                eprintln!("usage: nexus bind <session_id> <harness> <native_id> <path>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::BindHarnessSession {
+                session_id: args[1].clone(),
+                harness_id: args[2].clone(),
+                native_session_id: args[3].clone(),
+                native_locator: args[4].clone(),
+            }
+        }
+        "ingest" => {
+            if args.len() < 5 {
+                eprintln!("usage: nexus ingest <session_id> <harness> <native_id> <path>");
+                return ExitCode::from(64);
+            }
+            IpcRequest::IngestJsonl {
+                session_id: args[1].clone(),
+                harness_id: args[2].clone(),
+                native_session_id: args[3].clone(),
+                path: args[4].clone(),
+                lease_id: None,
+            }
+        }
+        "project" => {
+            if args.len() < 6 {
+                eprintln!(
+                    "usage: nexus project <session_id> <target_harness> <native_id> <target_path> <cwd> [extra_home]"
+                );
+                return ExitCode::from(64);
+            }
+            IpcRequest::ProjectSession {
+                session_id: args[1].clone(),
+                target_harness: args[2].clone(),
+                native_session_id: args[3].clone(),
+                target_path: args[4].clone(),
+                codex_home: args.get(6).cloned(),
+                cwd: args[5].clone(),
+            }
+        }
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            return ExitCode::from(64);
+        }
+    };
+
+    match send_ipc_unix(&socket_path, &req) {
+        Ok(resp) => {
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("nexus IPC error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}

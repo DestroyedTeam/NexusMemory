@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nexus Memory v2 Control Center</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --border: #283548;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-fg: #082f49;
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.15);
+    --code-bg: #0f172a;
+    --radius: 10px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    html[data-theme="auto"] {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --accent-fg: #ffffff;
+      --ok: #059669;
+      --ok-bg: rgba(5, 150, 105, 0.12);
+      --warn: #b45309;
+      --warn-bg: rgba(217, 119, 6, 0.12);
+      --err: #dc2626;
+      --err-bg: rgba(220, 38, 38, 0.12);
+      --code-bg: #f1f5f9;
+    }
+  }
+  html[data-theme="light"] {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #0284c7;
+    --accent-fg: #ffffff;
+    --ok: #059669;
+    --ok-bg: rgba(5, 150, 105, 0.12);
+    --warn: #b45309;
+    --warn-bg: rgba(217, 119, 6, 0.12);
+    --err: #dc2626;
+    --err-bg: rgba(220, 38, 38, 0.12);
+    --code-bg: #f1f5f9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+  .shell { max-width: 1180px; margin: 0 auto; padding: 20px 18px 48px; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+  .brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+  .pill.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button {
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    transition: opacity 0.12s, background 0.12s, border-color 0.12s;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+  button.danger { background: var(--err-bg); color: var(--err); border-color: transparent; }
+  button.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+  button.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  button.sm { padding: 4px 9px; font-size: 11.5px; }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .kpi-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-v { font-size: 21px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi-s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    padding: 7px 13px;
+    border-radius: 8px;
+  }
+  .tab-btn[aria-selected="true"] {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .card h2 { margin: 0; font-size: 14.5px; font-weight: 700; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td {
+    text-align: left;
+    padding: 8px 9px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: var(--font-mono); font-size: 11.5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  input[type="search"], select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+  }
+  input[type="search"] { flex: 1 1 260px; }
+  .hit {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    background: var(--surface-2);
+  }
+  .hit-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+  .snippet { font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+
+  .timeline { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .turn {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--code-bg);
+  }
+  .turn-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .turn-body { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; }
+
+  .toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    max-width: 420px;
+    padding: 10px 14px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    display: none;
+    z-index: 99;
+  }
+  .toast.show { display: block; }
+  .toast.error { border-color: var(--err); color: var(--err); }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+
+  @media (max-width: 860px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpis .kpi:last-child { grid-column: 1 / -1; }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <h1>Nexus Memory v2 Control Center</h1>
+      <span id="schema-badge" class="pill ok">Schema v7 · FTS5</span>
+      <span id="host-badge" class="pill">127.0.0.1 Localhost Only</span>
+    </div>
+    <div class="toolbar">
+      <button id="btn-refresh" type="button">Refresh</button>
+      <button id="btn-theme" type="button">Toggle Theme</button>
+      <button id="btn-gc-top" class="primary" type="button">Run Maintenance GC</button>
+    </div>
+  </header>
+
+  <section class="kpis" aria-label="System Diagnostics">
+    <div class="kpi">
+      <div class="kpi-k">Sessions / Events</div>
+      <div id="kpi-sessions" class="kpi-v">-</div>
+      <div id="kpi-bindings" class="kpi-s">Bindings: -</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Active Write Locks</div>
+      <div id="kpi-locks" class="kpi-v">-</div>
+      <div class="kpi-s">FIFO Exclusive Leases</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Quarantined Conflicts</div>
+      <div id="kpi-conflicts" class="kpi-v">-</div>
+      <div class="kpi-s">Unhooked Write Isolation</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Resources Plane</div>
+      <div id="kpi-resources" class="kpi-v">-</div>
+      <div id="kpi-resources-sub" class="kpi-s">Skills / MCP / Rules / Plugins</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Storage &amp; Peak RSS</div>
+      <div id="kpi-rss" class="kpi-v">-</div>
+      <div id="kpi-storage-sub" class="kpi-s">Backups / CAS</div>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Control Center Sections">
+    <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" data-panel="panel-overview">Overview &amp; Locks</button>
+    <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">Sessions &amp; FTS5 Search</button>
+    <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" data-panel="panel-conflicts">Conflicts (<span id="tab-conflicts-cnt">0</span>)</button>
+    <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" data-panel="panel-resources">Resources</button>
+    <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" data-panel="panel-schedules">Schedules &amp; GC</button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW & LOCKS -->
+  <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
+    <div class="card">
+      <div class="card-head">
+        <h2>Active Exclusive Session Locks (FIFO Arbiter)</h2>
+        <span class="pill">Multi-Reader · Single-Writer</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Session</th><th>Harness</th><th>Actor / PID</th><th>Fence Token</th><th>Actions</th></tr></thead>
+          <tbody id="locks-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>Canonical Projects</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Project ID</th><th>Title</th><th>Canonical Root</th></tr></thead>
+            <tbody id="projects-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Sidebar Section Groups (Decoupled)</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Section</th><th>Origin</th><th>Member Sessions</th></tr></thead>
+            <tbody id="sections-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Deferred Desktop-GUI Projections (Schema &amp; Running-GUI Guard)</h2>
+        <div class="toolbar">
+          <span id="deferred-cnt" class="pill">0 pending</span>
+          <button id="btn-flush-deferred" class="sm primary" type="button">Flush Ready Projections</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Session / Harness</th><th>Target Path</th><th>Head Seq</th><th>Reason</th></tr></thead>
+          <tbody id="deferred-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SESSIONS & FTS5 SEARCH -->
+  <section id="panel-sessions" class="panel" role="tabpanel" aria-labelledby="tab-sessions">
+    <div class="card">
+      <div class="card-head">
+        <h2>FTS5 Full-Text Search (English &amp; CJK)</h2>
+        <span id="search-status" class="pill">Ready</span>
+      </div>
+      <form id="search-form" class="search-bar">
+        <input id="search-input" type="search" placeholder="Search messages, tool calls, titles (e.g. github, PR #42, 同步)..." aria-label="Search canonical sessions" />
+        <select id="search-project" aria-label="Filter by project">
+          <option value="">All Projects</option>
+        </select>
+        <button id="btn-search" type="submit" class="primary">Search</button>
+        <button id="btn-search-clear" type="button">Clear</button>
+      </form>
+      <div id="search-results"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Canonical Sessions</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Session</th><th>Project / Lineage</th><th>Bound Harnesses</th><th>Seq</th><th>State</th><th>Actions</th></tr></thead>
+          <tbody id="sessions-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="session-inspector" class="card" style="display:none;">
+      <div class="card-head">
+        <div>
+          <h2 id="inspector-title">Session Timeline</h2>
+          <div id="inspector-meta" class="kpi-s mono"></div>
+        </div>
+        <div class="actions">
+          <button id="btn-inspector-fork" class="primary sm" type="button">Fork This Session</button>
+          <button id="btn-inspector-close" class="sm" type="button">Close</button>
+        </div>
+      </div>
+      <div id="inspector-timeline" class="timeline"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: CONFLICTS -->
+  <section id="panel-conflicts" class="panel" role="tabpanel" aria-labelledby="tab-conflicts">
+    <div class="card">
+      <div class="card-head">
+        <h2>Quarantined Concurrent Conflicts</h2>
+        <span class="pill warn">Never pollutes main chain</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Conflict / Session</th><th>Source Harness</th><th>Reason &amp; Redacted Delta</th><th>Actions</th></tr></thead>
+          <tbody id="conflicts-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: RESOURCES -->
+  <section id="panel-resources" class="panel" role="tabpanel" aria-labelledby="tab-resources">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>Skills Registry (CoW / Regular Files)</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Skill</th><th>Scope</th><th>Source</th><th>Files</th></tr></thead>
+            <tbody id="skills-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Sanitized MCP Registry</h2>
+          <span class="pill ok">Zero Plaintext Secrets</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Server</th><th>Transport</th><th>Scope</th><th>Redacted Keys</th></tr></thead>
+            <tbody id="mcp-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>Rules / Instructions Registry</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Rule Key</th><th>Scope</th><th>Source</th><th>Preview</th></tr></thead>
+            <tbody id="rules-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Plugins Governance (P1 / P2 / P3)</h2>
+          <span class="pill warn">P2/P3 require explicit approval</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Plugin</th><th>Tier</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody id="plugins-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SCHEDULES & GC -->
+  <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules">
+    <div class="card">
+      <div class="card-head">
+        <h2>Single-Active-Executor Schedules</h2>
+        <div class="actions">
+          <span class="pill">Idempotent Slot Ledger</span>
+          <button id="btn-dispatch-schedules" class="primary sm" type="button">Tick &amp; Dispatch Due Runs</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Schedule</th><th>Trigger</th><th>Executor</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody id="schedules-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Recent Schedule Runs (Audit &amp; Redacted Output)</h2>
+        <span id="runs-count-pill" class="pill">0 runs</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Run / Schedule</th><th>Slot UTC</th><th>Executor</th><th>State</th><th>Detail</th></tr></thead>
+          <tbody id="schedule-runs-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Storage Hygiene, Backups &amp; WAL GC</h2>
+        <button id="btn-gc-panel" class="primary sm" type="button">Run Maintenance GC Now</button>
+      </div>
+      <div id="gc-summary" class="empty">Click "Run Maintenance GC Now" to prune stale backups/CAS/orphans and truncate WAL to 0 bytes.</div>
+    </div>
+  </section>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function() {
+  const TOKEN = __NEXUS_TOKEN_JSON__;
+  let state = null;
+  let inspectedSessionId = null;
+
+  function esc(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function showToast(msg, isError) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isError ? " error" : "");
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => { el.className = "toast"; }, 4500);
+  }
+
+  async function api(method, path, body) {
+    const opts = {
+      method,
+      headers: { "Authorization": "Bearer " + TOKEN }
+    };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (_) {}
+    if (!res.ok) {
+      throw new Error((parsed && parsed.error) || text || ("HTTP " + res.status));
+    }
+    return parsed;
+  }
+
+  function activateTab(panelId) {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const sel = btn.getAttribute("data-panel") === panelId;
+      btn.setAttribute("aria-selected", sel ? "true" : "false");
+    });
+    document.querySelectorAll(".panel").forEach((p) => {
+      p.classList.toggle("active", p.id === panelId);
+    });
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.getAttribute("data-panel")));
+  });
+
+  document.getElementById("btn-theme").addEventListener("click", () => {
+    const html = document.documentElement;
+    const cur = html.getAttribute("data-theme") || "auto";
+    html.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  });
+
+  async function refreshStatus() {
+    state = await api("GET", "/api/status");
+    renderAll();
+  }
+
+  function renderAll() {
+    if (!state) return;
+    const d = state.doctor || {};
+    document.getElementById("schema-badge").textContent = "Schema v" + (d.schema_version || 7) + " · FTS5";
+    document.getElementById("kpi-sessions").textContent = (d.session_count || 0) + " / " + (d.event_count || 0);
+    document.getElementById("kpi-bindings").textContent = "Bindings: " + (d.binding_count || 0);
+    document.getElementById("kpi-locks").textContent = String((state.active_locks || []).length);
+    const cCount = (state.conflicts || []).length;
+    const kpiC = document.getElementById("kpi-conflicts");
+    kpiC.textContent = String(cCount);
+    kpiC.style.color = cCount > 0 ? "var(--warn)" : "var(--ok)";
+    document.getElementById("tab-conflicts-cnt").textContent = String(cCount);
+    document.getElementById("kpi-resources").textContent =
+      (d.skill_count || 0) + " / " + (d.mcp_server_count || 0) + " / " + (state.rules || []).length + " / " + (d.plugin_count || 0);
+    document.getElementById("kpi-rss").textContent = (d.process_max_rss_kib || 0) + " KiB";
+    document.getElementById("kpi-storage-sub").textContent =
+      "Backups: " + (d.total_backup_bytes || 0) + " B · CAS: " + (d.total_cas_bytes || 0) + " B";
+
+    // Deferred Desktop-GUI Projections
+    const defList = state.deferred_projections || [];
+    document.getElementById("deferred-cnt").textContent = defList.length + " pending";
+    const defTb = document.getElementById("deferred-tbody");
+    defTb.innerHTML = defList.length === 0
+      ? '<tr><td colspan="4" class="empty">No deferred GUI projections (all SQLite targets up to date)</td></tr>'
+      : defList.map((df) => `<tr>
+          <td><span class="mono">${esc(df.session_id)}</span> <span class="pill">${esc(df.target_harness)}</span></td>
+          <td class="mono">${esc(df.target_path)}</td>
+          <td class="mono">#${esc(df.queued_head_sequence)}</td>
+          <td><span class="pill warn">${esc(df.reason)}</span></td>
+        </tr>`).join("");
+
+    // Locks
+    const locksTb = document.getElementById("locks-tbody");
+    const locks = state.active_locks || [];
+    locksTb.innerHTML = locks.length === 0
+      ? '<tr><td colspan="5" class="empty">No active write locks (all sessions unlocked)</td></tr>'
+      : locks.map((l) => `<tr>
+          <td class="mono">${esc(l.session_id)}</td>
+          <td><span class="pill">${esc(l.harness_id)}</span></td>
+          <td class="mono">${esc(l.actor_id)} (pid=${esc(l.owner_pid)})</td>
+          <td class="mono">#${esc(l.fencing_token)}</td>
+          <td class="actions">
+            <button class="sm" data-action="fork-session" data-sid="${esc(l.session_id)}">Fork</button>
+            <button class="danger sm" data-action="force-unlock" data-sid="${esc(l.session_id)}">Force Unlock</button>
+          </td>
+        </tr>`).join("");
+
+    // Projects
+    const projs = state.projects || [];
+    document.getElementById("projects-tbody").innerHTML = projs.length === 0
+      ? '<tr><td colspan="3" class="empty">No projects registered</td></tr>'
+      : projs.map((p) => `<tr>
+          <td class="mono">${esc(p.project_id)}</td>
+          <td>${esc(p.title)}</td>
+          <td class="mono">${esc(p.canonical_root_path)}</td>
+        </tr>`).join("");
+
+    // Project filter dropdown
+    const sel = document.getElementById("search-project");
+    const prevSel = sel.value;
+    sel.innerHTML = '<option value="">All Projects</option>' +
+      projs.map((p) => `<option value="${esc(p.project_id)}">${esc(p.title)} (${esc(p.project_id)})</option>`).join("");
+    sel.value = prevSel;
+
+    // Sections
+    const secs = state.sections || [];
+    document.getElementById("sections-tbody").innerHTML = secs.length === 0
+      ? '<tr><td colspan="3" class="empty">No section groups registered</td></tr>'
+      : secs.map((s) => `<tr>
+          <td><strong>${esc(s.name)}</strong> <span class="mono">(${esc(s.section_id)})</span></td>
+          <td><span class="pill">${esc(s.source_origin)}</span></td>
+          <td class="mono">${esc((s.session_ids || []).join(", "))}</td>
+        </tr>`).join("");
+
+    // Sessions
+    const sessions = state.sessions || [];
+    document.getElementById("sessions-tbody").innerHTML = sessions.length === 0
+      ? '<tr><td colspan="6" class="empty">No sessions ingested yet</td></tr>'
+      : sessions.map((s) => `<tr>
+          <td><strong>${esc(s.title)}</strong><div class="mono">${esc(s.session_id)}</div></td>
+          <td>
+            ${s.project_id ? `<span class="pill">${esc(s.project_id)}</span>` : '<span class="empty">-</span>'}
+            ${s.relation_kind ? `<span class="pill warn">${esc(s.relation_kind)}</span>` : ""}
+          </td>
+          <td>${(s.harnesses || []).map((h) => `<span class="pill">${esc(h)}</span>`).join(" ") || '<span class="empty">canonical only</span>'}</td>
+          <td class="mono">#${esc(s.head_sequence)}</td>
+          <td>${s.is_locked ? '<span class="pill err">Write-Locked</span>' : '<span class="pill ok">Unlocked</span>'}</td>
+          <td class="actions">
+            <button class="sm" data-action="inspect-session" data-sid="${esc(s.session_id)}">Inspect</button>
+            <button class="primary sm" data-action="fork-session" data-sid="${esc(s.session_id)}">Fork</button>
+          </td>
+        </tr>`).join("");
+
+    // Conflicts
+    const conflicts = state.conflicts || [];
+    document.getElementById("conflicts-tbody").innerHTML = conflicts.length === 0
+      ? '<tr><td colspan="4" class="empty">No quarantined conflicts — canonical chain is clean!</td></tr>'
+      : conflicts.map((c) => {
+          let preview = c.raw_payload_json || "";
+          try {
+            const parsed = JSON.parse(c.raw_payload_json || "{}");
+            if (parsed && parsed.divergent_delta_preview) preview = parsed.divergent_delta_preview;
+          } catch (_) {}
+          return `<tr>
+            <td class="mono">${esc(c.conflict_id)}<div>session: ${esc(c.session_id)}</div></td>
+            <td><span class="pill warn">${esc(c.source_harness)}</span></td>
+            <td><div><strong>${esc(c.reason)}</strong></div><div class="snippet">${esc(String(preview).slice(0, 240))}</div></td>
+            <td class="actions">
+              <button class="primary sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="promote_fork">Promote to Fork</button>
+              <button class="danger sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="dismiss">Dismiss</button>
+            </td>
+          </tr>`;
+        }).join("");
+
+    // Skills
+    const skills = state.skills || [];
+    document.getElementById("skills-tbody").innerHTML = skills.length === 0
+      ? '<tr><td colspan="4" class="empty">No skills registered</td></tr>'
+      : skills.map((sk) => `<tr>
+          <td><strong>${esc(sk.skill_name)}</strong><div class="kpi-s">${esc(sk.description)}</div></td>
+          <td><span class="pill">${esc(sk.scope)}</span></td>
+          <td>${esc(sk.source_harness)}</td>
+          <td class="mono">${(sk.files || []).length}</td>
+        </tr>`).join("");
+
+    // MCP
+    const mcps = state.mcp_servers || [];
+    document.getElementById("mcp-tbody").innerHTML = mcps.length === 0
+      ? '<tr><td colspan="4" class="empty">No MCP servers registered</td></tr>'
+      : mcps.map((m) => `<tr>
+          <td><strong>${esc(m.server_name)}</strong><div class="mono">${esc(m.command || m.url || "")}</div></td>
+          <td><span class="pill">${esc(m.transport)}</span></td>
+          <td>${esc(m.scope)}</td>
+          <td><span class="pill ok">${(m.stripped_secret_keys || []).length} stripped</span></td>
+        </tr>`).join("");
+
+    // Rules
+    const rules = state.rules || [];
+    document.getElementById("rules-tbody").innerHTML = rules.length === 0
+      ? '<tr><td colspan="4" class="empty">No synced rules</td></tr>'
+      : rules.map((r) => `<tr>
+          <td class="mono">${esc(r.rule_key)}</td>
+          <td><span class="pill">${esc(r.scope)}</span></td>
+          <td>${esc(r.source_harness)}</td>
+          <td class="snippet">${esc((r.content_md || "").slice(0, 120))}</td>
+        </tr>`).join("");
+
+    // Plugins
+    const plugins = state.plugins || [];
+    document.getElementById("plugins-tbody").innerHTML = plugins.length === 0
+      ? '<tr><td colspan="4" class="empty">No plugins registered</td></tr>'
+      : plugins.map((p) => `<tr>
+          <td><strong>${esc(p.name)}</strong><div class="mono">${esc(p.plugin_id)}</div></td>
+          <td><span class="pill">${esc(p.tier)}</span></td>
+          <td>${p.enabled ? '<span class="pill ok">Enabled</span>' : '<span class="pill warn">Disabled</span>'}</td>
+          <td>
+            <button class="${p.enabled ? "warn" : "ok"} sm" data-action="toggle-plugin" data-pid="${esc(p.plugin_id)}" data-next="${p.enabled ? "false" : "true"}">
+              ${p.enabled ? "Disable" : "Approve"}
+            </button>
+          </td>
+        </tr>`).join("");
+
+    // Schedules
+    const scheds = state.schedules || [];
+    document.getElementById("schedules-tbody").innerHTML = scheds.length === 0
+      ? '<tr><td colspan="5" class="empty">No schedules registered</td></tr>'
+      : scheds.map((sc) => `<tr>
+          <td><strong>${esc(sc.name)}</strong><div class="mono">${esc(sc.schedule_id)}</div></td>
+          <td class="mono">${esc(sc.trigger_kind)} (${esc(sc.trigger_expr)})</td>
+          <td><span class="pill">${esc(sc.active_executor_harness)}</span></td>
+          <td>${sc.enabled ? '<span class="pill ok">Enabled</span>' : '<span class="pill warn">Disabled</span>'}</td>
+          <td>
+            <button class="${sc.enabled ? "warn" : "ok"} sm" data-action="toggle-schedule" data-scid="${esc(sc.schedule_id)}" data-exec="${esc(sc.active_executor_harness)}" data-next="${sc.enabled ? "false" : "true"}">
+              ${sc.enabled ? "Pause" : "Approve & Enable"}
+            </button>
+          </td>
+        </tr>`).join("");
+
+    // Schedule Runs
+    const runs = state.schedule_runs || [];
+    document.getElementById("runs-count-pill").textContent = runs.length + " run(s)";
+    document.getElementById("schedule-runs-tbody").innerHTML = runs.length === 0
+      ? '<tr><td colspan="5" class="empty">No schedule runs recorded yet</td></tr>'
+      : runs.slice(0, 30).map((r) => {
+          const pillCls = r.state === "completed" ? "ok" : (r.state === "failed" ? "err" : "warn");
+          return `<tr>
+            <td class="mono">${esc(r.run_id)}<div>${esc(r.schedule_id)}</div></td>
+            <td class="mono">${esc(r.scheduled_slot_utc)}</td>
+            <td><span class="pill">${esc(r.executor_harness)}</span></td>
+            <td><span class="pill ${pillCls}">${esc(r.state)}</span></td>
+            <td class="snippet">${esc(String(r.detail || "").slice(0, 180))}</td>
+          </tr>`;
+        }).join("");
+  }
+
+  async function inspectSession(sid) {
+    const detail = await api("GET", "/api/sessions/" + encodeURIComponent(sid));
+    inspectedSessionId = sid;
+    const box = document.getElementById("session-inspector");
+    box.style.display = "block";
+    document.getElementById("inspector-title").textContent = "Session: " + ((detail.metadata && detail.metadata.title) || sid);
+    document.getElementById("inspector-meta").textContent =
+      "id=" + sid + " · events=" + (detail.events || []).length +
+      " · bindings=" + (detail.bindings || []).map((b) => b.harness_id).join(",");
+    const tl = document.getElementById("inspector-timeline");
+    tl.innerHTML = (detail.events || []).map((ev) => {
+      const role = (ev.payload && ev.payload.role) || ev.event_type;
+      const body = (ev.payload && (ev.payload.text || ev.payload.title)) || JSON.stringify(ev.payload || {});
+      return `<div class="turn">
+        <div class="turn-head"><span>#${esc(ev.sequence)} · <strong>${esc(role)}</strong> (${esc(ev.actor_id)})</span><span class="mono">${esc(ev.recorded_at)}</span></div>
+        <div class="turn-body">${esc(body)}</div>
+      </div>`;
+    }).join("");
+    activateTab("panel-sessions");
+  }
+
+  async function doSearch(e) {
+    if (e) e.preventDefault();
+    const q = document.getElementById("search-input").value.trim();
+    const pid = document.getElementById("search-project").value;
+    const box = document.getElementById("search-results");
+    if (!q) {
+      box.innerHTML = "";
+      document.getElementById("search-status").textContent = "Ready";
+      return;
+    }
+    const qs = new URLSearchParams({ q });
+    if (pid) qs.set("project_id", pid);
+    const data = await api("GET", "/api/search?" + qs.toString());
+    const hits = data.hits || [];
+    document.getElementById("search-status").textContent = hits.length + " hit(s)";
+    box.innerHTML = hits.length === 0
+      ? '<div class="empty">No matching canonical events found.</div>'
+      : hits.map((h) => `<div class="hit">
+          <div class="hit-meta">
+            <strong>${esc(h.session_title)}</strong>
+            <span class="mono">${esc(h.session_id)} #${esc(h.sequence)}</span>
+            <span class="pill">${esc(h.role)}</span>
+            <span class="pill ok">${esc(h.match_mode)}</span>
+            <button class="sm" data-action="inspect-session" data-sid="${esc(h.session_id)}">Inspect</button>
+          </div>
+          <div class="snippet">${esc(h.snippet)}</div>
+        </div>`).join("");
+  }
+
+  async function runGc() {
+    const res = await api("POST", "/api/gc", {});
+    const r = res.report || {};
+    document.getElementById("gc-summary").innerHTML =
+      `<span class="pill ok">GC Completed</span> ` +
+      `WAL busy=${esc(r.wal_checkpoint_busy)} · Backups pruned=${esc(r.backups_pruned)} · ` +
+      `CAS pruned=${esc(r.cas_blobs_pruned)} · Orphans deleted=${esc(r.orphan_tmps_deleted)} · ` +
+      `Peak RSS=${esc(r.process_max_rss_kib)} KiB`;
+    showToast("Maintenance GC completed cleanly (WAL checkpointed).", false);
+    await refreshStatus();
+  }
+
+  document.getElementById("search-form").addEventListener("submit", (e) => {
+    doSearch(e).catch((err) => showToast(err.message, true));
+  });
+  document.getElementById("btn-search-clear").addEventListener("click", () => {
+    document.getElementById("search-input").value = "";
+    document.getElementById("search-results").innerHTML = "";
+    document.getElementById("search-status").textContent = "Ready";
+  });
+  document.getElementById("btn-refresh").addEventListener("click", () => {
+    refreshStatus().then(() => showToast("Refreshed.", false)).catch((err) => showToast(err.message, true));
+  });
+  document.getElementById("btn-gc-top").addEventListener("click", () => runGc().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-gc-panel").addEventListener("click", () => runGc().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-flush-deferred").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/deferred/flush", {});
+      const r = res.report || {};
+      showToast(
+        "Deferred flush: flushed=" + (r.flushed || 0) + ", still_deferred=" + (r.still_deferred || 0) + ", failed=" + (r.failed || 0),
+        false
+      );
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btn-dispatch-schedules").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/schedules/dispatch", {});
+      const d = res.dispatch || {};
+      showToast(
+        "Schedules ticked (claimed=" + (res.claimed || 0) + ", dispatched=" + (d.dispatched || 0) +
+        ", completed=" + (d.completed || 0) + ", failed=" + (d.failed || 0) + ")",
+        false
+      );
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btn-inspector-close").addEventListener("click", () => {
+    document.getElementById("session-inspector").style.display = "none";
+  });
+  document.getElementById("btn-inspector-fork").addEventListener("click", async () => {
+    if (!inspectedSessionId) return;
+    try {
+      const rep = await api("POST", "/api/sessions/fork", { source_session_id: inspectedSessionId });
+      showToast("Created fork session: " + rep.fork.new_session_id, false);
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.body.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn) return;
+    const action = btn.getAttribute("data-action");
+    try {
+      if (action === "force-unlock") {
+        const sid = btn.getAttribute("data-sid");
+        const res = await api("POST", "/api/locks/force-unlock", { session_id: sid });
+        showToast("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")", false);
+        await refreshStatus();
+      } else if (action === "fork-session") {
+        const sid = btn.getAttribute("data-sid");
+        const res = await api("POST", "/api/sessions/fork", { source_session_id: sid });
+        showToast("Forked " + sid + " -> " + res.fork.new_session_id, false);
+        await refreshStatus();
+      } else if (action === "inspect-session") {
+        await inspectSession(btn.getAttribute("data-sid"));
+      } else if (action === "resolve-conflict") {
+        const cid = btn.getAttribute("data-cid");
+        const mode = btn.getAttribute("data-mode");
+        const res = await api("POST", "/api/conflicts/resolve", { conflict_id: cid, action: mode });
+        const extra = res.resolution.created_fork_session_id ? (" -> fork " + res.resolution.created_fork_session_id) : "";
+        showToast("Conflict " + cid + " resolved (" + mode + ")" + extra, false);
+        await refreshStatus();
+      } else if (action === "toggle-plugin") {
+        const pid = btn.getAttribute("data-pid");
+        const enabled = btn.getAttribute("data-next") === "true";
+        await api("POST", "/api/plugins/approve", { plugin_id: pid, enabled });
+        showToast("Plugin " + pid + " " + (enabled ? "approved" : "disabled"), false);
+        await refreshStatus();
+      } else if (action === "toggle-schedule") {
+        const scid = btn.getAttribute("data-scid");
+        const exec = btn.getAttribute("data-exec");
+        const enabled = btn.getAttribute("data-next") === "true";
+        await api("POST", "/api/schedules/approve", {
+          schedule_id: scid,
+          active_executor_harness: exec,
+          enabled
+        });
+        showToast("Schedule " + scid + " " + (enabled ? "enabled" : "paused"), false);
+        await refreshStatus();
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  refreshStatus().catch((err) => showToast("Initial load failed: " + err.message, true));
+})();
+</script>
+</body>
+</html>

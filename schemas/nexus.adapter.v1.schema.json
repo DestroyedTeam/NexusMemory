@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexusmemory.io/schemas/nexus.adapter.v1.schema.json",
+  "title": "Nexus Memory Declarative Adapter Manifest (v1)",
+  "description": "Zero-AI declarative specification allowing any JSONL or JSON AI coding Harness to integrate with Nexus Memory's canonical EventStore, Echo Guard, FTS5 search, and live projection mesh.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "adapter_id",
+    "display_name",
+    "storage_kind",
+    "session_dir_rel",
+    "file_extension",
+    "field_mapping",
+    "projection"
+  ],
+  "properties": {
+    "schema": {
+      "const": "nexus.adapter/v1"
+    },
+    "adapter_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$",
+      "description": "Unique lowercase Harness identifier."
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "version": {
+      "type": "string",
+      "default": "1.0.0"
+    },
+    "storage_kind": {
+      "type": "string",
+      "enum": ["jsonl", "json"]
+    },
+    "session_dir_rel": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative directory under $HOME where native transcripts live (no '..' or leading '/')."
+    },
+    "file_extension": {
+      "type": "string",
+      "enum": ["jsonl", "json"]
+    },
+    "field_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role_pointer", "text_pointer"],
+      "properties": {
+        "role_pointer": { "type": "string", "pattern": "^/.+" },
+        "text_pointer": { "type": "string", "pattern": "^/.+" },
+        "timestamp_pointer": { "type": ["string", "null"], "pattern": "^/.+" },
+        "title_pointer": { "type": ["string", "null"], "pattern": "^/.+" },
+        "cwd_pointer": { "type": ["string", "null"], "pattern": "^/.+" },
+        "messages_array_pointer": { "type": ["string", "null"], "pattern": "^/.+" },
+        "role_map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format"],
+      "properties": {
+        "format": { "type": "string", "enum": ["jsonl_records", "json_envelope"] },
+        "role_key": { "type": "string", "default": "role" },
+        "text_key": { "type": "string", "default": "content" },
+        "timestamp_key": { "type": "string", "default": "timestamp" },
+        "messages_key": { "type": "string", "default": "messages" },
+        "title_key": { "type": "string", "default": "title" },
+        "cwd_key": { "type": "string", "default": "cwd" },
+        "session_id_key": { "type": "string", "default": "session_id" }
+      }
+    },
+    "skills_rel_paths": { "$ref": "#/$defs/relPathPair" },
+    "mcp_config_rel_paths": { "$ref": "#/$defs/relPathPair" },
+    "rules_rel_paths": { "$ref": "#/$defs/relPathPair" },
+    "gui_process_tokens": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "notes": {
+      "type": ["string", "null"]
+    }
+  },
+  "$defs": {
+    "relPathPair": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["user", "project"],
+      "properties": {
+        "user": { "type": "string", "minLength": 1 },
+        "project": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
