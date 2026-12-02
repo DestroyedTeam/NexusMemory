@@ -1,8 +1,12 @@
-# Nexus Memory
+# Nexus Memory Migrate
 
-**Local-first, zero-AI, deterministic, loss-aware migration across AI agent Harnesses.**
+**Standalone, local-first, zero-AI, deterministic, loss-aware migration across AI agent Harnesses.**
 
-Nexus Memory migrates AI agent **Projects**, **Section Groups** (e.g. Codex `Destruction Era`), **Session DAGs** (branches, forks, subtasks, tool calls/results, interruptions), **binary attachments (SHA-256)**, **links**, **token/cost usage**, and **Resource Planes** (**Skills**, **secret-stripped MCP servers**, **Instructions**, **Memory**, **advisory Permission hints**, and **disabled-by-default Schedules**) across Harnesses — **pure Python 3.11+ stdlib, zero LLM calls at runtime, dry-run by default, with pristine-hash rollback**.
+> **Dual-Product Architecture (Coexisting Side-by-Side):**
+> - **Nexus Memory Migrate (`0.2.x`, this standalone tool)** — Pure Python 3.11+ stdlib (`src/nexus_memory/`, `packaging/migrate/`, `skills/nexus-memory-migrate/`). Performs offline/one-shot & multi-hop migration of **Projects**, **Section Groups**, **Session DAGs**, attachments, **Skills**, secret-stripped **MCP servers**, and **Instructions** across Harnesses (`Nexus Memory Migrate.app`, `NexusMemoryMigrate.exe`, `nexus-memory-migrate`).
+> - **Nexus Memory System (`1.0.x`, live real-time sync platform)** — Rust `crates/nexus-core/` daemon (`nexus`, `nexusd`, `nexus-mcp-broker`, `nexus-acp-proxy`, `nexus-hook`, WebDAV VFS & real-time cross-Harness mesh sync, packaged separately as `Nexus Memory.app` / `nexus-memory`). Both products use distinct App names, Bundle IDs, Debian packages, packaging folders, and CI/Release workflows so they coexist cleanly in the same repository and on the same machine.
+
+Nexus Memory Migrate transfers AI agent **Projects**, **Section Groups** (e.g. Codex `Destruction Era`), **Session DAGs** (branches, forks, subtasks, tool calls/results, interruptions), **binary attachments (SHA-256)**, **links**, **token/cost usage**, and **Resource Planes** (**Skills**, **secret-stripped MCP servers**, **Instructions**, **Memory**, **advisory Permission hints**, and **disabled-by-default Schedules**) across Harnesses — **pure Python 3.11+ stdlib, zero LLM calls at runtime, dry-run by default, with pristine-hash rollback**.
 
 ---
 
@@ -111,31 +115,31 @@ PYTHONPATH=src python3 -m nexus_memory cleanup --prune --keep 3 --max-age-days 7
 PYTHONPATH=src python3 -m nexus_memory viewer /tmp/de-bundle --port 8765
 ```
 
-### B. Agent Skill (`skills/nexus-memory/`)
+### B. Agent Skill (`skills/nexus-memory-migrate/`)
 
-Copy [skills/nexus-memory/](skills/nexus-memory/) (`SKILL.md` + `scripts/run_nexus.sh`) into `~/.claude/skills/nexus-memory`, `~/.codex/skills/nexus-memory`, or `~/.agents/skills/nexus-memory` (copy mode).
+Copy [skills/nexus-memory-migrate/](skills/nexus-memory-migrate/) (`SKILL.md` + `scripts/run_nexus.sh`) into `~/.claude/skills/nexus-memory-migrate`, `~/.codex/skills/nexus-memory-migrate`, or `~/.agents/skills/nexus-memory-migrate` (copy mode).
 
 ### C. macOS `.app`, Windows `.exe`, & Debian/Ubuntu `.deb`
 
 ```bash
-# macOS: Rebuild & verify native app bundle (ad-hoc signed, bundles src/nexus_memory)
-python3 packaging/macos/build_macos_app.py
-codesign --verify --deep --strict "dist/Nexus Memory.app"
-"dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
-open "dist/Nexus Memory.app"
+# macOS: Rebuild & verify native Nexus Memory Migrate.app (ad-hoc signed, coexists alongside Nexus Memory.app)
+python3 packaging/migrate/macos/build_macos_app.py
+codesign --verify --deep --strict "dist/Nexus Memory Migrate.app"
+"dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --self-test
+open "dist/Nexus Memory Migrate.app"
 
-# Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb)
-python3 packaging/linux/build_deb.py
-sudo apt install ./dist/nexus-memory_0.2.7_all.deb
-nexus-memory --version
-nexus-memory-desktop
+# Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb, coexists alongside nexus-memory System)
+python3 packaging/migrate/linux/build_deb.py
+sudo apt install ./dist/nexus-memory-migrate_0.2.8_all.deb
+nexus-memory-migrate --version
+nexus-memory-migrate-desktop
 ```
 
 > **First-launch note for prebuilt GitHub Releases**:
-> - **macOS (`Nexus-Memory-macOS-arm64.zip`)**: Requires Python 3.11+ on the host (auto-detected across Homebrew, Anaconda, Python.org, and `PATH`). Because the `.app` is ad-hoc signed without paid Apple Developer notarization, clear the download quarantine attribute once before opening: `xattr -cr "Nexus Memory.app"` (or Right-click → Open).
-> - **Windows (`NexusMemory-Windows-x64.exe`)**: Standalone binary (no Python install required). If Windows SmartScreen prompts on an unsigned binary, click **More info → Run anyway**.
+> - **macOS (`Nexus-Memory-Migrate-macOS-arm64.zip`)**: Requires Python 3.11+ on the host (auto-detected across Homebrew, Anaconda, Python.org, and `PATH`). Because the `.app` is ad-hoc signed without paid Apple Developer notarization, clear the download quarantine attribute once before opening: `xattr -cr "Nexus Memory Migrate.app"` (or Right-click → Open).
+> - **Windows (`NexusMemoryMigrate-Windows-x64.exe`)**: Standalone binary (no Python install required). If Windows SmartScreen prompts on an unsigned binary, click **More info → Run anyway**.
 
-Windows standalone `.exe` packaging specs live in [packaging/windows/nexus_memory.spec](packaging/windows/nexus_memory.spec) and [packaging/windows/build_windows.ps1](packaging/windows/build_windows.ps1), with prebuilt binaries published on GitHub Releases.
+Windows standalone `.exe` packaging specs live in [packaging/migrate/windows/nexus_memory_migrate.spec](packaging/migrate/windows/nexus_memory_migrate.spec) and [packaging/migrate/windows/build_windows.ps1](packaging/migrate/windows/build_windows.ps1), with prebuilt binaries published on GitHub Releases (`v0.*` / `migrate-v*`).
 
 ---
 

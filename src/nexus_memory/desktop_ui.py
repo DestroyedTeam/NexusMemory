@@ -212,7 +212,7 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nexus Memory — AI Harness 跨端记忆迁移控制台</title>
+<title>Nexus Memory Migrate — AI Harness 跨端记忆迁移控制台</title>
 <style>
   :root {
     --bg: #080B12;
@@ -736,7 +736,7 @@ DESKTOP_HTML = r"""<!DOCTYPE html>
         </svg>
       </div>
       <div>
-        <div class="brand-title">Nexus Memory</div>
+        <div class="brand-title">Nexus Memory Migrate</div>
         <div class="brand-sub">v__VERSION__ · Neural Bridge</div>
       </div>
     </div>

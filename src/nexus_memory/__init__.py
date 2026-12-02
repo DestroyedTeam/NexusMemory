@@ -1,8 +1,8 @@
-"""Nexus Memory — local-first, deterministic, loss-aware cross-Harness portability engine."""
+"""Nexus Memory Migrate — standalone local-first, deterministic, loss-aware cross-Harness migration engine."""
 
 from __future__ import annotations
 
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 
 from .model import (
     AssetRecord,

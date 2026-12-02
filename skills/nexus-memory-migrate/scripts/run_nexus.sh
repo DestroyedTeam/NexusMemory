@@ -16,8 +16,11 @@ fi
 if [ -d "$REPO_ROOT/src/nexus_memory" ]; then
   exec env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m nexus_memory "$@"
 fi
+if command -v nexus-memory-migrate >/dev/null 2>&1; then
+  exec nexus-memory-migrate "$@"
+fi
 if command -v nexus-memory >/dev/null 2>&1; then
   exec nexus-memory "$@"
 fi
-echo "nexus-memory runtime not found; reinstall skill or set NEXUS_MEMORY_SRC" >&2
+echo "nexus-memory-migrate runtime not found; reinstall skill or set NEXUS_MEMORY_SRC" >&2
 exit 127

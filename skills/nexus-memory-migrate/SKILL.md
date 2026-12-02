@@ -1,11 +1,13 @@
 ---
-name: nexus-memory
-description: Deterministic, zero-AI-guesswork migration of AI agent Projects, Section Groups, Session DAGs, attachments, Skills, and secret-stripped MCP configs across Harnesses (ChatGPT, Codex, Claude Code CLI, Claude Desktop 3P Chat/Cowork/Code, OpenCode, Cursor, Windsurf, DSH, Cline/Roo, Gemini CLI, Antigravity, Pi, Goose, Aider, Continue, Zed, WorkBuddy, T3 Code, Kiro, Amp, Trae, Warp/Oz).
+name: nexus-memory-migrate
+description: Nexus Memory Migrate — deterministic, zero-AI-guesswork standalone migration of AI agent Projects, Section Groups, Session DAGs, attachments, Skills, and secret-stripped MCP configs across Harnesses (ChatGPT, Codex, Claude Code CLI, Claude Desktop 3P Chat/Cowork/Code, OpenCode, Cursor, Windsurf, DSH, Cline/Roo, Gemini CLI, Antigravity, Pi, Goose, Aider, Continue, Zed, WorkBuddy, T3 Code, Kiro, Amp, Trae, Warp/Oz). Independent companion to Nexus Memory System (real-time live sync daemon).
 ---
 
-# Nexus Memory Agent Skill
+# Nexus Memory Migrate Agent Skill
 
 Use this skill whenever the user wants to **discover, inspect, preview, migrate, verify, or roll back** AI agent Projects, Section Groups, conversation histories, attachments, Skills, or MCP configurations across Harnesses without ad-hoc manual guesswork.
+
+> **Product boundary:** **Nexus Memory Migrate** (`0.2.x`) is the standalone offline/one-shot cross-Harness migration engine. It coexists independently alongside **Nexus Memory System** (`1.0.x`, the real-time cross-Harness live sync daemon `nexusd` / MCP Broker / ACP Proxy).
 
 ## Mandatory Safety Rules
 

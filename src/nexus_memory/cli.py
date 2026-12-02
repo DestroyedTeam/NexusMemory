@@ -52,10 +52,10 @@ def load_conversations(path: str | Path, *, source_format: str | None = None, cl
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="nexus-memory",
-        description="Local-first, deterministic, loss-aware portability across AI agent Harnesses.",
+        prog="nexus-memory-migrate",
+        description="Nexus Memory Migrate — standalone local-first, deterministic, loss-aware migration across AI agent Harnesses.",
     )
-    parser.add_argument("--version", action="version", version=f"nexus-memory {__version__}")
+    parser.add_argument("--version", action="version", version=f"nexus-memory-migrate {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # discover
