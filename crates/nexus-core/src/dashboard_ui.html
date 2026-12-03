@@ -1,501 +1,1389 @@
 <!doctype html>
-<html lang="en" data-theme="auto">
+<html lang="en" data-theme="system">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Nexus Memory v2 Control Center</title>
 <style>
   :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-2: #1e293b;
-    --border: #283548;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
+    color-scheme: dark;
+    --canvas: #090c12;
+    --rail: rgba(13, 18, 28, 0.92);
+    --surface: #101622;
+    --surface-2: #161f30;
+    --surface-3: #1c273b;
+    --glass: rgba(13, 18, 28, 0.78);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --specular: rgba(255, 255, 255, 0.06);
+    --text: #eef2f8;
+    --text-2: #b8c4d6;
+    --muted: #7f8fa6;
     --accent: #38bdf8;
-    --accent-fg: #082f49;
+    --accent-2: #818cf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-fg: #041926;
     --ok: #34d399;
-    --ok-bg: rgba(52, 211, 153, 0.14);
+    --ok-soft: rgba(52, 211, 153, 0.13);
     --warn: #fbbf24;
-    --warn-bg: rgba(251, 191, 36, 0.14);
-    --err: #f87171;
-    --err-bg: rgba(248, 113, 113, 0.15);
-    --code-bg: #0f172a;
-    --radius: 10px;
-    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --err: #fb7185;
+    --err-soft: rgba(251, 113, 133, 0.14);
+    --code-bg: #0b101b;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--specular);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--specular);
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 15px;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Noto Sans Mono", monospace;
+    --ambient-1: rgba(56, 189, 248, 0.085);
+    --ambient-2: rgba(129, 140, 248, 0.075);
+    --scroll-thumb: rgba(148, 163, 184, 0.24);
+    --scroll-thumb-hover: rgba(148, 163, 184, 0.44);
   }
+
   @media (prefers-color-scheme: light) {
+    html[data-theme="system"],
     html[data-theme="auto"] {
-      --bg: #f8fafc;
+      color-scheme: light;
+      --canvas: #f4f6fa;
+      --rail: rgba(255, 255, 255, 0.88);
       --surface: #ffffff;
       --surface-2: #f1f5f9;
-      --border: #cbd5e1;
+      --surface-3: #e8eef6;
+      --glass: rgba(255, 255, 255, 0.82);
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --specular: rgba(255, 255, 255, 0.85);
       --text: #0f172a;
-      --muted: #475569;
+      --text-2: #334155;
+      --muted: #64748b;
       --accent: #0284c7;
+      --accent-2: #4f46e5;
+      --accent-soft: rgba(2, 132, 199, 0.10);
       --accent-fg: #ffffff;
       --ok: #059669;
-      --ok-bg: rgba(5, 150, 105, 0.12);
+      --ok-soft: rgba(5, 150, 105, 0.11);
       --warn: #b45309;
-      --warn-bg: rgba(217, 119, 6, 0.12);
-      --err: #dc2626;
-      --err-bg: rgba(220, 38, 38, 0.12);
-      --code-bg: #f1f5f9;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #e11d48;
+      --err-soft: rgba(225, 29, 72, 0.11);
+      --code-bg: #f8fafc;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
+      --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+      --ambient-1: rgba(2, 132, 199, 0.06);
+      --ambient-2: rgba(79, 70, 229, 0.05);
+      --scroll-thumb: rgba(100, 116, 139, 0.24);
+      --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
     }
   }
+
   html[data-theme="light"] {
-    --bg: #f8fafc;
+    color-scheme: light;
+    --canvas: #f4f6fa;
+    --rail: rgba(255, 255, 255, 0.88);
     --surface: #ffffff;
     --surface-2: #f1f5f9;
-    --border: #cbd5e1;
+    --surface-3: #e8eef6;
+    --glass: rgba(255, 255, 255, 0.82);
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --specular: rgba(255, 255, 255, 0.85);
     --text: #0f172a;
-    --muted: #475569;
+    --text-2: #334155;
+    --muted: #64748b;
     --accent: #0284c7;
+    --accent-2: #4f46e5;
+    --accent-soft: rgba(2, 132, 199, 0.10);
     --accent-fg: #ffffff;
     --ok: #059669;
-    --ok-bg: rgba(5, 150, 105, 0.12);
+    --ok-soft: rgba(5, 150, 105, 0.11);
     --warn: #b45309;
-    --warn-bg: rgba(217, 119, 6, 0.12);
-    --err: #dc2626;
-    --err-bg: rgba(220, 38, 38, 0.12);
-    --code-bg: #f1f5f9;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --err: #e11d48;
+    --err-soft: rgba(225, 29, 72, 0.11);
+    --code-bg: #f8fafc;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
+    --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+    --ambient-1: rgba(2, 132, 199, 0.06);
+    --ambient-2: rgba(79, 70, 229, 0.05);
+    --scroll-thumb: rgba(100, 116, 139, 0.24);
+    --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
   }
+
   * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
   body {
-    margin: 0;
-    background: var(--bg);
+    background:
+      radial-gradient(640px 380px at 88% -8%, var(--ambient-1), transparent 72%),
+      radial-gradient(560px 340px at 12% 0%, var(--ambient-2), transparent 74%),
+      var(--canvas);
+    background-attachment: fixed;
     color: var(--text);
     font-family: var(--font-sans);
     font-size: 13.5px;
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
-  .shell { max-width: 1180px; margin: 0 auto; padding: 20px 18px 48px; }
-  header {
+
+  /* Ghost-rail translucent scrollbars */
+  * { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); background-clip: padding-box; }
+
+  .app-shell {
+    display: grid;
+    grid-template-columns: 244px minmax(0, 1fr);
+    min-height: 100%;
+  }
+
+  /* Left Navigation Rail */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    align-self: stretch;
+    min-height: 680px;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    padding: 18px 14px 16px;
+    background: var(--rail);
+    border-right: 1px solid var(--border);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    z-index: 20;
+  }
+  .brand-lockup {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px 14px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(145deg, rgba(56, 189, 248, 0.22), rgba(129, 140, 248, 0.22));
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    color: var(--accent);
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .brand-copy { min-width: 0; }
+  .brand-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px var(--ok-soft);
+    flex-shrink: 0;
+  }
+
+  .nav-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    padding: 6px 10px 6px;
+  }
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .tab-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 80ms ease;
+  }
+  .tab-btn:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .tab-btn:active { transform: scale(0.985); }
+  .tab-btn[aria-selected="true"] {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.24);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tab-btn[aria-selected="true"] .nav-ico { color: var(--accent); }
+  .nav-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .nav-ico { width: 16px; height: 16px; color: var(--muted); flex-shrink: 0; }
+  .nav-count {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .nav-count.warn { background: var(--warn-soft); color: var(--warn); }
+  .nav-count.ok { background: var(--ok-soft); color: var(--ok); }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .security-card {
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .security-card-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+  .security-card-sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+  }
+
+  /* 3-Mode OS Appearance Segmented Control */
+  .theme-seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .theme-opt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out), transform 80ms ease;
+  }
+  .theme-opt:hover { color: var(--text); }
+  .theme-opt:active { transform: scale(0.96); }
+  .theme-opt[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+  .theme-opt svg { width: 13px; height: 13px; }
+
+  /* Main Workspace */
+  .workspace {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-bottom: 18px;
+    padding: 12px 24px;
+    background: var(--glass);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
   }
-  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
-  .brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+  .topbar-title-group { min-width: 0; }
+  .topbar-h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .topbar-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .quick-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .quick-jump:hover { border-color: var(--border-strong); color: var(--text); }
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .content {
+    padding: 20px 24px 48px;
+    max-width: 1420px;
+    width: 100%;
+  }
+
+  /* Unified Controls */
+  button.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 7px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 80ms ease, opacity 140ms ease;
+    white-space: nowrap;
+  }
+  button.btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  button.btn:active:not(:disabled) { transform: scale(0.975); }
+  button.btn:focus-visible,
+  .tab-btn:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button.btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+  button.btn.primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: transparent;
+  }
+  button.btn.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
+  button.btn.danger { background: var(--err-soft); color: var(--err); border-color: rgba(251, 113, 133, 0.24); box-shadow: none; }
+  button.btn.danger:hover:not(:disabled) { background: rgba(251, 113, 133, 0.22); }
+  button.btn.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.24); box-shadow: none; }
+  button.btn.ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.24); box-shadow: none; }
+  button.btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-2); }
+  button.btn.ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+  button.btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+  button.btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
   .pill {
     display: inline-flex;
     align-items: center;
-    padding: 2px 9px;
+    gap: 5px;
+    padding: 2px 8px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 600;
     background: var(--surface-2);
     border: 1px solid var(--border);
-    color: var(--muted);
+    color: var(--text-2);
     white-space: nowrap;
   }
-  .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
-  .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
-  .pill.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  button {
-    font-family: var(--font-sans);
-    font-size: 12.5px;
-    font-weight: 600;
-    padding: 6px 12px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    cursor: pointer;
-    transition: opacity 0.12s, background 0.12s, border-color 0.12s;
-  }
-  button:hover { border-color: var(--accent); }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
-  button.danger { background: var(--err-bg); color: var(--err); border-color: transparent; }
-  button.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
-  button.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
-  button.sm { padding: 4px 9px; font-size: 11.5px; }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .pill.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .pill.subtle { background: transparent; border-color: var(--border); color: var(--muted); font-weight: 500; }
 
+  /* KPI Executive Grid */
   .kpis {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 16px;
+    gap: 12px;
+    margin-bottom: 18px;
   }
   .kpi {
+    position: relative;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 160ms var(--ease-out), transform 160ms var(--ease-out);
   }
-  .kpi-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-v { font-size: 21px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
-  .kpi-s { font-size: 11px; color: var(--muted); margin-top: 2px; }
-
-  .tabs {
+  .kpi:hover { border-color: var(--border-strong); }
+  .kpi-top {
     display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    border-bottom: 1px solid var(--border);
-    padding-bottom: 10px;
-    margin-bottom: 16px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
-  .tab-btn {
-    background: transparent;
-    border: 1px solid transparent;
+  .kpi-k {
+    font-size: 11px;
+    font-weight: 600;
     color: var(--muted);
-    padding: 7px 13px;
-    border-radius: 8px;
+    letter-spacing: 0.02em;
   }
-  .tab-btn[aria-selected="true"] {
+  .kpi-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
     background: var(--surface-2);
-    border-color: var(--border);
-    color: var(--text);
+    color: var(--accent);
+    flex-shrink: 0;
   }
-  .panel { display: none; }
-  .panel.active { display: block; }
+  .kpi-ico svg { width: 14px; height: 14px; }
+  .kpi-v {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+  }
+  .kpi-s {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
+  .panel { display: none; animation: panelIn 170ms var(--ease-out); }
+  .panel.active { display: block; }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Cards & Grids */
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow-sm);
   }
   .card-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: 10px;
+    margin-bottom: 12px;
   }
-  .card h2 { margin: 0; font-size: 14.5px; font-weight: 700; }
-  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .card h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 
+  /* Tables */
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td {
     text-align: left;
-    padding: 8px 9px;
+    padding: 10px 10px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
   }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  th {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    padding-top: 6px;
+  }
+  tbody tr { transition: background 120ms ease; }
+  tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
   tr:last-child td { border-bottom: none; }
-  .mono { font-family: var(--font-mono); font-size: 11.5px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
-  .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  /* Symmetric Harness Origin Badges */
+  .harness-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px 2px 3px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .harness-glyph {
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    display: inline-grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .harness-chip.filter-chip {
+    cursor: pointer;
+    padding: 4px 10px 4px 5px;
+    font-size: 11.5px;
+    transition: border-color 130ms var(--ease-out), background 130ms var(--ease-out), transform 80ms ease;
+  }
+  .harness-chip.filter-chip:hover { border-color: var(--border-strong); background: var(--surface-3); }
+  .harness-chip.filter-chip:active { transform: scale(0.97); }
+  .harness-chip.filter-chip[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: var(--text);
+  }
+
+  /* Sessions Master-Detail Split Workspace */
+  .filter-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .search-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .input-wrap {
+    position: relative;
+    flex: 1 1 280px;
+    display: flex;
+    align-items: center;
+  }
+  .input-wrap svg {
+    position: absolute;
+    left: 11px;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+    pointer-events: none;
+  }
   input[type="search"], select {
-    background: var(--bg);
+    background: var(--code-bg);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    padding: 8px 11px;
     font-family: var(--font-sans);
     font-size: 13px;
+    transition: border-color 140ms var(--ease-out);
   }
-  input[type="search"] { flex: 1 1 260px; }
-  .hit {
-    border: 1px solid var(--border);
+  input[type="search"] { width: 100%; padding-left: 33px; }
+  input[type="search"]:hover, select:hover { border-color: var(--border-strong); }
+
+  .facet-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .facet-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .seg-inline {
+    display: inline-flex;
+    padding: 2px;
     border-radius: 8px;
-    padding: 10px 12px;
-    margin-bottom: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .seg-inline button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg-inline button[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .master-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .master-detail.has-inspector {
+    grid-template-columns: minmax(0, 1.08fr) minmax(360px, 0.92fr);
+  }
+
+  .session-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .session-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: 11px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), transform 80ms ease;
+  }
+  .session-row:hover {
+    border-color: var(--border-strong);
     background: var(--surface-2);
   }
-  .hit-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
-  .snippet { font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .session-row.selected {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: var(--accent-soft);
+  }
+  .session-row-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .session-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--text);
+    line-height: 1.38;
+    word-break: break-word;
+  }
+  .session-preview {
+    font-size: 12px;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .session-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .session-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .session-id-tag {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
 
-  .timeline { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  /* Right-Hand Session Inspector Drawer */
+  .inspector-sticky {
+    position: sticky;
+    top: 76px;
+    max-height: 760px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .provenance-box {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .prov-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .prov-list { display: flex; flex-direction: column; gap: 6px; }
+  .prov-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .prov-item-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+  }
+  .prov-item-head .mono { word-break: break-all; }
+  .prov-path {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    word-break: break-all;
+  }
+
+  .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    padding-right: 4px;
+    flex: 1 1 auto;
+  }
   .turn {
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-left: 3px solid var(--border-strong);
+    border-radius: 9px;
     padding: 10px 12px;
     background: var(--code-bg);
   }
-  .turn-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-  .turn-body { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; }
+  .turn.role-user { border-left-color: var(--accent); }
+  .turn.role-assistant { border-left-color: var(--ok); }
+  .turn-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .turn-body {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
 
+  /* Search Hits */
+  .hit {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    background: var(--code-bg);
+  }
+  .hit-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .snippet {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-2);
+  }
+
+  /* Toast */
   .toast {
     position: fixed;
-    right: 18px;
-    bottom: 18px;
-    max-width: 420px;
-    padding: 10px 14px;
-    border-radius: 9px;
+    right: 20px;
+    bottom: 20px;
+    max-width: 440px;
+    padding: 11px 15px;
+    border-radius: 11px;
     background: var(--surface-2);
     border: 1px solid var(--accent);
     color: var(--text);
     font-size: 12.5px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    font-weight: 500;
+    box-shadow: var(--shadow-md);
     display: none;
     z-index: 99;
+    backdrop-filter: blur(16px);
   }
-  .toast.show { display: block; }
+  .toast.show { display: block; animation: panelIn 150ms var(--ease-out); }
   .toast.error { border-color: var(--err); color: var(--err); }
-  .empty { color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 14px 4px; text-align: left; }
 
-  @media (max-width: 860px) {
+  .explain-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    font-size: 12px;
+    color: var(--text-2);
+    margin-bottom: 14px;
+  }
+  .explain-banner svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; margin-top: 2px; }
+  .explain-banner strong { color: var(--text); }
+
+  /* Responsive */
+  @media (max-width: 1080px) {
+    .master-detail.has-inspector { grid-template-columns: 1fr; }
+    .inspector-sticky { position: static; max-height: 620px; }
+  }
+  @media (max-width: 900px) {
+    .app-shell { grid-template-columns: 1fr; }
+    .sidebar {
+      position: static;
+      height: auto;
+      min-height: 0;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 14px;
+    }
+    .nav-list { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+    .tab-btn { width: auto; padding: 6px 10px; }
+    .nav-group-label, .security-card { display: none; }
+    .sidebar-footer { margin-top: 10px; padding-top: 10px; }
+    .topbar { padding: 12px 14px; flex-wrap: wrap; gap: 10px; }
+    .topbar-h1 .pill.subtle { display: none; }
+    .content { padding: 14px 14px 40px; }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpis .kpi:last-child { grid-column: 1 / -1; }
     .grid-2 { grid-template-columns: 1fr; }
+    .quick-jump { display: none; }
+  }
+  @media (max-width: 560px) {
+    .session-row-top { flex-direction: column; align-items: stretch; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+  @media (forced-colors: active) {
+    .sidebar, .topbar, .card, .kpi, .session-row, button.btn {
+      backdrop-filter: none;
+      border: 1px solid CanvasText;
+    }
+    .tab-btn[aria-selected="true"], button.btn.primary {
+      background: Highlight;
+      color: HighlightText;
+    }
   }
 </style>
 </head>
 <body>
-<div class="shell">
-  <header>
-    <div class="brand">
-      <h1>Nexus Memory v2 Control Center</h1>
-      <span id="schema-badge" class="pill ok">Schema v7 · FTS5</span>
-      <span id="host-badge" class="pill">127.0.0.1 Localhost Only</span>
-    </div>
-    <div class="toolbar">
-      <button id="btn-refresh" type="button">Refresh</button>
-      <button id="btn-theme" type="button">Toggle Theme</button>
-      <button id="btn-gc-top" class="primary" type="button">Run Maintenance GC</button>
-    </div>
-  </header>
-
-  <section class="kpis" aria-label="System Diagnostics">
-    <div class="kpi">
-      <div class="kpi-k">Sessions / Events</div>
-      <div id="kpi-sessions" class="kpi-v">-</div>
-      <div id="kpi-bindings" class="kpi-s">Bindings: -</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">Active Write Locks</div>
-      <div id="kpi-locks" class="kpi-v">-</div>
-      <div class="kpi-s">FIFO Exclusive Leases</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">Quarantined Conflicts</div>
-      <div id="kpi-conflicts" class="kpi-v">-</div>
-      <div class="kpi-s">Unhooked Write Isolation</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">Resources Plane</div>
-      <div id="kpi-resources" class="kpi-v">-</div>
-      <div id="kpi-resources-sub" class="kpi-s">Skills / MCP / Rules / Plugins</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">Storage &amp; Peak RSS</div>
-      <div id="kpi-rss" class="kpi-v">-</div>
-      <div id="kpi-storage-sub" class="kpi-s">Backups / CAS</div>
-    </div>
-  </section>
-
-  <nav class="tabs" role="tablist" aria-label="Control Center Sections">
-    <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" data-panel="panel-overview">Overview &amp; Locks</button>
-    <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">Sessions &amp; FTS5 Search</button>
-    <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" data-panel="panel-conflicts">Conflicts (<span id="tab-conflicts-cnt">0</span>)</button>
-    <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" data-panel="panel-resources">Resources</button>
-    <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" data-panel="panel-schedules">Schedules &amp; GC</button>
-  </nav>
-
-  <!-- TAB 1: OVERVIEW & LOCKS -->
-  <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
-    <div class="card">
-      <div class="card-head">
-        <h2>Active Exclusive Session Locks (FIFO Arbiter)</h2>
-        <span class="pill">Multi-Reader · Single-Writer</span>
+<div class="app-shell">
+  <!-- LEFT NAVIGATION RAIL -->
+  <aside class="sidebar" aria-label="Primary Navigation">
+    <div class="brand-lockup">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="6" cy="6" r="2.5"></circle>
+          <circle cx="18" cy="6" r="2.5"></circle>
+          <circle cx="12" cy="18" r="2.5"></circle>
+          <path d="M8.2 7.2 10.9 15.6"></path>
+          <path d="M15.8 7.2 13.1 15.6"></path>
+          <path d="M8.5 6h7"></path>
+        </svg>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Session</th><th>Harness</th><th>Actor / PID</th><th>Fence Token</th><th>Actions</th></tr></thead>
-          <tbody id="locks-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head"><h2>Canonical Projects</h2></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Project ID</th><th>Title</th><th>Canonical Root</th></tr></thead>
-            <tbody id="projects-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>Sidebar Section Groups (Decoupled)</h2></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Section</th><th>Origin</th><th>Member Sessions</th></tr></thead>
-            <tbody id="sections-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-head">
-        <h2>Deferred Desktop-GUI Projections (Schema &amp; Running-GUI Guard)</h2>
-        <div class="toolbar">
-          <span id="deferred-cnt" class="pill">0 pending</span>
-          <button id="btn-flush-deferred" class="sm primary" type="button">Flush Ready Projections</button>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Session / Harness</th><th>Target Path</th><th>Head Seq</th><th>Reason</th></tr></thead>
-          <tbody id="deferred-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 2: SESSIONS & FTS5 SEARCH -->
-  <section id="panel-sessions" class="panel" role="tabpanel" aria-labelledby="tab-sessions">
-    <div class="card">
-      <div class="card-head">
-        <h2>FTS5 Full-Text Search (English &amp; CJK)</h2>
-        <span id="search-status" class="pill">Ready</span>
-      </div>
-      <form id="search-form" class="search-bar">
-        <input id="search-input" type="search" placeholder="Search messages, tool calls, titles (e.g. github, PR #42, 同步)..." aria-label="Search canonical sessions" />
-        <select id="search-project" aria-label="Filter by project">
-          <option value="">All Projects</option>
-        </select>
-        <button id="btn-search" type="submit" class="primary">Search</button>
-        <button id="btn-search-clear" type="button">Clear</button>
-      </form>
-      <div id="search-results"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head"><h2>Canonical Sessions</h2></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Session</th><th>Project / Lineage</th><th>Bound Harnesses</th><th>Seq</th><th>State</th><th>Actions</th></tr></thead>
-          <tbody id="sessions-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div id="session-inspector" class="card" style="display:none;">
-      <div class="card-head">
-        <div>
-          <h2 id="inspector-title">Session Timeline</h2>
-          <div id="inspector-meta" class="kpi-s mono"></div>
-        </div>
-        <div class="actions">
-          <button id="btn-inspector-fork" class="primary sm" type="button">Fork This Session</button>
-          <button id="btn-inspector-close" class="sm" type="button">Close</button>
-        </div>
-      </div>
-      <div id="inspector-timeline" class="timeline"></div>
-    </div>
-  </section>
-
-  <!-- TAB 3: CONFLICTS -->
-  <section id="panel-conflicts" class="panel" role="tabpanel" aria-labelledby="tab-conflicts">
-    <div class="card">
-      <div class="card-head">
-        <h2>Quarantined Concurrent Conflicts</h2>
-        <span class="pill warn">Never pollutes main chain</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Conflict / Session</th><th>Source Harness</th><th>Reason &amp; Redacted Delta</th><th>Actions</th></tr></thead>
-          <tbody id="conflicts-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 4: RESOURCES -->
-  <section id="panel-resources" class="panel" role="tabpanel" aria-labelledby="tab-resources">
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head"><h2>Skills Registry (CoW / Regular Files)</h2></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Skill</th><th>Scope</th><th>Source</th><th>Files</th></tr></thead>
-            <tbody id="skills-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head">
-          <h2>Sanitized MCP Registry</h2>
-          <span class="pill ok">Zero Plaintext Secrets</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Server</th><th>Transport</th><th>Scope</th><th>Redacted Keys</th></tr></thead>
-            <tbody id="mcp-tbody"></tbody>
-          </table>
+      <div class="brand-copy">
+        <div class="brand-title">Nexus Memory</div>
+        <div class="brand-sub">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="schema-badge">Schema v7 · FTS5</span>
         </div>
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head"><h2>Rules / Instructions Registry</h2></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Rule Key</th><th>Scope</th><th>Source</th><th>Preview</th></tr></thead>
-            <tbody id="rules-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head">
-          <h2>Plugins Governance (P1 / P2 / P3)</h2>
-          <span class="pill warn">P2/P3 require explicit approval</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Plugin</th><th>Tier</th><th>Status</th><th>Action</th></tr></thead>
-            <tbody id="plugins-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
+    <div class="nav-group-label">Control Plane</div>
+    <nav class="nav-list" role="tablist" aria-label="Control Center Sections">
+      <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" data-panel="panel-overview">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>Overview &amp; Locks</span>
+        </span>
+        <span id="nav-locks-cnt" class="nav-count">0</span>
+      </button>
 
-  <!-- TAB 5: SCHEDULES & GC -->
-  <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules">
-    <div class="card">
-      <div class="card-head">
-        <h2>Single-Active-Executor Schedules</h2>
-        <div class="actions">
-          <span class="pill">Idempotent Slot Ledger</span>
-          <button id="btn-dispatch-schedules" class="primary sm" type="button">Tick &amp; Dispatch Due Runs</button>
+      <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Sessions &amp; Search</span>
+        </span>
+        <span id="nav-sessions-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" data-panel="panel-conflicts">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>Conflicts</span>
+        </span>
+        <span id="tab-conflicts-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" data-panel="panel-resources">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span>Resources</span>
+        </span>
+        <span id="nav-resources-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" data-panel="panel-schedules">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          <span>Schedules &amp; GC</span>
+        </span>
+        <span id="nav-schedules-cnt" class="nav-count">0</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="security-card">
+        <div class="security-card-row">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span id="host-badge">127.0.0.1 Localhost Only</span>
         </div>
+        <div class="security-card-sub">Zero Plaintext Secrets · Local WAL</div>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Schedule</th><th>Trigger</th><th>Executor</th><th>Status</th><th>Action</th></tr></thead>
-          <tbody id="schedules-tbody"></tbody>
-        </table>
-      </div>
-    </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Recent Schedule Runs (Audit &amp; Redacted Output)</h2>
-        <span id="runs-count-pill" class="pill">0 runs</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Run / Schedule</th><th>Slot UTC</th><th>Executor</th><th>State</th><th>Detail</th></tr></thead>
-          <tbody id="schedule-runs-tbody"></tbody>
-        </table>
+      <div class="theme-seg" role="group" aria-label="Appearance">
+        <button type="button" class="theme-opt" data-theme-set="system" aria-pressed="true" title="Follow System Appearance">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Auto</span>
+        </button>
+        <button type="button" class="theme-opt" data-theme-set="light" aria-pressed="false" title="Light Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span>Light</span>
+        </button>
+        <button type="button" class="theme-opt" data-theme-set="dark" aria-pressed="false" title="Dark Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span>Dark</span>
+        </button>
       </div>
     </div>
+  </aside>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Storage Hygiene, Backups &amp; WAL GC</h2>
-        <button id="btn-gc-panel" class="primary sm" type="button">Run Maintenance GC Now</button>
+  <!-- MAIN WORKSPACE -->
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-title-group">
+        <h1 class="topbar-h1">
+          <span id="view-title">Overview &amp; Locks</span>
+          <span class="pill subtle">Nexus Memory v2 Control Center</span>
+        </h1>
+        <div id="view-subtitle" class="topbar-sub">Real-time canonical session mesh, FIFO lock arbiter, and cross-harness resources.</div>
       </div>
-      <div id="gc-summary" class="empty">Click "Run Maintenance GC Now" to prune stale backups/CAS/orphans and truncate WAL to 0 bytes.</div>
-    </div>
-  </section>
+      <div class="toolbar">
+        <button id="btn-quick-search" type="button" class="quick-jump">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Search sessions…</span>
+          <span class="kbd">⌘K</span>
+        </button>
+        <button id="btn-refresh" class="btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Refresh</span>
+        </button>
+        <button id="btn-gc-top" class="btn primary" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
+          <span>Run Maintenance GC</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- KPI STRIP -->
+      <section class="kpis" aria-label="System Diagnostics">
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k">Canonical Sessions</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+          </div>
+          <div id="kpi-sessions" class="kpi-v">-</div>
+          <div id="kpi-bindings" class="kpi-s">Events &amp; bindings loading…</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k">Active Write Locks</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+          </div>
+          <div id="kpi-locks" class="kpi-v">-</div>
+          <div class="kpi-s">Per-session FIFO leases</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k">Quarantined Conflicts</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
+          </div>
+          <div id="kpi-conflicts" class="kpi-v">-</div>
+          <div class="kpi-s">Unhooked concurrent edits</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k">Resources Plane</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span>
+          </div>
+          <div id="kpi-resources" class="kpi-v">-</div>
+          <div id="kpi-resources-sub" class="kpi-s">Skills / MCP / Rules / Plugins</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k">Memory &amp; Storage</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg></span>
+          </div>
+          <div id="kpi-rss" class="kpi-v">-</div>
+          <div id="kpi-storage-sub" class="kpi-s">Backups / CAS</div>
+        </div>
+      </section>
+
+      <!-- TAB 1: OVERVIEW & LOCKS -->
+      <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Active Exclusive Session Locks</h2>
+              <div class="card-desc">Concurrent sessions run freely in parallel; exclusive locks only arbitrate simultaneous writes to the same session.</div>
+            </div>
+            <span class="pill accent">Per-Session FIFO Arbiter</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Session</th><th>Harness</th><th>Actor / PID</th><th>Fence</th><th>Actions</th></tr></thead>
+              <tbody id="locks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Deferred Desktop-GUI Projections</h2>
+              <div class="card-desc">Writes paused cleanly while a target desktop app owns its SQLite WAL; auto-flushes when idle.</div>
+            </div>
+            <div class="toolbar">
+              <span id="deferred-cnt" class="pill">0 pending</span>
+              <button id="btn-flush-deferred" class="btn sm primary" type="button">Flush Ready Projections</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Session / Harness</th><th>Target Path</th><th>Head Seq</th><th>Reason</th></tr></thead>
+              <tbody id="deferred-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Canonical Projects</h2>
+              <span id="projects-cnt-pill" class="pill">0</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Title</th><th>Canonical Root</th></tr></thead>
+                <tbody id="projects-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Sidebar Section Groups</h2>
+              <span class="pill subtle">Decoupled from Projects</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Section</th><th>Origin</th><th>Sessions</th></tr></thead>
+                <tbody id="sections-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SESSIONS & FTS5 SEARCH -->
+      <section id="panel-sessions" class="panel" role="tabpanel" aria-labelledby="tab-sessions">
+        <div class="explain-banner" id="mesh-provenance-banner">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <div>
+            <strong>Origin Provenance:</strong> Auto-discovered <span class="mono">mesh-*</span> IDs are canonical sync records created from your live <strong>T3 Code / Claude Code / Codex / Antigravity</strong> threads. Each card below separates <strong>Origin Harnesses</strong> (where you actually chatted) from background <strong>Synced Mirrors</strong>, and lets you filter out delegated subagents with one click.
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="filter-bar">
+            <form id="search-form" class="search-bar">
+              <div class="input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="search-input" type="search" placeholder="Full-text search messages, tool calls, titles (English &amp; 中文)…" aria-label="Search canonical sessions" />
+              </div>
+              <select id="search-project" aria-label="Filter by project">
+                <option value="">All Projects</option>
+              </select>
+              <button id="btn-search" type="submit" class="btn primary">Search FTS5</button>
+              <button id="btn-search-clear" type="button" class="btn">Clear</button>
+              <span id="search-status" class="pill subtle">Ready</span>
+            </form>
+
+            <div class="facet-row">
+              <div id="origin-filter-pills" class="facet-pills" role="group" aria-label="Filter by origin harness"></div>
+              <div class="seg-inline" role="group" aria-label="Subagent filter">
+                <button type="button" id="seg-scope-main" data-scope="main" aria-pressed="true">Main (<span id="cnt-main">0</span>)</button>
+                <button type="button" id="seg-scope-sub" data-scope="subagents" aria-pressed="false">Subagents (<span id="cnt-sub">0</span>)</button>
+                <button type="button" id="seg-scope-all" data-scope="all" aria-pressed="false">All (<span id="cnt-all">0</span>)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="search-results"></div>
+
+          <div id="sessions-split" class="master-detail">
+            <div>
+              <div class="card-head" style="margin-bottom:10px;">
+                <h2 id="sessions-heading">Canonical Sessions</h2>
+                <span id="sessions-visible-pill" class="pill subtle">0 shown</span>
+              </div>
+              <div id="sessions-list" class="session-list"></div>
+            </div>
+
+            <div id="session-inspector" class="card inspector-sticky" style="display:none; margin-bottom:0;">
+              <div class="card-head" style="margin-bottom:10px;">
+                <div style="min-width:0;">
+                  <h2 id="inspector-title">Session Inspector</h2>
+                  <div id="inspector-meta" class="kpi-s mono"></div>
+                </div>
+                <div class="actions">
+                  <button id="btn-inspector-fork" class="btn primary sm" type="button">Fork</button>
+                  <button id="btn-inspector-close" class="btn ghost sm" type="button" aria-label="Close inspector">Close</button>
+                </div>
+              </div>
+              <div id="inspector-provenance" class="provenance-box"></div>
+              <div id="inspector-timeline" class="timeline"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CONFLICTS -->
+      <section id="panel-conflicts" class="panel" role="tabpanel" aria-labelledby="tab-conflicts">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Quarantined Concurrent Conflicts</h2>
+              <div class="card-desc">Isolated writes from unhooked tools while another harness held an active lease. Main canonical chain stays untouched.</div>
+            </div>
+            <span class="pill ok">Safe Quarantine Isolation</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Conflict / Session</th><th>Source</th><th>Reason &amp; Redacted Delta</th><th>Actions</th></tr></thead>
+              <tbody id="conflicts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: RESOURCES -->
+      <section id="panel-resources" class="panel" role="tabpanel" aria-labelledby="tab-resources">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Skills Registry</h2>
+              <span class="pill subtle">CoW / Regular Files</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Skill</th><th>Scope</th><th>Source</th><th>Files</th></tr></thead>
+                <tbody id="skills-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Sanitized MCP Registry</h2>
+              <span class="pill ok">Zero Plaintext Secrets</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Server</th><th>Transport</th><th>Scope</th><th>Secrets</th></tr></thead>
+                <tbody id="mcp-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Rules &amp; Instructions Registry</h2></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Rule Key</th><th>Scope</th><th>Source</th><th>Preview</th></tr></thead>
+                <tbody id="rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Plugins Governance (P1 / P2 / P3)</h2>
+              <span class="pill warn">P2/P3 require approval</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Plugin</th><th>Tier</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody id="plugins-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SCHEDULES & GC -->
+      <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Single-Active-Executor Schedules</h2>
+              <div class="card-desc">Disabled by default until explicitly approved; shadow projections prevent duplicate execution across harnesses.</div>
+            </div>
+            <div class="actions">
+              <span class="pill subtle">Idempotent Slot Ledger</span>
+              <button id="btn-dispatch-schedules" class="btn primary sm" type="button">Tick &amp; Dispatch Due Runs</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Schedule</th><th>Trigger</th><th>Executor</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody id="schedules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Recent Schedule Runs</h2>
+            <span id="runs-count-pill" class="pill">0 runs</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Run / Schedule</th><th>Slot UTC</th><th>Executor</th><th>State</th><th>Detail</th></tr></thead>
+              <tbody id="schedule-runs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Storage Hygiene, Backups &amp; WAL GC</h2>
+              <div class="card-desc">Prunes aged rolling backups, unreferenced CAS blobs, orphan temp files, and checkpoints SQLite WAL.</div>
+            </div>
+            <button id="btn-gc-panel" class="btn primary sm" type="button">Run Maintenance GC Now</button>
+          </div>
+          <div id="gc-summary" class="empty">Click "Run Maintenance GC Now" to prune stale backups/CAS/orphans and truncate WAL to 0 bytes.</div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -505,6 +1393,41 @@
   const TOKEN = __NEXUS_TOKEN_JSON__;
   let state = null;
   let inspectedSessionId = null;
+  let activeOriginFilter = "";
+  let activeScopeFilter = "main";
+  let userChangedScope = false;
+
+  const VIEW_META = {
+    "panel-overview": ["Overview & Locks", "Real-time canonical session mesh, per-session FIFO lock arbiter, and deferred projections."],
+    "panel-sessions": ["Sessions & FTS5 Search", "Trace every canonical session back to its origin harness, native thread ID, and full timeline."],
+    "panel-conflicts": ["Quarantined Conflicts", "Review isolated concurrent writes safely without polluting your canonical session chain."],
+    "panel-resources": ["Unified Resources Plane", "Skills, sanitized MCP servers, rules/instructions, and P1/P2/P3 plugin approvals."],
+    "panel-schedules": ["Schedules & Storage GC", "Single-active-executor schedule ledger, audit runs, and bounded SQLite WAL hygiene."]
+  };
+
+  const HARNESS_META = {
+    "t3code":      { label: "T3 Code",     code: "T3", bg: "#0ea5e9" },
+    "claude-code": { label: "Claude Code", code: "CC", bg: "#d97706" },
+    "codex":       { label: "Codex",       code: "CX", bg: "#10b981" },
+    "antigravity": { label: "Antigravity", code: "AG", bg: "#6366f1" },
+    "cursor":      { label: "Cursor",      code: "CU", bg: "#475569" },
+    "opencode":    { label: "OpenCode",    code: "OC", bg: "#0f766e" },
+    "gemini-cli":  { label: "Gemini CLI",  code: "GM", bg: "#2563eb" },
+    "pi":          { label: "Pi Agent",    code: "PI", bg: "#9333ea" },
+    "workbuddy":   { label: "WorkBuddy",   code: "WB", bg: "#0284c7" },
+    "zed":         { label: "Zed",         code: "ZD", bg: "#334155" },
+    "kiro":        { label: "Kiro",        code: "KR", bg: "#7c3aed" },
+    "goose":       { label: "Goose",       code: "GS", bg: "#64748b" },
+    "dsh":         { label: "DSH",         code: "DS", bg: "#3b82f6" }
+  };
+
+  function harnessMeta(id) {
+    if (HARNESS_META[id]) return HARNESS_META[id];
+    const clean = String(id || "?").trim();
+    const parts = clean.split(/[-_]/).filter(Boolean);
+    const code = (parts.length >= 2 ? (parts[0][0] + parts[1][0]) : clean.slice(0, 2)).toUpperCase();
+    return { label: clean, code, bg: "#475569" };
+  }
 
   function esc(v) {
     return String(v == null ? "" : v)
@@ -514,13 +1437,63 @@
       .replace(/"/g, "&quot;");
   }
 
+  function fmtBytes(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return b + " B";
+    if (b < 1024 * 1024) {
+      const kb = b / 1024;
+      return (kb >= 100 ? Math.round(kb) : kb.toFixed(1)) + " KB";
+    }
+    return (b / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function fmtRelTime(ms) {
+    if (!ms) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
+    if (diffSec < 60) return "just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    return Math.floor(diffSec / 86400) + "d ago";
+  }
+
+  function basename(p) {
+    if (!p) return "";
+    const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "");
+    const idx = norm.lastIndexOf("/");
+    return idx >= 0 ? norm.slice(idx + 1) : norm;
+  }
+
+  function renderHarnessChip(hid, extraCls) {
+    const m = harnessMeta(hid);
+    return `<span class="harness-chip ${extraCls || ""}">` +
+      `<span class="harness-glyph" style="background:${m.bg};">${esc(m.code)}</span>` +
+      `<span>${esc(m.label)}</span></span>`;
+  }
+
   function showToast(msg, isError) {
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.className = "toast show" + (isError ? " error" : "");
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.className = "toast"; }, 4500);
+    el._timer = setTimeout(() => { el.className = "toast"; }, 4200);
   }
+
+  function setTheme(mode) {
+    const valid = mode === "light" || mode === "dark" ? mode : "system";
+    document.documentElement.setAttribute("data-theme", valid);
+    try { localStorage.setItem("nexus_cc_theme", valid); } catch (_) {}
+    document.querySelectorAll(".theme-opt").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-theme-set") === valid ? "true" : "false");
+    });
+  }
+  try {
+    setTheme(localStorage.getItem("nexus_cc_theme") || "system");
+  } catch (_) {
+    setTheme("system");
+  }
+  document.querySelectorAll(".theme-opt").forEach((btn) => {
+    btn.addEventListener("click", () => setTheme(btn.getAttribute("data-theme-set")));
+  });
 
   async function api(method, path, body) {
     const opts = {
@@ -549,16 +1522,27 @@
     document.querySelectorAll(".panel").forEach((p) => {
       p.classList.toggle("active", p.id === panelId);
     });
+    const meta = VIEW_META[panelId];
+    if (meta) {
+      document.getElementById("view-title").textContent = meta[0];
+      document.getElementById("view-subtitle").textContent = meta[1];
+    }
   }
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => activateTab(btn.getAttribute("data-panel")));
   });
 
-  document.getElementById("btn-theme").addEventListener("click", () => {
-    const html = document.documentElement;
-    const cur = html.getAttribute("data-theme") || "auto";
-    html.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  document.getElementById("btn-quick-search").addEventListener("click", () => {
+    activateTab("panel-sessions");
+    document.getElementById("search-input").focus();
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      activateTab("panel-sessions");
+      document.getElementById("search-input").focus();
+    }
   });
 
   async function refreshStatus() {
@@ -566,32 +1550,143 @@
     renderAll();
   }
 
+  function sessionOrigins(s) {
+    if (Array.isArray(s.origin_harnesses) && s.origin_harnesses.length > 0) return s.origin_harnesses;
+    return Array.isArray(s.harnesses) ? s.harnesses : [];
+  }
+
+  function renderSessionList() {
+    const sessions = (state && state.sessions) || [];
+    const mainSessions = sessions.filter((s) => !s.is_subagent);
+    const subSessions = sessions.filter((s) => !!s.is_subagent);
+
+    // If the user has never clicked a scope pill and there are no subagents, show all smoothly.
+    if (!userChangedScope) {
+      activeScopeFilter = (mainSessions.length > 0 && subSessions.length > 0) ? "main" : "all";
+    }
+
+    document.getElementById("cnt-main").textContent = String(mainSessions.length);
+    document.getElementById("cnt-sub").textContent = String(subSessions.length);
+    document.getElementById("cnt-all").textContent = String(sessions.length);
+    document.querySelectorAll(".seg-inline button").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-scope") === activeScopeFilter ? "true" : "false");
+    });
+
+    // Build origin harness filter chips dynamically from authentic origin harnesses!
+    const originCounts = {};
+    sessions.forEach((s) => {
+      sessionOrigins(s).forEach((h) => { originCounts[h] = (originCounts[h] || 0) + 1; });
+    });
+    const sortedOrigins = Object.keys(originCounts).sort((a, b) => originCounts[b] - originCounts[a]);
+    const filterHost = document.getElementById("origin-filter-pills");
+    filterHost.innerHTML =
+      `<button type="button" class="harness-chip filter-chip" data-origin="" aria-pressed="${activeOriginFilter === "" ? "true" : "false"}">` +
+      `<span class="harness-glyph" style="background:var(--accent);color:var(--accent-fg);">★</span><span>All Origins (${sessions.length})</span></button>` +
+      sortedOrigins.map((h) => {
+        const m = harnessMeta(h);
+        const pressed = activeOriginFilter === h ? "true" : "false";
+        return `<button type="button" class="harness-chip filter-chip" data-origin="${esc(h)}" aria-pressed="${pressed}">` +
+          `<span class="harness-glyph" style="background:${m.bg};">${esc(m.code)}</span>` +
+          `<span>${esc(m.label)} (${originCounts[h]})</span></button>`;
+      }).join("");
+
+    const projectFilter = document.getElementById("search-project").value;
+    const filtered = sessions.filter((s) => {
+      if (activeScopeFilter === "main" && s.is_subagent) return false;
+      if (activeScopeFilter === "subagents" && !s.is_subagent) return false;
+      if (activeOriginFilter && !sessionOrigins(s).includes(activeOriginFilter)) return false;
+      if (projectFilter && s.project_id !== projectFilter) return false;
+      return true;
+    });
+
+    document.getElementById("sessions-visible-pill").textContent = filtered.length + " of " + sessions.length + " shown";
+    const listEl = document.getElementById("sessions-list");
+    if (filtered.length === 0) {
+      listEl.innerHTML = '<div class="empty">No canonical sessions match the current origin / project filter.</div>';
+      return;
+    }
+
+    listEl.innerHTML = filtered.map((s) => {
+      const title = s.display_title || s.title || s.session_id;
+      const origins = sessionOrigins(s);
+      const mirrors = Array.isArray(s.projected_harnesses) ? s.projected_harnesses : [];
+      const wsName = basename(s.workspace_cwd || "") || s.project_id || "";
+      const isSelected = inspectedSessionId === s.session_id;
+      const preview = s.preview_text && s.preview_text !== title ? s.preview_text : "";
+      const mirrorTitle = mirrors.length > 0 ? ("Synced mirrors: " + mirrors.join(", ")) : "";
+      return `<article class="session-row${isSelected ? " selected" : ""}" data-select-sid="${esc(s.session_id)}">
+        <div class="session-row-top">
+          <div style="min-width:0;flex:1;">
+            <div class="session-title">${esc(title)}</div>
+            ${preview ? `<div class="session-preview">${esc(preview)}</div>` : ""}
+          </div>
+          <div class="actions" style="flex-shrink:0;">
+            ${s.is_locked ? '<span class="pill err">Write-Locked</span>' : '<span class="pill ok">Unlocked</span>'}
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(s.session_id)}">Inspect</button>
+            <button class="btn primary sm" data-action="fork-session" data-sid="${esc(s.session_id)}">Fork</button>
+          </div>
+        </div>
+        <div class="session-meta-row">
+          <div class="session-chips">
+            ${origins.map((h) => renderHarnessChip(h)).join("") || '<span class="pill subtle">canonical only</span>'}
+            ${mirrors.length > 0 ? `<span class="pill subtle" title="${esc(mirrorTitle)}">+${mirrors.length} synced mirrors</span>` : ""}
+            ${wsName ? `<span class="pill subtle" title="${esc(s.workspace_cwd || "")}">${esc(wsName)}</span>` : ""}
+            ${s.is_subagent ? '<span class="pill warn">Subagent</span>' : ""}
+            ${s.relation_kind && s.relation_kind !== "subagent" ? `<span class="pill accent">${esc(s.relation_kind)}</span>` : ""}
+          </div>
+          <div class="session-id-tag">
+            ${esc(s.session_id.slice(0, 18))}${s.session_id.length > 18 ? "…" : ""} · #${esc(s.head_sequence)}${s.updated_at_ms ? " · " + fmtRelTime(s.updated_at_ms) : ""}
+          </div>
+        </div>
+      </article>`;
+    }).join("");
+  }
+
   function renderAll() {
     if (!state) return;
     const d = state.doctor || {};
     document.getElementById("schema-badge").textContent = "Schema v" + (d.schema_version || 7) + " · FTS5";
-    document.getElementById("kpi-sessions").textContent = (d.session_count || 0) + " / " + (d.event_count || 0);
-    document.getElementById("kpi-bindings").textContent = "Bindings: " + (d.binding_count || 0);
-    document.getElementById("kpi-locks").textContent = String((state.active_locks || []).length);
+    document.getElementById("kpi-sessions").textContent = String(d.session_count || 0);
+    document.getElementById("kpi-bindings").textContent = (d.event_count || 0) + " events · " + (d.binding_count || 0) + " bindings";
+
+    const locks = state.active_locks || [];
+    document.getElementById("kpi-locks").textContent = String(locks.length);
+    const navLocks = document.getElementById("nav-locks-cnt");
+    navLocks.textContent = String(locks.length);
+    navLocks.className = "nav-count" + (locks.length > 0 ? " ok" : "");
+
     const cCount = (state.conflicts || []).length;
     const kpiC = document.getElementById("kpi-conflicts");
     kpiC.textContent = String(cCount);
     kpiC.style.color = cCount > 0 ? "var(--warn)" : "var(--ok)";
-    document.getElementById("tab-conflicts-cnt").textContent = String(cCount);
+    const tabC = document.getElementById("tab-conflicts-cnt");
+    tabC.textContent = String(cCount);
+    tabC.className = "nav-count" + (cCount > 0 ? " warn" : "");
+
+    const resTotal = (d.skill_count || 0) + (d.mcp_server_count || 0) + (state.rules || []).length + (d.plugin_count || 0);
     document.getElementById("kpi-resources").textContent =
       (d.skill_count || 0) + " / " + (d.mcp_server_count || 0) + " / " + (state.rules || []).length + " / " + (d.plugin_count || 0);
-    document.getElementById("kpi-rss").textContent = (d.process_max_rss_kib || 0) + " KiB";
-    document.getElementById("kpi-storage-sub").textContent =
-      "Backups: " + (d.total_backup_bytes || 0) + " B · CAS: " + (d.total_cas_bytes || 0) + " B";
+    document.getElementById("nav-resources-cnt").textContent = String(resTotal);
+    document.getElementById("nav-sessions-cnt").textContent = String((state.sessions || []).length);
+    document.getElementById("nav-schedules-cnt").textContent = String((state.schedules || []).length);
 
-    // Deferred Desktop-GUI Projections
+    document.getElementById("kpi-rss").textContent = fmtBytes((d.process_max_rss_kib || 0) * 1024);
+    document.getElementById("kpi-storage-sub").textContent =
+      "Bak " + fmtBytes(d.total_backup_bytes || 0) + " · CAS " + fmtBytes(d.total_cas_bytes || 0);
+
+    const sessionTitleMap = {};
+    (state.sessions || []).forEach((s) => {
+      sessionTitleMap[s.session_id] = s.display_title || s.title || s.session_id;
+    });
+
+    // Deferred Projections
     const defList = state.deferred_projections || [];
     document.getElementById("deferred-cnt").textContent = defList.length + " pending";
     const defTb = document.getElementById("deferred-tbody");
     defTb.innerHTML = defList.length === 0
-      ? '<tr><td colspan="4" class="empty">No deferred GUI projections (all SQLite targets up to date)</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No deferred GUI projections — all SQLite targets are up to date.</td></tr>'
       : defList.map((df) => `<tr>
-          <td><span class="mono">${esc(df.session_id)}</span> <span class="pill">${esc(df.target_harness)}</span></td>
+          <td><strong>${esc(sessionTitleMap[df.session_id] || df.session_id)}</strong><div class="mono">${esc(df.session_id)}</div> ${renderHarnessChip(df.target_harness)}</td>
           <td class="mono">${esc(df.target_path)}</td>
           <td class="mono">#${esc(df.queued_head_sequence)}</td>
           <td><span class="pill warn">${esc(df.reason)}</span></td>
@@ -599,31 +1694,30 @@
 
     // Locks
     const locksTb = document.getElementById("locks-tbody");
-    const locks = state.active_locks || [];
     locksTb.innerHTML = locks.length === 0
-      ? '<tr><td colspan="5" class="empty">No active write locks (all sessions unlocked)</td></tr>'
+      ? '<tr><td colspan="5" class="empty">No active write locks — all sessions unlocked and ready.</td></tr>'
       : locks.map((l) => `<tr>
-          <td class="mono">${esc(l.session_id)}</td>
-          <td><span class="pill">${esc(l.harness_id)}</span></td>
+          <td><strong>${esc(sessionTitleMap[l.session_id] || l.session_id)}</strong><div class="mono">${esc(l.session_id)}</div></td>
+          <td>${renderHarnessChip(l.harness_id)}</td>
           <td class="mono">${esc(l.actor_id)} (pid=${esc(l.owner_pid)})</td>
           <td class="mono">#${esc(l.fencing_token)}</td>
           <td class="actions">
-            <button class="sm" data-action="fork-session" data-sid="${esc(l.session_id)}">Fork</button>
-            <button class="danger sm" data-action="force-unlock" data-sid="${esc(l.session_id)}">Force Unlock</button>
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(l.session_id)}">Inspect</button>
+            <button class="btn sm" data-action="fork-session" data-sid="${esc(l.session_id)}">Fork</button>
+            <button class="btn danger sm" data-action="force-unlock" data-sid="${esc(l.session_id)}">Force Unlock</button>
           </td>
         </tr>`).join("");
 
     // Projects
     const projs = state.projects || [];
+    document.getElementById("projects-cnt-pill").textContent = String(projs.length);
     document.getElementById("projects-tbody").innerHTML = projs.length === 0
-      ? '<tr><td colspan="3" class="empty">No projects registered</td></tr>'
+      ? '<tr><td colspan="2" class="empty">No projects registered yet.</td></tr>'
       : projs.map((p) => `<tr>
-          <td class="mono">${esc(p.project_id)}</td>
-          <td>${esc(p.title)}</td>
+          <td><strong>${esc(p.title)}</strong><div class="mono">${esc(p.project_id)}</div></td>
           <td class="mono">${esc(p.canonical_root_path)}</td>
         </tr>`).join("");
 
-    // Project filter dropdown
     const sel = document.getElementById("search-project");
     const prevSel = sel.value;
     sel.innerHTML = '<option value="">All Projects</option>' +
@@ -633,36 +1727,20 @@
     // Sections
     const secs = state.sections || [];
     document.getElementById("sections-tbody").innerHTML = secs.length === 0
-      ? '<tr><td colspan="3" class="empty">No section groups registered</td></tr>'
+      ? '<tr><td colspan="3" class="empty">No sidebar section groups registered.</td></tr>'
       : secs.map((s) => `<tr>
-          <td><strong>${esc(s.name)}</strong> <span class="mono">(${esc(s.section_id)})</span></td>
-          <td><span class="pill">${esc(s.source_origin)}</span></td>
-          <td class="mono">${esc((s.session_ids || []).join(", "))}</td>
+          <td><strong>${esc(s.name)}</strong><div class="mono">${esc(s.section_id)}</div></td>
+          <td>${renderHarnessChip(s.source_origin)}</td>
+          <td class="mono">${(s.session_ids || []).length} session(s)</td>
         </tr>`).join("");
 
-    // Sessions
-    const sessions = state.sessions || [];
-    document.getElementById("sessions-tbody").innerHTML = sessions.length === 0
-      ? '<tr><td colspan="6" class="empty">No sessions ingested yet</td></tr>'
-      : sessions.map((s) => `<tr>
-          <td><strong>${esc(s.title)}</strong><div class="mono">${esc(s.session_id)}</div></td>
-          <td>
-            ${s.project_id ? `<span class="pill">${esc(s.project_id)}</span>` : '<span class="empty">-</span>'}
-            ${s.relation_kind ? `<span class="pill warn">${esc(s.relation_kind)}</span>` : ""}
-          </td>
-          <td>${(s.harnesses || []).map((h) => `<span class="pill">${esc(h)}</span>`).join(" ") || '<span class="empty">canonical only</span>'}</td>
-          <td class="mono">#${esc(s.head_sequence)}</td>
-          <td>${s.is_locked ? '<span class="pill err">Write-Locked</span>' : '<span class="pill ok">Unlocked</span>'}</td>
-          <td class="actions">
-            <button class="sm" data-action="inspect-session" data-sid="${esc(s.session_id)}">Inspect</button>
-            <button class="primary sm" data-action="fork-session" data-sid="${esc(s.session_id)}">Fork</button>
-          </td>
-        </tr>`).join("");
+    // Sessions Master-Detail
+    renderSessionList();
 
     // Conflicts
     const conflicts = state.conflicts || [];
     document.getElementById("conflicts-tbody").innerHTML = conflicts.length === 0
-      ? '<tr><td colspan="4" class="empty">No quarantined conflicts — canonical chain is clean!</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No quarantined conflicts — canonical event chain is completely clean.</td></tr>'
       : conflicts.map((c) => {
           let preview = c.raw_payload_json || "";
           try {
@@ -670,12 +1748,12 @@
             if (parsed && parsed.divergent_delta_preview) preview = parsed.divergent_delta_preview;
           } catch (_) {}
           return `<tr>
-            <td class="mono">${esc(c.conflict_id)}<div>session: ${esc(c.session_id)}</div></td>
-            <td><span class="pill warn">${esc(c.source_harness)}</span></td>
+            <td class="mono">${esc(c.conflict_id)}<div>${esc(c.session_id)}</div></td>
+            <td>${renderHarnessChip(c.source_harness)}</td>
             <td><div><strong>${esc(c.reason)}</strong></div><div class="snippet">${esc(String(preview).slice(0, 240))}</div></td>
             <td class="actions">
-              <button class="primary sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="promote_fork">Promote to Fork</button>
-              <button class="danger sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="dismiss">Dismiss</button>
+              <button class="btn primary sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="promote_fork">Promote to Fork</button>
+              <button class="btn danger sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="dismiss">Dismiss</button>
             </td>
           </tr>`;
         }).join("");
@@ -683,46 +1761,46 @@
     // Skills
     const skills = state.skills || [];
     document.getElementById("skills-tbody").innerHTML = skills.length === 0
-      ? '<tr><td colspan="4" class="empty">No skills registered</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No skills registered.</td></tr>'
       : skills.map((sk) => `<tr>
           <td><strong>${esc(sk.skill_name)}</strong><div class="kpi-s">${esc(sk.description)}</div></td>
-          <td><span class="pill">${esc(sk.scope)}</span></td>
-          <td>${esc(sk.source_harness)}</td>
+          <td><span class="pill subtle">${esc(sk.scope)}</span></td>
+          <td>${renderHarnessChip(sk.source_harness)}</td>
           <td class="mono">${(sk.files || []).length}</td>
         </tr>`).join("");
 
     // MCP
     const mcps = state.mcp_servers || [];
     document.getElementById("mcp-tbody").innerHTML = mcps.length === 0
-      ? '<tr><td colspan="4" class="empty">No MCP servers registered</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No MCP servers registered.</td></tr>'
       : mcps.map((m) => `<tr>
           <td><strong>${esc(m.server_name)}</strong><div class="mono">${esc(m.command || m.url || "")}</div></td>
-          <td><span class="pill">${esc(m.transport)}</span></td>
-          <td>${esc(m.scope)}</td>
+          <td><span class="pill subtle">${esc(m.transport)}</span></td>
+          <td><span class="pill subtle">${esc(m.scope)}</span></td>
           <td><span class="pill ok">${(m.stripped_secret_keys || []).length} stripped</span></td>
         </tr>`).join("");
 
     // Rules
     const rules = state.rules || [];
     document.getElementById("rules-tbody").innerHTML = rules.length === 0
-      ? '<tr><td colspan="4" class="empty">No synced rules</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No synced rules.</td></tr>'
       : rules.map((r) => `<tr>
           <td class="mono">${esc(r.rule_key)}</td>
-          <td><span class="pill">${esc(r.scope)}</span></td>
-          <td>${esc(r.source_harness)}</td>
+          <td><span class="pill subtle">${esc(r.scope)}</span></td>
+          <td>${renderHarnessChip(r.source_harness)}</td>
           <td class="snippet">${esc((r.content_md || "").slice(0, 120))}</td>
         </tr>`).join("");
 
     // Plugins
     const plugins = state.plugins || [];
     document.getElementById("plugins-tbody").innerHTML = plugins.length === 0
-      ? '<tr><td colspan="4" class="empty">No plugins registered</td></tr>'
+      ? '<tr><td colspan="4" class="empty">No plugins registered.</td></tr>'
       : plugins.map((p) => `<tr>
           <td><strong>${esc(p.name)}</strong><div class="mono">${esc(p.plugin_id)}</div></td>
-          <td><span class="pill">${esc(p.tier)}</span></td>
+          <td><span class="pill subtle">${esc(p.tier)}</span></td>
           <td>${p.enabled ? '<span class="pill ok">Enabled</span>' : '<span class="pill warn">Disabled</span>'}</td>
           <td>
-            <button class="${p.enabled ? "warn" : "ok"} sm" data-action="toggle-plugin" data-pid="${esc(p.plugin_id)}" data-next="${p.enabled ? "false" : "true"}">
+            <button class="btn ${p.enabled ? "warn" : "ok"} sm" data-action="toggle-plugin" data-pid="${esc(p.plugin_id)}" data-next="${p.enabled ? "false" : "true"}">
               ${p.enabled ? "Disable" : "Approve"}
             </button>
           </td>
@@ -731,14 +1809,14 @@
     // Schedules
     const scheds = state.schedules || [];
     document.getElementById("schedules-tbody").innerHTML = scheds.length === 0
-      ? '<tr><td colspan="5" class="empty">No schedules registered</td></tr>'
+      ? '<tr><td colspan="5" class="empty">No schedules registered.</td></tr>'
       : scheds.map((sc) => `<tr>
           <td><strong>${esc(sc.name)}</strong><div class="mono">${esc(sc.schedule_id)}</div></td>
           <td class="mono">${esc(sc.trigger_kind)} (${esc(sc.trigger_expr)})</td>
-          <td><span class="pill">${esc(sc.active_executor_harness)}</span></td>
+          <td>${renderHarnessChip(sc.active_executor_harness)}</td>
           <td>${sc.enabled ? '<span class="pill ok">Enabled</span>' : '<span class="pill warn">Disabled</span>'}</td>
           <td>
-            <button class="${sc.enabled ? "warn" : "ok"} sm" data-action="toggle-schedule" data-scid="${esc(sc.schedule_id)}" data-exec="${esc(sc.active_executor_harness)}" data-next="${sc.enabled ? "false" : "true"}">
+            <button class="btn ${sc.enabled ? "warn" : "ok"} sm" data-action="toggle-schedule" data-scid="${esc(sc.schedule_id)}" data-exec="${esc(sc.active_executor_harness)}" data-next="${sc.enabled ? "false" : "true"}">
               ${sc.enabled ? "Pause" : "Approve & Enable"}
             </button>
           </td>
@@ -748,13 +1826,13 @@
     const runs = state.schedule_runs || [];
     document.getElementById("runs-count-pill").textContent = runs.length + " run(s)";
     document.getElementById("schedule-runs-tbody").innerHTML = runs.length === 0
-      ? '<tr><td colspan="5" class="empty">No schedule runs recorded yet</td></tr>'
+      ? '<tr><td colspan="5" class="empty">No schedule runs recorded yet.</td></tr>'
       : runs.slice(0, 30).map((r) => {
           const pillCls = r.state === "completed" ? "ok" : (r.state === "failed" ? "err" : "warn");
           return `<tr>
             <td class="mono">${esc(r.run_id)}<div>${esc(r.schedule_id)}</div></td>
             <td class="mono">${esc(r.scheduled_slot_utc)}</td>
-            <td><span class="pill">${esc(r.executor_harness)}</span></td>
+            <td>${renderHarnessChip(r.executor_harness)}</td>
             <td><span class="pill ${pillCls}">${esc(r.state)}</span></td>
             <td class="snippet">${esc(String(r.detail || "").slice(0, 180))}</td>
           </tr>`;
@@ -764,21 +1842,55 @@
   async function inspectSession(sid) {
     const detail = await api("GET", "/api/sessions/" + encodeURIComponent(sid));
     inspectedSessionId = sid;
+    document.getElementById("sessions-split").classList.add("has-inspector");
     const box = document.getElementById("session-inspector");
-    box.style.display = "block";
-    document.getElementById("inspector-title").textContent = "Session: " + ((detail.metadata && detail.metadata.title) || sid);
+    box.style.display = "flex";
+
+    const title = detail.display_title || (detail.metadata && detail.metadata.title) || sid;
+    document.getElementById("inspector-title").textContent = title;
     document.getElementById("inspector-meta").textContent =
-      "id=" + sid + " · events=" + (detail.events || []).length +
-      " · bindings=" + (detail.bindings || []).map((b) => b.harness_id).join(",");
+      sid + " · " + (detail.events || []).length + " events" +
+      ((detail.metadata && detail.metadata.workspace_cwd) ? (" · " + detail.metadata.workspace_cwd) : "");
+
+    // Provenance card: Origin Harnesses vs Synced Mirrors!
+    const origins = Array.isArray(detail.origin_bindings) && detail.origin_bindings.length > 0
+      ? detail.origin_bindings
+      : (detail.bindings || []);
+    const mirrors = Array.isArray(detail.projected_harnesses) ? detail.projected_harnesses : [];
+    const provEl = document.getElementById("inspector-provenance");
+    provEl.innerHTML =
+      `<div class="prov-title"><span>Origin Sources (${origins.length})</span>` +
+      `${detail.is_subagent ? '<span class="pill warn">Delegated Subagent</span>' : '<span class="pill ok">Primary Session</span>'}</div>` +
+      `<div class="prov-list">` +
+      (origins.length === 0
+        ? '<div class="empty" style="padding:2px 0;">Canonical only (no bound native file)</div>'
+        : origins.map((b) => `<div class="prov-item">
+            <div class="prov-item-head">
+              ${renderHarnessChip(b.harness_id)}
+              <span class="mono">${esc(b.native_session_id)}</span>
+            </div>
+            <div class="prov-path">${esc(b.native_locator)}</div>
+          </div>`).join("")) +
+      `</div>` +
+      (mirrors.length > 0
+        ? `<div style="font-size:11px;color:var(--muted);">Synced mirrors (${mirrors.length}): <span class="mono">${esc(mirrors.join(", "))}</span></div>`
+        : "");
+
     const tl = document.getElementById("inspector-timeline");
-    tl.innerHTML = (detail.events || []).map((ev) => {
-      const role = (ev.payload && ev.payload.role) || ev.event_type;
-      const body = (ev.payload && (ev.payload.text || ev.payload.title)) || JSON.stringify(ev.payload || {});
-      return `<div class="turn">
-        <div class="turn-head"><span>#${esc(ev.sequence)} · <strong>${esc(role)}</strong> (${esc(ev.actor_id)})</span><span class="mono">${esc(ev.recorded_at)}</span></div>
-        <div class="turn-body">${esc(body)}</div>
-      </div>`;
-    }).join("");
+    const events = detail.events || [];
+    tl.innerHTML = events.length === 0
+      ? '<div class="empty">No events recorded in this session yet.</div>'
+      : events.slice(-80).map((ev) => {
+          const role = (ev.payload && ev.payload.role) || ev.event_type;
+          const body = (ev.payload && (ev.payload.text || ev.payload.title)) || JSON.stringify(ev.payload || {});
+          const roleCls = role === "user" ? " role-user" : (role === "assistant" ? " role-assistant" : "");
+          return `<div class="turn${roleCls}">
+            <div class="turn-head"><span>#${esc(ev.sequence)} · <strong>${esc(role)}</strong> · ${esc(ev.actor_id)}</span><span class="mono">${esc(ev.recorded_at)}</span></div>
+            <div class="turn-body">${esc(body)}</div>
+          </div>`;
+        }).join("");
+
+    renderSessionList();
     activateTab("panel-sessions");
   }
 
@@ -803,9 +1915,9 @@
           <div class="hit-meta">
             <strong>${esc(h.session_title)}</strong>
             <span class="mono">${esc(h.session_id)} #${esc(h.sequence)}</span>
-            <span class="pill">${esc(h.role)}</span>
+            <span class="pill subtle">${esc(h.role)}</span>
             <span class="pill ok">${esc(h.match_mode)}</span>
-            <button class="sm" data-action="inspect-session" data-sid="${esc(h.session_id)}">Inspect</button>
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(h.session_id)}">Inspect</button>
           </div>
           <div class="snippet">${esc(h.snippet)}</div>
         </div>`).join("");
@@ -818,7 +1930,7 @@
       `<span class="pill ok">GC Completed</span> ` +
       `WAL busy=${esc(r.wal_checkpoint_busy)} · Backups pruned=${esc(r.backups_pruned)} · ` +
       `CAS pruned=${esc(r.cas_blobs_pruned)} · Orphans deleted=${esc(r.orphan_tmps_deleted)} · ` +
-      `Peak RSS=${esc(r.process_max_rss_kib)} KiB`;
+      `Peak RSS=${fmtBytes((r.process_max_rss_kib || 0) * 1024)}`;
     showToast("Maintenance GC completed cleanly (WAL checkpointed).", false);
     await refreshStatus();
   }
@@ -826,6 +1938,7 @@
   document.getElementById("search-form").addEventListener("submit", (e) => {
     doSearch(e).catch((err) => showToast(err.message, true));
   });
+  document.getElementById("search-project").addEventListener("change", () => renderSessionList());
   document.getElementById("btn-search-clear").addEventListener("click", () => {
     document.getElementById("search-input").value = "";
     document.getElementById("search-results").innerHTML = "";
@@ -864,7 +1977,10 @@
     }
   });
   document.getElementById("btn-inspector-close").addEventListener("click", () => {
+    inspectedSessionId = null;
     document.getElementById("session-inspector").style.display = "none";
+    document.getElementById("sessions-split").classList.remove("has-inspector");
+    renderSessionList();
   });
   document.getElementById("btn-inspector-fork").addEventListener("click", async () => {
     if (!inspectedSessionId) return;
@@ -877,50 +1993,72 @@
     }
   });
 
+  document.getElementById("origin-filter-pills").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-origin]");
+    if (!btn) return;
+    activeOriginFilter = btn.getAttribute("data-origin") || "";
+    renderSessionList();
+  });
+  document.querySelectorAll(".seg-inline button[data-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      userChangedScope = true;
+      activeScopeFilter = btn.getAttribute("data-scope") || "all";
+      renderSessionList();
+    });
+  });
+
   document.body.addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-action]");
-    if (!btn) return;
-    const action = btn.getAttribute("data-action");
-    try {
-      if (action === "force-unlock") {
-        const sid = btn.getAttribute("data-sid");
-        const res = await api("POST", "/api/locks/force-unlock", { session_id: sid });
-        showToast("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")", false);
-        await refreshStatus();
-      } else if (action === "fork-session") {
-        const sid = btn.getAttribute("data-sid");
-        const res = await api("POST", "/api/sessions/fork", { source_session_id: sid });
-        showToast("Forked " + sid + " -> " + res.fork.new_session_id, false);
-        await refreshStatus();
-      } else if (action === "inspect-session") {
-        await inspectSession(btn.getAttribute("data-sid"));
-      } else if (action === "resolve-conflict") {
-        const cid = btn.getAttribute("data-cid");
-        const mode = btn.getAttribute("data-mode");
-        const res = await api("POST", "/api/conflicts/resolve", { conflict_id: cid, action: mode });
-        const extra = res.resolution.created_fork_session_id ? (" -> fork " + res.resolution.created_fork_session_id) : "";
-        showToast("Conflict " + cid + " resolved (" + mode + ")" + extra, false);
-        await refreshStatus();
-      } else if (action === "toggle-plugin") {
-        const pid = btn.getAttribute("data-pid");
-        const enabled = btn.getAttribute("data-next") === "true";
-        await api("POST", "/api/plugins/approve", { plugin_id: pid, enabled });
-        showToast("Plugin " + pid + " " + (enabled ? "approved" : "disabled"), false);
-        await refreshStatus();
-      } else if (action === "toggle-schedule") {
-        const scid = btn.getAttribute("data-scid");
-        const exec = btn.getAttribute("data-exec");
-        const enabled = btn.getAttribute("data-next") === "true";
-        await api("POST", "/api/schedules/approve", {
-          schedule_id: scid,
-          active_executor_harness: exec,
-          enabled
-        });
-        showToast("Schedule " + scid + " " + (enabled ? "enabled" : "paused"), false);
-        await refreshStatus();
+    if (btn) {
+      ev.stopPropagation();
+      const action = btn.getAttribute("data-action");
+      try {
+        if (action === "force-unlock") {
+          const sid = btn.getAttribute("data-sid");
+          const res = await api("POST", "/api/locks/force-unlock", { session_id: sid });
+          showToast("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")", false);
+          await refreshStatus();
+        } else if (action === "fork-session") {
+          const sid = btn.getAttribute("data-sid");
+          const res = await api("POST", "/api/sessions/fork", { source_session_id: sid });
+          showToast("Forked " + sid + " -> " + res.fork.new_session_id, false);
+          await refreshStatus();
+        } else if (action === "inspect-session") {
+          await inspectSession(btn.getAttribute("data-sid"));
+        } else if (action === "resolve-conflict") {
+          const cid = btn.getAttribute("data-cid");
+          const mode = btn.getAttribute("data-mode");
+          const res = await api("POST", "/api/conflicts/resolve", { conflict_id: cid, action: mode });
+          const extra = res.resolution.created_fork_session_id ? (" -> fork " + res.resolution.created_fork_session_id) : "";
+          showToast("Conflict " + cid + " resolved (" + mode + ")" + extra, false);
+          await refreshStatus();
+        } else if (action === "toggle-plugin") {
+          const pid = btn.getAttribute("data-pid");
+          const enabled = btn.getAttribute("data-next") === "true";
+          await api("POST", "/api/plugins/approve", { plugin_id: pid, enabled });
+          showToast("Plugin " + pid + " " + (enabled ? "approved" : "disabled"), false);
+          await refreshStatus();
+        } else if (action === "toggle-schedule") {
+          const scid = btn.getAttribute("data-scid");
+          const exec = btn.getAttribute("data-exec");
+          const enabled = btn.getAttribute("data-next") === "true";
+          await api("POST", "/api/schedules/approve", {
+            schedule_id: scid,
+            active_executor_harness: exec,
+            enabled
+          });
+          showToast("Schedule " + scid + " " + (enabled ? "enabled" : "paused"), false);
+          await refreshStatus();
+        }
+      } catch (err) {
+        showToast(err.message, true);
       }
-    } catch (err) {
-      showToast(err.message, true);
+      return;
+    }
+
+    const row = ev.target.closest("article[data-select-sid]");
+    if (row) {
+      inspectSession(row.getAttribute("data-select-sid")).catch((err) => showToast(err.message, true));
     }
   });
 

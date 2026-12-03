@@ -835,6 +835,7 @@ fn phase4_packaging_artifacts_and_macos_app_bundle_smoke_e2e() {
             .output()
             .expect("app --nexus --version");
         assert!(nx_out.status.success());
-        assert!(String::from_utf8_lossy(&nx_out.stdout).contains("nexus 1.0.0"));
+        assert!(String::from_utf8_lossy(&nx_out.stdout)
+            .contains(concat!("nexus ", env!("CARGO_PKG_VERSION"))));
     }
 }

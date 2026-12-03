@@ -2,6 +2,7 @@
 //! and Lightweight Hardened `127.0.0.1` Local Control Center Dashboard Renderer.
 
 use crate::coordinator::{OsProcessProbe, SessionLease};
+use crate::resources::redact_text;
 use crate::storage_gc::GcPolicy;
 use crate::store::{EventStore, StoreError};
 use crate::time_util::now_epoch_ms;
@@ -9,6 +10,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+fn redact_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            let (safe, counts) = redact_text(s);
+            if !counts.is_empty() {
+                *s = safe;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                redact_json_value(val);
+            }
+        }
+        _ => {}
+    }
+}
 
 const DASHBOARD_UI_HTML: &str = include_str!("dashboard_ui.html");
 const MAX_DASHBOARD_POST_BYTES: usize = 256 * 1024;
@@ -405,7 +428,7 @@ fn handle_dashboard_route(
                 Ok(m) => m,
                 Err(e) => return error_json_response(e),
             };
-            let events = match store.list_session(&sid) {
+            let mut events = match store.list_session(&sid) {
                 Ok(ev) => ev,
                 Err(e) => return error_json_response(e),
             };
@@ -415,6 +438,11 @@ fn handle_dashboard_route(
                     &json!({ "error": format!("session not found: {sid}") }),
                 );
             }
+            for ev in &mut events {
+                for val in ev.payload.values_mut() {
+                    redact_json_value(val);
+                }
+            }
             let bindings = match store.list_session_bindings(&sid) {
                 Ok(b) => b,
                 Err(e) => return error_json_response(e),
@@ -423,11 +451,26 @@ fn handle_dashboard_route(
                 Ok(s) => s,
                 Err(e) => return error_json_response(e),
             };
+            let raw_title = metadata.as_ref().map(|m| m.title.as_str()).unwrap_or(&sid);
+            let rel_kind = metadata.as_ref().and_then(|m| m.relation_kind.as_deref());
+            let prov =
+                crate::search::derive_session_provenance(&store.conn, &sid, raw_title, rel_kind);
+            let mut safe_metadata = metadata;
+            if let Some(ref mut meta) = safe_metadata {
+                let (safe_t, _) = redact_text(&meta.title);
+                meta.title = safe_t;
+            }
             json_response(
                 "200 OK",
                 &json!({
                     "session_id": sid,
-                    "metadata": metadata,
+                    "display_title": prov.display_title,
+                    "is_subagent": prov.is_subagent,
+                    "preview_text": prov.preview_text,
+                    "origin_harnesses": prov.origin_harnesses,
+                    "projected_harnesses": prov.projected_harnesses,
+                    "origin_bindings": prov.origin_bindings,
+                    "metadata": safe_metadata,
                     "bindings": bindings,
                     "sections": sections,
                     "events": events
