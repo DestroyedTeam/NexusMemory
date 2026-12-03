@@ -335,6 +335,7 @@ pub mod adapter_sdk;
 pub mod adapters;
 pub mod adapters_tier1;
 pub mod adapters_tier2;
+pub mod antigravity_native;
 pub mod coordinator;
 pub mod file_ops;
 pub mod fs_notify;

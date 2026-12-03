@@ -324,8 +324,11 @@ def _infer_claude_projects_dir(app_root: Path, claude_dir: str | Path | None) ->
     parts = resolved.parts
     for marker_len, marker_tail in (
         (3, ("Library", "Application Support", "Claude-3p")),
+        (3, ("Library", "Application Support", "Claude")),
         (3, ("AppData", "Roaming", "Claude-3p")),
+        (3, ("AppData", "Roaming", "Claude")),
         (2, (".config", "Claude-3p")),
+        (2, (".config", "Claude")),
     ):
         if len(parts) > marker_len and parts[-marker_len:] == marker_tail:
             inferred_home = Path(*parts[:-marker_len])
@@ -333,6 +336,40 @@ def _infer_claude_projects_dir(app_root: Path, claude_dir: str | Path | None) ->
             if cand.is_dir():
                 return cand
     return None
+
+
+def discover_claude_desktop_scope_dirs(
+    target_root: str | Path,
+    *,
+    subdir: str = "claude-code-sessions",
+) -> list[Path]:
+    """Discover real `<org>/<user>` directories under `Claude` / `Claude-3p` (`claude-code-sessions` or `local-agent-mode-sessions`).
+
+    Skips hidden folders and synthetic `ant-did-nexus-staged`/`org-nexus-staged` placeholders.
+    """
+    root = Path(target_root).expanduser()
+    app_roots: list[Path] = []
+    if (root / subdir).is_dir():
+        app_roots.append(root)
+    else:
+        for base in (root / "Library" / "Application Support", root / ".config", root / "AppData" / "Roaming"):
+            for name in ("Claude", "Claude-3p"):
+                cand = base / name
+                if (cand / subdir).is_dir():
+                    app_roots.append(cand)
+    out: list[Path] = []
+    for app_root in app_roots:
+        sub = app_root / subdir
+        if not sub.is_dir():
+            continue
+        for org_dir in sorted(sub.iterdir()):
+            if not org_dir.is_dir() or org_dir.name.startswith(".") or org_dir.name == DEFAULT_3P_DEVICE_ID:
+                continue
+            for user_dir in sorted(org_dir.iterdir()):
+                if not user_dir.is_dir() or user_dir.name.startswith(".") or user_dir.name == DEFAULT_3P_ORG_ID:
+                    continue
+                out.append(user_dir)
+    return out
 
 
 def parse_claude_desktop_3p_root(
@@ -372,10 +409,13 @@ def parse_claude_desktop_3p_root(
     ccs_root = root / "claude-code-sessions"
     cc_projects = _infer_claude_projects_dir(root, claude_dir)
     if ccs_root.is_dir() and "code" in lanes:
+        has_real_scope = bool(discover_claude_desktop_scope_dirs(root, subdir="claude-code-sessions"))
         entries: list[tuple[Path, dict[str, Any]]] = []
         cli_by_local_sid: dict[str, str] = {}
         for idx_file in ccs_root.rglob("local_*.json"):
             if not idx_file.is_file():
+                continue
+            if (has_real_scope and DEFAULT_3P_DEVICE_ID in idx_file.parts) or "mesh-" in idx_file.stem:
                 continue
             try:
                 raw_meta = json.loads(idx_file.read_text(encoding="utf-8-sig"))
@@ -386,6 +426,11 @@ def parse_claude_desktop_3p_root(
             meta = _sanitize_sidecar(raw_meta)
             local_sid = str(meta.get("sessionId") or idx_file.stem)
             cli_sid = str(meta.get("cliSessionId") or local_sid).removeprefix("local_")
+            if cli_sid.startswith("mesh-"):
+                continue
+            cwd_str = str(meta.get("cwd") or meta.get("originCwd") or "")
+            if "/.t3/scratch/" in cwd_str or "\\.t3\\scratch\\" in cwd_str or "--t3-scratch-" in cwd_str:
+                continue
             cli_by_local_sid[local_sid] = cli_sid
             entries.append((idx_file, meta))
 
@@ -683,12 +728,16 @@ def build_desktop_3p_code_sessions(
             "titleSource": "nexus-memory",
             "cwd": resolved_cwd,
             "originCwd": resolved_cwd,
+            "gitAnchorsFolderRealpath": resolved_cwd,
+            "folderPlace": {"cwd": resolved_cwd, "realPath": resolved_cwd},
             "encodedProjectDir": project_key,
             "model": str(graph.metadata.get("model") or "unknown"),
             "permissionMode": "default",
             "completedTurns": max(1, len(item["records"]) // 2),
             "createdAt": now_ms,
             "lastActivityAt": now_ms,
+            "lastFocusedAt": now_ms,
+            "lastTurnEdgeAt": now_ms,
             "indexedAt": now_ms,
             "isArchived": bool(graph.metadata.get("is_archived", False)),
             "importedFrom": f"nexus-memory:{graph.source_format}",

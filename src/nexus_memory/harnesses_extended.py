@@ -1166,9 +1166,11 @@ def parse_t3code_source(
     path: str | Path,
     *,
     limit: int | None = None,
-    include_subagents: bool = True,
+    include_subagents: bool = False,
 ) -> list[ConversationGraph]:
     """Read T3 Code `statev2.sqlite` (v2 `orchestration_v2_projection_*` or legacy tables) or thread JSON."""
+    from .security import is_ephemeral_scratch_path, is_synthetic_mesh_id
+
     p = Path(path).expanduser()
     if p.is_dir():
         db = p / "userdata" / "statev2.sqlite"
@@ -1176,13 +1178,14 @@ def parse_t3code_source(
             return parse_t3code_source(db, limit=limit, include_subagents=include_subagents)
         out: list[ConversationGraph] = []
         for fp in sorted(p.rglob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-            if fp.name != "settings.json":
-                try:
-                    out.extend(parse_t3code_source(fp))
-                except (OSError, json.JSONDecodeError, ValueError):
-                    continue
-                if limit and len(out) >= limit:
-                    return out[:limit]
+            if fp.name == "settings.json" or "providers" in fp.parts or "scratch" in fp.parts:
+                continue
+            try:
+                out.extend(parse_t3code_source(fp, include_subagents=include_subagents))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if limit and len(out) >= limit:
+                return out[:limit]
         return out
 
     if p.suffix in {".sqlite", ".db"}:
@@ -1196,6 +1199,32 @@ def parse_t3code_source(
                 if "projection_projects" in tables:
                     for pr in conn.execute("SELECT project_id, title, workspace_root FROM projection_projects"):
                         projects_by_id[str(pr["project_id"])] = dict(pr)
+                provider_threads_by_tid: dict[str, list[dict[str, str]]] = {}
+                if "orchestration_v2_projection_provider_threads" in tables:
+                    try:
+                        for ptr in conn.execute(
+                            "SELECT thread_id, provider_thread_id, payload_json FROM orchestration_v2_projection_provider_threads"
+                        ):
+                            pt_tid = str(ptr["thread_id"])
+                            pt_id = str(ptr["provider_thread_id"] or "")
+                            if pt_id.startswith("provider-thread:nexus:"):
+                                provider_threads_by_tid.setdefault(pt_tid, []).append(
+                                    {"provider_thread_id": pt_id, "driver": "nexus-injected", "native_id": ""}
+                                )
+                                continue
+                            try:
+                                ppj = json.loads(ptr["payload_json"] or "{}")
+                            except json.JSONDecodeError:
+                                ppj = {}
+                            nref = ppj.get("nativeThreadRef") if isinstance(ppj.get("nativeThreadRef"), dict) else {}
+                            native_id = str(nref.get("nativeId") or "")
+                            driver = str(nref.get("driver") or ppj.get("driver") or "")
+                            if native_id and not native_id.startswith("pending:"):
+                                provider_threads_by_tid.setdefault(pt_tid, []).append(
+                                    {"provider_thread_id": pt_id, "driver": driver, "native_id": native_id}
+                                )
+                    except sqlite3.Error:
+                        pass
                 msg_by_tid: dict[str, list[dict[str, Any]]] = {}
                 if "orchestration_v2_projection_messages" in tables:
                     for mr in conn.execute(
@@ -1213,6 +1242,14 @@ def parse_t3code_source(
                 ):
                     td = dict(tr)
                     tid = str(td["thread_id"])
+                    if is_synthetic_mesh_id(tid):
+                        continue
+                    pthreads = provider_threads_by_tid.get(tid, [])
+                    if is_synthetic_mesh_id(tid) or any(
+                        pt.get("driver") == "nexus-injected" and "mesh-" in str(pt.get("provider_thread_id") or "")
+                        for pt in pthreads
+                    ):
+                        continue
                     try:
                         tp = json.loads(td.get("payload_json") or "{}")
                     except json.JSONDecodeError:
@@ -1222,6 +1259,9 @@ def parse_t3code_source(
                     if not include_subagents and parent_tid:
                         continue
                     proj = projects_by_id.get(str(td.get("project_id") or ""), {})
+                    ws_val = tp.get("worktreePath") or proj.get("workspace_root")
+                    if is_ephemeral_scratch_path(str(ws_val or "")):
+                        continue
                     raw_items = []
                     for idx, m in enumerate(msg_by_tid.get(tid, [])):
                         pj = m.get("_payload") or {}
@@ -1243,7 +1283,7 @@ def parse_t3code_source(
                             source_format="t3code_thread",
                             source_id=tid,
                             title=str(td.get("title") or tid),
-                            workspace=tp.get("worktreePath") or proj.get("workspace_root"),
+                            workspace=ws_val,
                             nodes=nodes,
                             root_ids=roots,
                             active_node_id=active,
@@ -1255,6 +1295,7 @@ def parse_t3code_source(
                                 "root_session_id": lineage.get("rootThreadId") or tid,
                                 "nesting_depth": 1 if parent_tid else 0,
                                 "provider": td.get("provider_instance_id") or td.get("default_provider"),
+                                "provider_threads": pthreads,
                                 "source_file": p.name,
                             },
                             raw_source={"thread": tp or td},

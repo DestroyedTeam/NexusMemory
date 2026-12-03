@@ -185,9 +185,25 @@ fn stat_binding_locator(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)>
             Some((p, max_mtime, total_size))
         }
         "antigravity" => {
-            let (_, tfile) = resolve_antigravity_paths(Path::new(&binding.native_locator));
-            let (m, s) = file_mtime_and_size(&tfile)?;
-            Some((tfile, m, s))
+            let p = PathBuf::from(&binding.native_locator);
+            if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                let (mut max_mtime, mut total_size) = file_mtime_and_size(&p)?;
+                let wal_name = format!(
+                    "{}-wal",
+                    p.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                );
+                if let Some((wm, ws)) = file_mtime_and_size(&p.with_file_name(wal_name)) {
+                    max_mtime = max_mtime.max(wm);
+                    total_size = total_size.saturating_add(ws);
+                }
+                Some((p, max_mtime, total_size))
+            } else {
+                let (_, tfile) = resolve_antigravity_paths(&p);
+                let (m, s) = file_mtime_and_size(&tfile)?;
+                Some((tfile, m, s))
+            }
         }
         "claude-desktop-3p-chat" | "claude-desktop-3p-cowork" => {
             let (audit, _) = resolve_3p_local_agent_paths(Path::new(&binding.native_locator));
@@ -300,39 +316,51 @@ impl EventStore {
         if let Ok(meshes) = self.list_session_watch_meshes() {
             for m in meshes {
                 let hroot = PathBuf::from(&m.home_root);
-                for sub in [
-                    ".claude/projects",
-                    ".codex/sessions",
-                    ".gemini/antigravity/brain",
-                    ".gemini/tmp",
-                    ".local/share/opencode/storage/session",
-                    ".pi/agent/sessions",
-                    ".workbuddy/projects",
-                    ".t3/userdata",
-                ] {
-                    let d = hroot.join(sub);
-                    if d.is_dir() {
-                        paths.push(d.clone());
-                        // Also watch immediate project subdirectories (e.g. `.claude/projects/-ws-app`)
-                        if let Ok(rd) = fs::read_dir(&d) {
-                            for ent in rd.flatten() {
-                                if ent.path().is_dir() {
-                                    paths.push(ent.path());
+                for h in &m.harnesses {
+                    let subdirs: &[&str] = match h.as_str() {
+                        "claude-code" => &[".claude/projects"],
+                        "claude-desktop" | "claude-desktop-3p-code" => &[".claude/projects"],
+                        "codex" | "codex-cli" | "codex-app" => &[".codex/sessions"],
+                        "antigravity" => &[
+                            ".gemini/antigravity/conversations",
+                            ".gemini/antigravity/brain",
+                        ],
+                        "gemini-cli" | "gemini" => &[".gemini/tmp"],
+                        "opencode" => &[".local/share/opencode/storage/session"],
+                        "pi" => &[".pi/agent/sessions"],
+                        "workbuddy" => &[".workbuddy/projects"],
+                        "t3code" | "t3-code" => &[".t3/userdata"],
+                        _ => &[],
+                    };
+                    for sub in subdirs {
+                        let d = hroot.join(sub);
+                        if d.is_dir() {
+                            paths.push(d.clone());
+                            if let Ok(rd) = fs::read_dir(&d) {
+                                for ent in rd.flatten().take(64) {
+                                    if ent.path().is_dir() {
+                                        paths.push(ent.path());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                let t3_ag_dir = hroot
-                    .join(".t3")
-                    .join("userdata")
-                    .join("providers")
-                    .join("antigravity");
-                if let Ok(rd) = fs::read_dir(&t3_ag_dir) {
-                    for ent in rd.flatten() {
-                        let b = ent.path().join("antigravity-acp").join("brain");
-                        if b.is_dir() {
-                            paths.push(b);
+                    if matches!(h.as_str(), "claude-desktop" | "claude-desktop-3p-code") {
+                        for d in
+                            crate::adapters_tier1::discover_claude_desktop_code_session_dirs_from_root(
+                                &hroot,
+                            )
+                        {
+                            paths.push(d);
+                        }
+                    }
+                    if h == "antigravity" {
+                        let sdb = hroot
+                            .join(".gemini")
+                            .join("antigravity")
+                            .join("conversation_summaries.db");
+                        if sdb.is_file() {
+                            paths.push(sdb);
                         }
                     }
                 }
@@ -901,15 +929,48 @@ impl EventStore {
             }
         }
 
-        // Catch up any bound sibling whose `projected_sequence < head_sequence` (e.g. when
-        // `nexus-hook Stop` ingested new events directly via IPC and released its write lock)!
+        // Catch up ONLY lagging bound siblings whose `projected_sequence < head_sequence`
+        // using a single indexed SQL JOIN (O(lagging) instead of O(all_bindings) N+1 queries!).
         if eager_sync_siblings {
-            let all_bindings = self.list_bindings()?;
-            for sib in all_bindings {
-                let head_seq = self.session_head_sequence(&sib.session_id)?;
-                if head_seq == 0 || sib.projected_sequence >= head_seq {
-                    continue;
+            let lagging: Vec<(HarnessBinding, u64)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT b.session_id, b.harness_id, b.native_session_id, b.native_locator,
+                            b.ingest_byte_offset, b.projected_sequence, b.sync_mode, b.updated_at_ms,
+                            h.head_seq
+                     FROM harness_session_bindings b
+                     JOIN (
+                         SELECT session_id, MAX(sequence) AS head_seq
+                         FROM session_events
+                         GROUP BY session_id
+                     ) h ON h.session_id = b.session_id
+                     WHERE h.head_seq > 0 AND b.projected_sequence < h.head_seq
+                     ORDER BY b.updated_at_ms DESC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    let ing: i64 = r.get(4)?;
+                    let proj: i64 = r.get(5)?;
+                    let head: i64 = r.get(8)?;
+                    Ok((
+                        HarnessBinding {
+                            session_id: r.get(0)?,
+                            harness_id: r.get(1)?,
+                            native_session_id: r.get(2)?,
+                            native_locator: r.get(3)?,
+                            ingest_byte_offset: ing.max(0) as u64,
+                            projected_sequence: proj.max(0) as u64,
+                            sync_mode: r.get(6)?,
+                            updated_at_ms: r.get(7)?,
+                        },
+                        head.max(0) as u64,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
                 }
+                out
+            };
+            for (sib, head_seq) in lagging {
                 // Wait until ANY active write lock on this session releases before projecting
                 // to siblings so in-flight turns & paired orchestrators are never disrupted mid-run!
                 let active_lease = {

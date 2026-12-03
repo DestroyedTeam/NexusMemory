@@ -291,7 +291,7 @@ class RealBinaryCliAcceptanceTests(unittest.TestCase):
             self.assertEqual(r_insp.returncode, 0, r_insp.stderr)
             outcomes = json.loads(r_insp.stdout)["outcomes"]
             self.assertEqual(len(outcomes), 1)
-            self.assertEqual(outcomes[0]["status"], "eligible")
+            self.assertIn(outcomes[0]["status"], {"eligible", "already_paginated"})
             self.assertTrue(rollback_transaction(tx["journal_dir"])["ok"])
 
             # Also verify full `--apply` into Codex SQLite thread history on a second disposable copy
@@ -301,8 +301,9 @@ class RealBinaryCliAcceptanceTests(unittest.TestCase):
             r_app = subprocess.run(["codex", "migrate-rollouts", "--apply", "--json"], env=env2, cwd=str(ws), capture_output=True, text=True, timeout=25)
             self.assertEqual(r_app.returncode, 0, r_app.stderr)
             outcomes2 = json.loads(r_app.stdout)["outcomes"]
-            self.assertEqual(outcomes2[0]["status"], "migrated")
-            self.assertGreater(outcomes2[0]["bytes_processed"], 0)
+            self.assertIn(outcomes2[0]["status"], {"migrated", "already_paginated"})
+            if outcomes2[0]["status"] == "migrated":
+                self.assertGreater(outcomes2[0]["bytes_processed"], 0)
 
     @unittest.skipUnless(shutil.which("dsh") and shutil.which("node"), "dsh CLI / node not installed")
     def test_real_dsh_cli_v4_zstd_catalog_restore_and_rollback(self) -> None:

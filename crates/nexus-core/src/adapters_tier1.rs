@@ -1224,8 +1224,11 @@ fn infer_claude_projects_dir_from_3p_index(index_path: &Path) -> Option<PathBuf>
         {
             return Some(dir.join("projects"));
         }
-        if dir.file_name().and_then(|n| n.to_str()) == Some("Claude-3p") {
-            // macOS `~/Library/Application Support/Claude-3p` -> `~` is 3 levels up
+        if matches!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("Claude-3p") | Some("Claude")
+        ) {
+            // macOS `~/Library/Application Support/Claude(-3p)` -> `~` is 3 levels up
             if let Some(home) = dir
                 .parent()
                 .and_then(|p| p.parent())
@@ -2307,10 +2310,122 @@ impl EventStore {
         )
     }
 
-    /// Dual-key verified incremental ingest for Claude Desktop 3P Code lane (`claude-code-sessions/.../local_<uuid>.json`).
+    /// Native incremental ingestion from an Antigravity `conversations/<uuid>.db` SQLite WAL store.
+    /// Reads protobuf-encoded `steps` (`step_type = 14` UserInput, `step_type = 15` PlannerResponse),
+    /// enriched with title/workspace/project metadata from `conversation_summaries.db`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_antigravity_conv_db(
+        &mut self,
+        session_id: &str,
+        native_conv_id: &str,
+        conv_db_path: &Path,
+        lease_id: Option<&str>,
+        now_ms: i64,
+        probe: &dyn ProcessLivenessProbe,
+    ) -> Result<IngestReport, StoreError> {
+        let locator = conv_db_path.to_string_lossy().into_owned();
+        if !conv_db_path.is_file() {
+            return Err(StoreError::NotFound(format!(
+                "Antigravity conversation DB missing: {locator}"
+            )));
+        }
+        let binding = match self.get_binding(session_id, "antigravity")? {
+            Some(b) => b,
+            None => self.bind_harness_session(
+                session_id,
+                "antigravity",
+                native_conv_id,
+                &locator,
+                "cow_mirror",
+                now_ms,
+            )?,
+        };
+        // `ingest_byte_offset` stores `(last_ingested_step_idx + 1)` for SQLite `conversations/<uuid>.db`
+        let after_idx = if binding.ingest_byte_offset == 0 {
+            -1i64
+        } else {
+            (binding.ingest_byte_offset as i64) - 1
+        };
+        let (turns, max_idx) = crate::antigravity_native::read_antigravity_conv_db_turns(
+            conv_db_path,
+            after_idx,
+            now_ms,
+        )?;
+        let new_cursor = if max_idx >= 0 {
+            (max_idx + 1) as u64
+        } else {
+            binding.ingest_byte_offset
+        };
+
+        let mut drafts = Vec::new();
+        if after_idx < 0 {
+            let mut meta_p = BTreeMap::new();
+            meta_p.insert("source_harness".into(), Value::String("antigravity".into()));
+            if let Some(ag_root) = conv_db_path.parent().and_then(|p| p.parent()) {
+                let fake_brain_dir = ag_root.join("brain").join(native_conv_id);
+                enrich_antigravity_meta_payload(&fake_brain_dir, native_conv_id, &mut meta_p);
+            }
+            if meta_p.len() > 1 {
+                drafts.push(EventDraft {
+                    event_id: format!("agdb-{session_id}-meta"),
+                    session_id: session_id.into(),
+                    actor_id: "ingest:antigravity".into(),
+                    fencing_token: "1".into(),
+                    event_type: "session.created".into(),
+                    recorded_at: epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc()),
+                    payload: meta_p,
+                });
+            }
+        }
+        for t in turns {
+            let mut p = BTreeMap::new();
+            p.insert("role".into(), Value::String(t.role.clone()));
+            p.insert("text".into(), Value::String(t.text));
+            p.insert("source_harness".into(), Value::String("antigravity".into()));
+            let tag = if t.role == "user" { "u" } else { "a" };
+            drafts.push(EventDraft {
+                event_id: format!("agdb-{session_id}-{tag}-{}", t.step_idx),
+                session_id: session_id.into(),
+                actor_id: "ingest:antigravity".into(),
+                fencing_token: "1".into(),
+                event_type: "message.appended".into(),
+                recorded_at: epoch_ms_to_rfc3339(t.timestamp_ms)
+                    .unwrap_or_else(|_| now_rfc3339_utc()),
+                payload: p,
+            });
+        }
+        if drafts.is_empty() {
+            let head_seq = self.session_head_sequence(session_id)?;
+            return Ok(IngestReport {
+                session_id: session_id.into(),
+                harness_id: "antigravity".into(),
+                native_locator: locator,
+                events_appended: 0,
+                new_byte_offset: new_cursor,
+                head_sequence: head_seq,
+                echo_suppressed: false,
+            });
+        }
+        self.commit_ingested_drafts(
+            session_id,
+            "antigravity",
+            native_conv_id,
+            &locator,
+            new_cursor,
+            drafts,
+            lease_id,
+            now_ms,
+            probe,
+        )
+    }
+
+    /// Dual-key verified incremental ingest for Claude Desktop (`claude-desktop` / `claude-desktop-3p-code`)
+    /// from `claude-code-sessions/<org>/<user>/local_<uuid>.json` or direct `.jsonl`.
+    #[allow(clippy::too_many_arguments)]
     pub fn ingest_claude_desktop_3p_code(
         &mut self,
         session_id: &str,
+        harness_id: &str,
         native_session_id: &str,
         path: &Path,
         lease_id: Option<&str>,
@@ -2352,7 +2467,7 @@ impl EventStore {
             let full_hash = sha256_hex(&full_bytes);
             if let Some(suppressed) = self.check_echo_guard(
                 session_id,
-                "claude-desktop-3p-code",
+                harness_id,
                 &locator,
                 &full_hash,
                 full_bytes.len() as u64,
@@ -2360,11 +2475,11 @@ impl EventStore {
                 return Ok(suppressed);
             }
 
-            let binding = match self.get_binding(session_id, "claude-desktop-3p-code")? {
+            let binding = match self.get_binding(session_id, harness_id)? {
                 Some(b) => b,
                 None => self.bind_harness_session(
                     session_id,
-                    "claude-desktop-3p-code",
+                    harness_id,
                     &join_check.cli_session_id,
                     &locator,
                     "cow_mirror",
@@ -2384,7 +2499,7 @@ impl EventStore {
                     .unwrap_or(0);
                 return Ok(IngestReport {
                     session_id: session_id.into(),
-                    harness_id: "claude-desktop-3p-code".into(),
+                    harness_id: harness_id.into(),
                     native_locator: locator,
                     events_appended: 0,
                     new_byte_offset: start_offset as u64,
@@ -2399,12 +2514,9 @@ impl EventStore {
                 let mut mp = BTreeMap::new();
                 mp.insert(
                     "source_harness".into(),
-                    Value::String("claude-desktop-3p-code".into()),
+                    Value::String(harness_id.to_string()),
                 );
-                mp.insert(
-                    "desktop_lane".into(),
-                    Value::String("claude-desktop-3p-code".into()),
-                );
+                mp.insert("desktop_lane".into(), Value::String(harness_id.to_string()));
                 if let Some(t) = clean
                     .get("title")
                     .and_then(Value::as_str)
@@ -2423,7 +2535,7 @@ impl EventStore {
                 drafts.push(EventDraft {
                     event_id: format!("c3pcode-{session_id}-idxmeta"),
                     session_id: session_id.into(),
-                    actor_id: "ingest:claude-desktop-3p-code".into(),
+                    actor_id: format!("ingest:{harness_id}"),
                     fencing_token: "1".into(),
                     event_type: "session.created".into(),
                     recorded_at: epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc()),
@@ -2435,17 +2547,15 @@ impl EventStore {
             for d in &mut cc_drafts {
                 d.payload.insert(
                     "source_harness".into(),
-                    Value::String("claude-desktop-3p-code".into()),
+                    Value::String(harness_id.to_string()),
                 );
-                d.payload.insert(
-                    "desktop_lane".into(),
-                    Value::String("claude-desktop-3p-code".into()),
-                );
+                d.payload
+                    .insert("desktop_lane".into(), Value::String(harness_id.to_string()));
             }
             drafts.extend(cc_drafts);
             return self.commit_ingested_drafts(
                 session_id,
-                "claude-desktop-3p-code",
+                harness_id,
                 &join_check.cli_session_id,
                 &locator,
                 new_offset,
@@ -2467,18 +2577,18 @@ impl EventStore {
         let full_hash = sha256_hex(&full_bytes);
         if let Some(suppressed) = self.check_echo_guard(
             session_id,
-            "claude-desktop-3p-code",
+            harness_id,
             &locator,
             &full_hash,
             full_bytes.len() as u64,
         )? {
             return Ok(suppressed);
         }
-        let binding = match self.get_binding(session_id, "claude-desktop-3p-code")? {
+        let binding = match self.get_binding(session_id, harness_id)? {
             Some(b) => b,
             None => self.bind_harness_session(
                 session_id,
-                "claude-desktop-3p-code",
+                harness_id,
                 native_session_id,
                 &locator,
                 "cow_mirror",
@@ -2498,7 +2608,7 @@ impl EventStore {
                 .unwrap_or(0);
             return Ok(IngestReport {
                 session_id: session_id.into(),
-                harness_id: "claude-desktop-3p-code".into(),
+                harness_id: harness_id.into(),
                 native_locator: locator,
                 events_appended: 0,
                 new_byte_offset: start_offset as u64,
@@ -2512,16 +2622,14 @@ impl EventStore {
         for d in &mut drafts {
             d.payload.insert(
                 "source_harness".into(),
-                Value::String("claude-desktop-3p-code".into()),
+                Value::String(harness_id.to_string()),
             );
-            d.payload.insert(
-                "desktop_lane".into(),
-                Value::String("claude-desktop-3p-code".into()),
-            );
+            d.payload
+                .insert("desktop_lane".into(), Value::String(harness_id.to_string()));
         }
         self.commit_ingested_drafts(
             session_id,
-            "claude-desktop-3p-code",
+            harness_id,
             native_session_id,
             &locator,
             new_offset,
@@ -2534,7 +2642,12 @@ impl EventStore {
 
     // ── Projections ──────────────────────────────────────────────────────────
 
-    /// Project canonical session to Antigravity `brain/<conv-id>/.system_generated/logs/transcript.jsonl` + `metadata.json`.
+    /// Project canonical session to Antigravity native 5-component format:
+    /// 1. `~/.gemini/config/projects/<project_uuid>.json` (matched or created by `folderUri`);
+    /// 2. `~/.gemini/antigravity/conversations/<conv_uuid>.db` (SQLite WAL with protobuf steps);
+    /// 3. `~/.gemini/antigravity/conversation_summaries.db` (non-NULL `raw_summary` BLOB + FTS5);
+    /// 4. `~/.gemini/antigravity/annotations/<conv_uuid>.pbtxt`;
+    /// 5. `~/.gemini/antigravity/brain/<conv_uuid>/.system_generated/logs/transcript.jsonl` + `metadata.json`.
     pub fn project_to_antigravity(
         &mut self,
         session_id: &str,
@@ -2547,26 +2660,59 @@ impl EventStore {
         let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
         let meta = self.session_metadata(session_id)?;
         let sections = self.list_session_sections(session_id)?;
-        let title = meta
-            .as_ref()
-            .map(|m| m.title.clone())
+        let title = self
+            .session_title(session_id)?
+            .filter(|t| !t.trim().is_empty() && !t.starts_with("mesh-"))
             .unwrap_or_else(|| session_id.into());
-        let ws = meta
+        let raw_ws = meta
             .as_ref()
             .and_then(|m| m.workspace_cwd.clone())
+            .filter(|s| !s.trim().is_empty() && s != ".")
             .unwrap_or_else(|| cwd.to_string());
+        let ws = {
+            let c = canonicalize_workspace_cwd(&raw_ws);
+            if c.is_empty() {
+                raw_ws
+            } else {
+                c
+            }
+        };
         let now_iso = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
+        let created_ms = events
+            .first()
+            .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
+            .unwrap_or(now_ms);
 
-        let (conv_dir, transcript_path) = resolve_antigravity_paths(target_path);
+        // Determine Antigravity root whether `target_path` points to `brain/<id>` or `conversations/<id>.db`
+        let (ag_root_opt, conv_dir, transcript_path) =
+            if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
+                let ag_root = target_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf);
+                let bdir = ag_root
+                    .as_ref()
+                    .map(|r| r.join("brain").join(native_conv_id))
+                    .unwrap_or_else(|| target_path.with_extension(""));
+                let (cdir, tpath) = resolve_antigravity_paths(&bdir);
+                (ag_root, cdir, tpath)
+            } else {
+                let (cdir, tpath) = resolve_antigravity_paths(target_path);
+                let ag_root = cdir
+                    .parent()
+                    .filter(|b| b.file_name().and_then(|n| n.to_str()) == Some("brain"))
+                    .and_then(|b| b.parent())
+                    .map(Path::to_path_buf);
+                (ag_root, cdir, tpath)
+            };
+
+        let ag_summaries_db = ag_root_opt
+            .as_ref()
+            .map(|r| r.join("conversation_summaries.db"))
+            .filter(|p| p.is_file());
 
         // Pre-flight active-run guard if Antigravity's `conversation_summaries.db` already exists:
-        // NEVER blindly overwrite a conversation that Antigravity reports as RUNNING or non-idle!
-        let ag_summaries_db = conv_dir
-            .parent()
-            .filter(|b| b.file_name().and_then(|n| n.to_str()) == Some("brain"))
-            .and_then(|b| b.parent())
-            .map(|ag_root| ag_root.join("conversation_summaries.db"))
-            .filter(|p| p.is_file());
+        // NEVER overwrite a conversation that Antigravity reports as RUNNING or non-idle!
         if let Some(ref db_path) = ag_summaries_db {
             if let Ok(ro) = Connection::open_with_flags(
                 db_path,
@@ -2592,7 +2738,10 @@ impl EventStore {
         }
 
         let (turns, merged_count) = coalesce_turns_from_events(&events);
-        let step_count = turns.len() as i64;
+        let turn_tuples: Vec<(String, String, String)> = turns
+            .iter()
+            .map(|t| (t.role.clone(), t.text.clone(), t.timestamp.clone()))
+            .collect();
         let preview_text = turns
             .last()
             .map(|t| t.text.chars().take(160).collect::<String>())
@@ -2604,12 +2753,12 @@ impl EventStore {
             .find(|(_, t)| t.role == "user")
             .map(|(i, _)| i as i64)
             .unwrap_or(-1);
-        let last_user_ts = turns
+        let last_user_ms = turns
             .iter()
             .rev()
             .find(|t| t.role == "user")
-            .map(|t| t.timestamp.clone())
-            .unwrap_or_else(|| now_iso.clone());
+            .and_then(|t| rfc3339_to_epoch_ms(&t.timestamp).ok())
+            .unwrap_or(now_ms);
 
         let mut lines = Vec::with_capacity(turns.len());
         for (idx, turn) in turns.into_iter().enumerate() {
@@ -2639,12 +2788,37 @@ impl EventStore {
         payload_bytes.push(b'\n');
         atomic_write_private(&transcript_path, &payload_bytes)?;
 
+        // Resolve/register native Antigravity project under `<gemini_home>/config/projects/<uuid>.json`
+        let folder_uri = crate::antigravity_native::encode_antigravity_file_uri(&ws);
+        let gemini_home_opt = ag_root_opt
+            .as_ref()
+            .and_then(|r| r.parent())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(".gemini"))
+            .map(Path::to_path_buf);
+        let (ag_proj_id, ag_proj_name) = if let Some(ref gh) = gemini_home_opt {
+            crate::antigravity_native::resolve_or_register_antigravity_project(
+                gh,
+                &ws,
+                native_conv_id,
+                now_ms,
+            )
+            .unwrap_or_else(|_| (String::new(), String::new()))
+        } else {
+            (
+                meta.as_ref()
+                    .and_then(|m| m.project_id.clone())
+                    .filter(|s| s != "default")
+                    .unwrap_or_default(),
+                String::new(),
+            )
+        };
+
         let first_sec = sections.first();
         let meta_json = json!({
             "conversation_id": native_conv_id,
             "title": title,
             "workspace": ws,
-            "project_id": meta.as_ref().and_then(|m| m.project_id.clone()),
+            "project_id": if ag_proj_id.is_empty() { Value::Null } else { Value::String(ag_proj_id.clone()) },
             "section_id": first_sec.map(|(id, _)| id),
             "section_name": first_sec.map(|(_, name)| name),
             "parent_session_id": meta.as_ref().and_then(|m| m.parent_session_id.clone()),
@@ -2655,98 +2829,85 @@ impl EventStore {
         meta_bytes.push(b'\n');
         atomic_write_private(&conv_dir.join("metadata.json"), &meta_bytes)?;
 
-        // Safely mirror metadata into an ALREADY-EXISTING `conversation_summaries.db` (created by
-        // Antigravity itself) using bounded `busy_timeout(1000)` + `PRAGMA table_info` schema guard!
-        if let Some(ref db_path) = ag_summaries_db {
-            let ws_uri = if ws.starts_with("file://") {
-                ws.clone()
-            } else {
-                format!("file://{ws}")
-            };
-            let ws_uris_json = serde_json::to_string(&vec![ws_uri]).unwrap_or_else(|_| "[]".into());
-            let app_data_dir = db_path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("antigravity");
-            let proj_id_str = meta
-                .as_ref()
-                .and_then(|m| m.project_id.as_deref())
-                .unwrap_or("");
-            let parent_id_str = meta
-                .as_ref()
-                .and_then(|m| m.parent_session_id.as_deref())
-                .unwrap_or("");
-            let group_id_str = first_sec.map(|(id, _)| id.as_str()).unwrap_or("");
-            if let Ok(mut rw) = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) {
-                let _ = rw.busy_timeout(std::time::Duration::from_millis(1_000));
-                let cols: HashSet<String> = rw
-                    .prepare("PRAGMA table_info(conversation_summaries)")
-                    .ok()
-                    .and_then(|mut s| {
-                        s.query_map([], |r| r.get::<_, String>(1))
-                            .ok()
-                            .map(|rows| rows.filter_map(Result::ok).collect())
-                    })
-                    .unwrap_or_default();
-                if cols.contains("conversation_id")
-                    && cols.contains("title")
-                    && cols.contains("workspace_uris")
-                    && cols.contains("last_modified_time")
-                    && cols.contains("last_user_input_time")
-                {
-                    if let Ok(tx) = rw.transaction_with_behavior(TransactionBehavior::Immediate) {
-                        let res = tx.execute(
-                            "INSERT INTO conversation_summaries (
-                                conversation_id, title, preview, step_count, last_modified_time,
-                                workspace_uris, status, source, project_id, agent_name,
-                                parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
-                                not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
-                                app_data_dir, group_id
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'CASCADE_RUN_STATUS_IDLE', '', ?7, '', ?8, 0, '', '', 0, 0, ?9, ?10, ?11, ?12)
-                             ON CONFLICT(conversation_id) DO UPDATE SET
-                                title = excluded.title,
-                                preview = excluded.preview,
-                                step_count = excluded.step_count,
-                                last_modified_time = excluded.last_modified_time,
-                                workspace_uris = excluded.workspace_uris,
-                                status = 'CASCADE_RUN_STATUS_IDLE',
-                                last_user_input_time = excluded.last_user_input_time,
-                                last_user_input_step_index = excluded.last_user_input_step_index",
-                            params![
-                                native_conv_id,
-                                title,
-                                preview_text,
-                                step_count,
-                                now_iso,
-                                ws_uris_json,
-                                proj_id_str,
-                                parent_id_str,
-                                last_user_ts,
-                                last_user_idx,
-                                app_data_dir,
-                                group_id_str
-                            ],
-                        );
-                        if res.is_ok() {
-                            let _ = tx.commit();
-                        }
-                    }
-                }
+        // Write native Antigravity `conversations/<uuid>.db`, `annotations/<uuid>.pbtxt`,
+        // AND `conversation_summaries.db` (with authentic non-NULL `raw_summary` protobuf BLOB + FTS5)!
+        if let Some(ref ag_root) = ag_root_opt {
+            let traj_id =
+                crate::adapters::deterministic_uuid_v4(&format!("ag-traj:{native_conv_id}"));
+            let conv_db_path = ag_root
+                .join("conversations")
+                .join(format!("{native_conv_id}.db"));
+            let traj_meta_blob = crate::antigravity_native::write_antigravity_conv_db(
+                &conv_db_path,
+                native_conv_id,
+                &traj_id,
+                &ag_proj_id,
+                &folder_uri,
+                &turn_tuples,
+                created_ms,
+                now_ms,
+            )?;
+            let _ = crate::antigravity_native::write_antigravity_annotation(
+                ag_root,
+                native_conv_id,
+                &title,
+                now_ms,
+            );
+
+            if let Some(ref db_path) = ag_summaries_db {
+                let raw_summary = crate::antigravity_native::encode_raw_summary_blob(
+                    &title,
+                    turn_tuples.len() as u64,
+                    created_ms,
+                    now_ms,
+                    last_user_ms,
+                    last_user_idx,
+                    &traj_id,
+                    &folder_uri,
+                    &traj_meta_blob,
+                );
+                let parent_id_str = meta
+                    .as_ref()
+                    .and_then(|m| m.parent_session_id.as_deref())
+                    .unwrap_or("");
+                let group_id_str = first_sec.map(|(id, _)| id.as_str()).unwrap_or("");
+                let _ = crate::antigravity_native::upsert_antigravity_summary_and_fts(
+                    db_path,
+                    native_conv_id,
+                    &title,
+                    &preview_text,
+                    &folder_uri,
+                    &ws,
+                    &ag_proj_id,
+                    &ag_proj_name,
+                    parent_id_str,
+                    group_id_str,
+                    &turn_tuples,
+                    last_user_idx,
+                    last_user_ms,
+                    now_ms,
+                    &raw_summary,
+                );
             }
         }
 
         let digest = sha256_hex(&payload_bytes);
-        let locator = transcript_path.to_string_lossy().into_owned();
+        let locator = if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
+            target_path.to_string_lossy().into_owned()
+        } else {
+            transcript_path.to_string_lossy().into_owned()
+        };
+        let ingest_cursor = if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
+            turn_tuples.len() as u64
+        } else {
+            payload_bytes.len() as u64
+        };
         self.record_projection_state(
             session_id,
             "antigravity",
             native_conv_id,
             &locator,
-            payload_bytes.len() as u64,
+            ingest_cursor,
             head_seq,
             &digest,
             now_ms,
@@ -3029,7 +3190,8 @@ impl EventStore {
         };
         atomic_write_private(target_path, &payload_bytes)?;
 
-        // Write `.project_root` if under `tmp/<slug>/chats/session-*.json`
+        // Write `.project_root` & merge `projects.json` when under `tmp/<slug>/chats/session-*.json`
+        // (NEVER pollute `projects.json` with a bogus `"default"` slug for a real workspace!)
         if let Some(chats_dir) = target_path.parent() {
             if chats_dir.file_name().and_then(|n| n.to_str()) == Some("chats") {
                 if let Some(slug_dir) = chats_dir.parent() {
@@ -3038,7 +3200,9 @@ impl EventStore {
                         .and_then(|n| n.to_str())
                         .unwrap_or("workspace")
                         .to_string();
-                    atomic_write_private(&slug_dir.join(".project_root"), ws.as_bytes())?;
+                    if slug_name != "default" {
+                        atomic_write_private(&slug_dir.join(".project_root"), ws.as_bytes())?;
+                    }
                     let ghome = gemini_home.map(Path::to_path_buf).or_else(|| {
                         slug_dir
                             .parent()
@@ -3046,26 +3210,28 @@ impl EventStore {
                             .and_then(|p| p.parent().map(Path::to_path_buf))
                     });
                     if let Some(gh) = ghome {
-                        let pj_path = gh.join("projects.json");
-                        let mut root_obj = if pj_path.is_file() {
-                            fs::read_to_string(&pj_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                                .unwrap_or_else(|| json!({"projects": {}}))
-                        } else {
-                            json!({"projects": {}})
-                        };
-                        if let Some(map) = root_obj.as_object_mut() {
-                            let projects_entry = map
-                                .entry("projects")
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            if let Some(pmap) = projects_entry.as_object_mut() {
-                                pmap.entry(ws.clone()).or_insert(Value::String(slug_name));
+                        if slug_name != "default" {
+                            let pj_path = gh.join("projects.json");
+                            let mut root_obj = if pj_path.is_file() {
+                                fs::read_to_string(&pj_path)
+                                    .ok()
+                                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                                    .unwrap_or_else(|| json!({"projects": {}}))
+                            } else {
+                                json!({"projects": {}})
+                            };
+                            if let Some(map) = root_obj.as_object_mut() {
+                                let projects_entry = map
+                                    .entry("projects")
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if let Some(pmap) = projects_entry.as_object_mut() {
+                                    pmap.entry(ws.clone()).or_insert(Value::String(slug_name));
+                                }
                             }
+                            let mut pj_bytes = serde_json::to_vec_pretty(&root_obj).unwrap();
+                            pj_bytes.push(b'\n');
+                            atomic_write_private(&pj_path, &pj_bytes)?;
                         }
-                        let mut pj_bytes = serde_json::to_vec_pretty(&root_obj).unwrap();
-                        pj_bytes.push(b'\n');
-                        atomic_write_private(&pj_path, &pj_bytes)?;
                     }
                 }
             }
@@ -4084,11 +4250,14 @@ impl EventStore {
         })
     }
 
-    /// Project canonical session to Claude Desktop 3P `code` lane (writes BOTH `<claude_dir>/projects/<encoded-cwd>/<sid>.jsonl`
-    /// AND `Claude-3p/claude-code-sessions/<dev>/<org>/local_<sid>.json` dual-key index!).
-    pub fn project_to_claude_desktop_3p_code(
+    /// Project canonical session to Claude Desktop (`claude-desktop` or `claude-desktop-3p-code`):
+    /// writes BOTH `<claude_dir>/projects/<encoded-cwd>/<sid>.jsonl` AND authentic `local_<sid>.json`
+    /// index files into EVERY real discovered `<org>/<user>/` directory under `Claude` & `Claude-3p`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_to_claude_desktop_code(
         &mut self,
         session_id: &str,
+        harness_id: &str,
         native_session_id: &str,
         target_path: &Path,
         extra_home: Option<&Path>,
@@ -4096,23 +4265,48 @@ impl EventStore {
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
         let meta = self.session_metadata(session_id)?;
-        let title = meta
-            .as_ref()
-            .map(|m| m.title.clone())
+        let events = self.list_session(session_id)?;
+        let title = self
+            .session_title(session_id)?
+            .filter(|t| !t.trim().is_empty() && !t.starts_with("mesh-"))
             .unwrap_or_else(|| session_id.into());
-        let ws = meta
+        let raw_ws = meta
             .as_ref()
             .and_then(|m| m.workspace_cwd.clone())
+            .filter(|s| !s.trim().is_empty() && s != ".")
             .unwrap_or_else(|| cwd.to_string());
+        let ws = {
+            let c = canonicalize_workspace_cwd(&raw_ws);
+            if c.is_empty() {
+                raw_ws
+            } else {
+                c
+            }
+        };
         let clean_sid = native_session_id
             .strip_prefix("local_")
             .unwrap_or(native_session_id);
         let encoded_proj = claude_project_directory_name(&ws);
+        let created_ms = events
+            .first()
+            .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
+            .unwrap_or(now_ms);
+        let completed_turns = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "message.appended"
+                    && e.payload.get("role").and_then(Value::as_str) == Some("assistant")
+            })
+            .count()
+            .max(1) as i64;
 
-        let (transcript_path, index_path_opt) =
-            if target_path.extension().and_then(|e| e.to_str()) == Some("json") {
-                // `target_path` is `local_<sid>.json` index; `extra_home` is `.claude` dir (or inferred)
-                let cc_projects = extra_home
+        let (transcript_path, index_paths): (PathBuf, Vec<PathBuf>) = if target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            == Some("json")
+        {
+            // `target_path` is `local_<sid>.json` index; `extra_home` is `.claude` dir (or inferred)
+            let cc_projects = extra_home
                     .map(|h| {
                         if h.file_name().and_then(|n| n.to_str()) == Some("projects") {
                             h.to_path_buf()
@@ -4123,32 +4317,49 @@ impl EventStore {
                     .or_else(|| infer_claude_projects_dir_from_3p_index(target_path))
                     .ok_or_else(|| {
                         StoreError::State(
-                        "claude_dir (`extra_home`) required when target_path is 3P code index JSON"
-                            .into(),
-                    )
+                            "claude_dir (`extra_home`) required when target_path is Claude Desktop code index JSON"
+                                .into(),
+                        )
                     })?;
-                (
-                    cc_projects
-                        .join(&encoded_proj)
-                        .join(format!("{clean_sid}.jsonl")),
-                    Some(target_path.to_path_buf()),
-                )
-            } else {
-                // `target_path` is `.jsonl` transcript; if `extra_home` (`Claude-3p` root) is passed, also write index JSON!
-                let idx_opt = extra_home.map(|app_root| {
-                    app_root
-                        .join("claude-code-sessions")
-                        .join(DEFAULT_3P_DEVICE_ID)
-                        .join(DEFAULT_3P_ORG_ID)
-                        .join(format!("local_{clean_sid}.json"))
-                });
-                (target_path.to_path_buf(), idx_opt)
-            };
+            (
+                cc_projects
+                    .join(&encoded_proj)
+                    .join(format!("{clean_sid}.jsonl")),
+                vec![target_path.to_path_buf()],
+            )
+        } else {
+            // `target_path` is `.jsonl` transcript; resolve real `<org>/<user>` dirs from `extra_home`!
+            let mut idxs = Vec::new();
+            if let Some(eh) = extra_home {
+                let real_dirs = discover_claude_desktop_code_session_dirs_from_root(eh);
+                if !real_dirs.is_empty() {
+                    for d in real_dirs {
+                        idxs.push(d.join(format!("local_{clean_sid}.json")));
+                    }
+                } else if matches!(
+                    eh.file_name().and_then(|n| n.to_str()),
+                    Some("Claude-3p") | Some("Claude")
+                ) {
+                    // Isolated test sandbox with an empty Claude-3p root -> keep staged fallback
+                    idxs.push(
+                        eh.join("claude-code-sessions")
+                            .join(DEFAULT_3P_DEVICE_ID)
+                            .join(DEFAULT_3P_ORG_ID)
+                            .join(format!("local_{clean_sid}.json")),
+                    );
+                }
+            }
+            (target_path.to_path_buf(), idxs)
+        };
 
         let mut rep =
             self.project_to_claude_code(session_id, clean_sid, &transcript_path, &ws, now_ms)?;
 
-        if let Some(idx_path) = index_path_opt {
+        let real_ws = fs::canonicalize(&ws)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ws.clone());
+
+        for idx_path in index_paths {
             let idx_payload = json!({
                 "sessionId": format!("local_{clean_sid}"),
                 "cliSessionId": clean_sid,
@@ -4157,18 +4368,25 @@ impl EventStore {
                 "titleSource": "nexus-memory",
                 "cwd": ws,
                 "originCwd": ws,
+                "gitAnchorsFolderRealpath": real_ws,
+                "folderPlace": {
+                    "cwd": ws,
+                    "realPath": real_ws
+                },
                 "encodedProjectDir": encoded_proj,
                 "model": "claude-sonnet-4-5",
                 "permissionMode": "default",
-                "completedTurns": 1,
-                "createdAt": now_ms,
+                "completedTurns": completed_turns,
+                "createdAt": created_ms,
                 "lastActivityAt": now_ms,
+                "lastFocusedAt": now_ms,
+                "lastTurnEdgeAt": now_ms,
                 "indexedAt": now_ms,
                 "isArchived": false,
                 "importedFrom": "nexus-memory:v2",
                 "nexusProvenance": {
                     "canonical_session_id": session_id,
-                    "lane": "claude-desktop-3p-code"
+                    "lane": harness_id
                 }
             });
             let mut idx_bytes = serde_json::to_vec_pretty(&idx_payload).unwrap();
@@ -4179,7 +4397,7 @@ impl EventStore {
         let locator = transcript_path.to_string_lossy().into_owned();
         self.record_projection_state(
             session_id,
-            "claude-desktop-3p-code",
+            harness_id,
             clean_sid,
             &locator,
             rep.written_bytes as u64,
@@ -4187,9 +4405,89 @@ impl EventStore {
             &rep.content_sha256,
             now_ms,
         )?;
-        rep.target_harness = "claude-desktop-3p-code".into();
+        rep.target_harness = harness_id.into();
         Ok(rep)
     }
+
+    /// Backwards-compatible wrapper for `claude-desktop-3p-code`.
+    pub fn project_to_claude_desktop_3p_code(
+        &mut self,
+        session_id: &str,
+        native_session_id: &str,
+        target_path: &Path,
+        extra_home: Option<&Path>,
+        cwd: &str,
+        now_ms: i64,
+    ) -> Result<ProjectionReport, StoreError> {
+        self.project_to_claude_desktop_code(
+            session_id,
+            "claude-desktop-3p-code",
+            native_session_id,
+            target_path,
+            extra_home,
+            cwd,
+            now_ms,
+        )
+    }
+}
+
+/// Discover all real `<org_id>/<user_id>` directories under `claude-code-sessions/`
+/// for BOTH official `Claude` AND `Claude-3p` given either a user `home_root` OR a direct
+/// `Claude`/`Claude-3p` app-support root. Never returns bogus staged dirs when real dirs exist!
+pub fn discover_claude_desktop_code_session_dirs_from_root(root: &Path) -> Vec<PathBuf> {
+    let mut app_roots = Vec::new();
+    if root.join("claude-code-sessions").is_dir() {
+        app_roots.push(root.to_path_buf());
+    } else {
+        for base in [
+            root.join("Library").join("Application Support"),
+            root.join(".config"),
+            root.join("AppData").join("Roaming"),
+        ] {
+            for name in ["Claude", "Claude-3p"] {
+                let cand = base.join(name);
+                if cand.join("claude-code-sessions").is_dir() {
+                    app_roots.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for app_root in app_roots {
+        let ccs = app_root.join("claude-code-sessions");
+        let Ok(orgs) = fs::read_dir(&ccs) else {
+            continue;
+        };
+        let mut org_paths: Vec<PathBuf> = orgs.flatten().map(|e| e.path()).collect();
+        org_paths.sort();
+        for org_dir in org_paths {
+            if !org_dir.is_dir() {
+                continue;
+            }
+            let org_name = org_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if org_name.is_empty() || org_name.starts_with('.') || org_name == DEFAULT_3P_DEVICE_ID
+            {
+                continue;
+            }
+            let Ok(users) = fs::read_dir(&org_dir) else {
+                continue;
+            };
+            let mut user_paths: Vec<PathBuf> = users.flatten().map(|e| e.path()).collect();
+            user_paths.sort();
+            for user_dir in user_paths {
+                if !user_dir.is_dir() {
+                    continue;
+                }
+                let uname = user_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if uname.is_empty() || uname.starts_with('.') || uname == DEFAULT_3P_ORG_ID {
+                    continue;
+                }
+                out.push(user_dir);
+            }
+        }
+    }
+    out
 }
 
 /// Safely mirror a projected session into an existing OpenCode v2.4+ `opencode.db` SQLite store

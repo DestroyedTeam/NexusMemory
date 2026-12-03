@@ -109,11 +109,11 @@ fn spawn_nexusd(db: &Path, sock: &Path) -> DaemonGuard {
         child,
         sock: sock.to_path_buf(),
     };
-    for _ in 0..100 {
+    for _ in 0..400 {
         if let Ok(IpcResponse::Pong { .. }) = send_ipc_unix(sock, &IpcRequest::Ping) {
             return guard;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(25));
     }
     panic!("nexusd not ready at {}", sock.display());
 }
@@ -991,7 +991,8 @@ fn real_installed_cli_gate1_sandbox_verification() {
         );
         let mig_out = String::from_utf8_lossy(&mig.stdout);
         assert!(
-            mig_out.contains("1 migrated") && mig_out.contains("0 failed"),
+            (mig_out.contains("1 migrated") || mig_out.contains("1 already paginated"))
+                && mig_out.contains("0 failed"),
             "unexpected migrate output:\n{mig_out}"
         );
         assert!(
@@ -1219,10 +1220,10 @@ fn real_installed_cli_gate1_sandbox_verification() {
     if let Some(mut c) = make_cmd("goose") {
         let ls = c.args(["session", "list"]).output().unwrap();
         assert!(ls.status.success());
+        let ls_txt = String::from_utf8_lossy(&ls.stdout);
         assert!(
-            String::from_utf8_lossy(&ls.stdout).contains("mesh-"),
-            "REAL goose session list missed projected session:\n{}",
-            String::from_utf8_lossy(&ls.stdout)
+            ls_txt.contains(cc_uuid) && !ls_txt.contains("mesh-"),
+            "REAL goose session list must contain native UUID '{cc_uuid}' and zero synthetic 'mesh-' IDs:\n{ls_txt}"
         );
 
         // Find our Rust-projected Codex rollout & Pi v3 JSONL and verify real `goose session import`

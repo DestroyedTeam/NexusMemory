@@ -20,6 +20,7 @@ a = Analysis(
     datas=[],
     hiddenimports=[
         "nexus_memory._t3code_ddl",
+        "nexus_memory.antigravity_native",
         "nexus_memory.bundle",
         "nexus_memory.chatgpt",
         "nexus_memory.claude_code",

@@ -18,6 +18,17 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Strict 5-harness live sync set for Nexus Memory System:
+/// Codex (CLI + Desktop App), Claude Code CLI, Claude Desktop (Claude / Claude-3p),
+/// Antigravity (App/IDE), and Gemini CLI.
+pub const LIVE_FIVE_HARNESSES: &[&str] = &[
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "antigravity",
+    "gemini-cli",
+];
+
 pub const TIER1_EIGHT_CLIENTS: &[&str] = &[
     "claude-code",
     "codex",
@@ -106,9 +117,10 @@ pub fn encode_cwd_segment(cwd: &str) -> String {
 }
 
 pub fn project_slug_from_cwd(cwd: &str, fallback_project_id: &str) -> String {
-    if !fallback_project_id.trim().is_empty() {
-        let s = sanitize_single_segment(fallback_project_id, "project");
-        if !s.is_empty() {
+    let trimmed_fb = fallback_project_id.trim();
+    if !trimmed_fb.is_empty() && !trimmed_fb.eq_ignore_ascii_case("default") {
+        let s = sanitize_single_segment(trimmed_fb, "project");
+        if !s.is_empty() && !s.eq_ignore_ascii_case("default") {
             return s;
         }
     }
@@ -116,11 +128,81 @@ pub fn project_slug_from_cwd(cwd: &str, fallback_project_id: &str) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
-    let clean = sanitize_single_segment(base, "workspace");
-    if clean.is_empty() {
+    let clean = sanitize_single_segment(base, "workspace")
+        .to_ascii_lowercase()
+        .replace(' ', "-");
+    if clean.is_empty() || clean == "default" {
         "workspace".into()
     } else {
         clean
+    }
+}
+
+/// Resolve the authentic Gemini CLI project slug for `ws_cwd` under `<gemini_home>/projects.json`:
+/// 1. Reuses an existing non-`"default"` mapping in `projects.json` for `ws_cwd` (or its canonical path);
+/// 2. Otherwise derives a clean lowercase slug from the workspace directory basename (NEVER `"default"`!),
+///    disambiguating with a short 6-hex suffix if another distinct workspace already owns that slug.
+pub fn resolve_gemini_project_slug(gemini_home: &Path, ws_cwd: &str) -> String {
+    let canon_ws = canonicalize_workspace_cwd(ws_cwd);
+    let effective_ws = if canon_ws.is_empty() {
+        ws_cwd.to_string()
+    } else {
+        canon_ws
+    };
+    let pj_path = gemini_home.join("projects.json");
+    let existing_map: std::collections::BTreeMap<String, String> = fs::read_to_string(&pj_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("projects").and_then(|p| p.as_object()).cloned())
+        .map(|obj| {
+            obj.into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (path_key, slug) in &existing_map {
+        if slug.eq_ignore_ascii_case("default") || slug.trim().is_empty() {
+            continue;
+        }
+        if path_key == &effective_ws || canonicalize_workspace_cwd(path_key) == effective_ws {
+            return slug.clone();
+        }
+    }
+
+    let base_name = Path::new(&effective_ws)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let mut base_slug: String = base_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while base_slug.contains("--") {
+        base_slug = base_slug.replace("--", "-");
+    }
+    let base_slug = base_slug.trim_matches('-').to_string();
+    let candidate = if base_slug.is_empty() || base_slug == "default" {
+        format!("ws-{}", &sha256_hex(effective_ws.as_bytes())[..8])
+    } else {
+        base_slug
+    };
+
+    let taken_by_other = existing_map.iter().any(|(path_key, slug)| {
+        slug == &candidate
+            && path_key != &effective_ws
+            && canonicalize_workspace_cwd(path_key) != effective_ws
+    });
+    if taken_by_other {
+        format!("{candidate}-{}", &sha256_hex(effective_ws.as_bytes())[..6])
+    } else {
+        candidate
     }
 }
 
@@ -136,13 +218,21 @@ pub fn derive_sibling_target_paths(
     let safe_id = sanitize_single_segment(native_session_id, "session");
     let enc_cwd = encode_cwd_segment(cwd);
     match target_harness {
-        "claude-code" | "claude-desktop-3p-code" => Some((
+        "claude-code" => Some((
             home_root
                 .join(".claude")
                 .join("projects")
                 .join(&enc_cwd)
                 .join(format!("{safe_id}.jsonl")),
             None,
+        )),
+        "claude-desktop" | "claude-desktop-3p-code" => Some((
+            home_root
+                .join(".claude")
+                .join("projects")
+                .join(&enc_cwd)
+                .join(format!("{safe_id}.jsonl")),
+            Some(home_root.to_path_buf()),
         )),
         "codex" | "codex-cli" | "codex-app" => {
             let codex_home = home_root.join(".codex");
@@ -173,16 +263,34 @@ pub fn derive_sibling_target_paths(
                 Some(codex_home),
             ))
         }
-        "antigravity" => Some((
-            home_root
-                .join(".gemini")
-                .join("antigravity")
-                .join("brain")
-                .join(&safe_id),
-            None,
-        )),
+        "antigravity" => {
+            let ag_uuid = if is_valid_uuid(native_session_id) {
+                native_session_id.to_string()
+            } else {
+                deterministic_uuid_v4(&format!("antigravity:{native_session_id}"))
+            };
+            Some((
+                home_root
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("brain")
+                    .join(&ag_uuid),
+                None,
+            ))
+        }
         "gemini-cli" | "gemini" => {
             let gemini_home = home_root.join(".gemini");
+            let resolved_slug =
+                if project_slug.trim().is_empty() || project_slug.eq_ignore_ascii_case("default") {
+                    resolve_gemini_project_slug(&gemini_home, cwd)
+                } else {
+                    let from_map = resolve_gemini_project_slug(&gemini_home, cwd);
+                    if from_map != "default" && !from_map.is_empty() {
+                        from_map
+                    } else {
+                        project_slug.to_string()
+                    }
+                };
             let iso = epoch_ms_to_rfc3339(now_epoch_ms())
                 .unwrap_or_else(|_| "2026-12-01T00:00:00Z".into());
             let stamp = if iso.len() >= 16 {
@@ -194,7 +302,7 @@ pub fn derive_sibling_target_paths(
             Some((
                 gemini_home
                     .join("tmp")
-                    .join(project_slug)
+                    .join(resolved_slug)
                     .join("chats")
                     .join(format!("session-{stamp}-{short_id}.json")),
                 Some(gemini_home),
@@ -371,6 +479,16 @@ pub fn infer_extra_home_from_locator(harness_id: &str, locator: &str) -> Option<
     let raw = locator.split('#').next().unwrap_or(locator);
     let p = Path::new(raw);
     match harness_id {
+        "claude-desktop" | "claude-desktop-3p-code" => {
+            let mut cur = p.parent();
+            while let Some(d) = cur {
+                if d.file_name().and_then(|n| n.to_str()) == Some(".claude") {
+                    return d.parent().map(Path::to_path_buf);
+                }
+                cur = d.parent();
+            }
+            None
+        }
         "codex" | "codex-cli" | "codex-app" => {
             let mut cur = p.parent();
             while let Some(d) = cur {
@@ -436,6 +554,105 @@ fn collect_files_with_ext(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     out.sort();
 }
 
+fn is_ephemeral_scratch_path(path_str: &str) -> bool {
+    path_str.contains("/.t3/scratch/")
+        || path_str.contains("\\.t3\\scratch\\")
+        || path_str.contains("--t3-scratch-")
+        || path_str.contains("/subagents/")
+        || path_str.contains("\\subagents\\")
+        || path_str.contains("pytest-of-")
+}
+
+fn is_ephemeral_workspace_for_home(path_str: &str, home_root: &Path) -> bool {
+    if is_ephemeral_scratch_path(path_str) {
+        return true;
+    }
+    let home_s = home_root.to_string_lossy();
+    let home_is_temp = home_s.starts_with("/tmp")
+        || home_s.starts_with("/private/tmp")
+        || home_s.starts_with("/var/folders")
+        || home_s.starts_with("/private/var/folders")
+        || home_s.contains("AppData\\Local\\Temp");
+    if home_is_temp {
+        return false;
+    }
+    let norm = path_str
+        .trim()
+        .trim_start_matches("file://")
+        .trim_end_matches('/');
+    norm == "/tmp"
+        || norm.starts_with("/tmp/")
+        || norm == "/private/tmp"
+        || norm.starts_with("/private/tmp/")
+        || norm.starts_with("/var/folders/")
+        || norm.starts_with("/private/var/folders/")
+}
+
+fn claude_jsonl_is_sidechain(path: &Path, home_root: &Path) -> bool {
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    use std::io::{BufRead, BufReader};
+    let reader = BufReader::new(f);
+    for line in reader.lines().take(8).flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+                return true;
+            }
+            if let Some(cwd) = v.get("cwd").and_then(|s| s.as_str()) {
+                if is_ephemeral_workspace_for_home(cwd, home_root) {
+                    return true;
+                }
+            }
+            let t = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+            if t == "user" || t == "assistant" {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn codex_rollout_is_subagent_or_scratch(path: &Path, home_root: &Path) -> bool {
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    use std::io::{BufRead, BufReader};
+    let reader = BufReader::new(f);
+    for line in reader.lines().take(3).flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if v.get("type").and_then(|s| s.as_str()) == Some("session_meta") {
+                if let Some(p) = v.get("payload") {
+                    if p.get("agent_role")
+                        .and_then(|s| s.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    if p.get("cwd")
+                        .and_then(|s| s.as_str())
+                        .map(|c| is_ephemeral_workspace_for_home(c, home_root))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn discover_harness_sessions(
     home_root: &Path,
     harness: &str,
@@ -450,12 +667,84 @@ pub(crate) fn discover_harness_sessions(
                 &mut files,
             );
             for f in files {
+                let f_str = f.to_string_lossy();
+                if is_ephemeral_scratch_path(&f_str) {
+                    continue;
+                }
                 if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
-                    if !stem.is_empty() && fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > 0 {
+                    if stem.is_empty() || stem.starts_with("mesh-") {
+                        continue;
+                    }
+                    if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    if claude_jsonl_is_sidechain(&f, home_root) {
+                        continue;
+                    }
+                    found.push(DiscoveredNativeSession {
+                        harness_id: "claude-code".into(),
+                        native_session_id: stem.to_string(),
+                        native_locator: f,
+                    });
+                }
+            }
+        }
+        "claude-desktop" | "claude-desktop-3p-code" => {
+            let dirs = crate::adapters_tier1::discover_claude_desktop_code_session_dirs_from_root(
+                home_root,
+            );
+            let mut seen_cli_ids = std::collections::HashSet::new();
+            for user_dir in dirs {
+                let Ok(rd) = fs::read_dir(&user_dir) else {
+                    continue;
+                };
+                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !fname.starts_with("local_") || !fname.ends_with(".json") {
+                        continue;
+                    }
+                    let Ok(raw) = fs::read_to_string(&p) else {
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                        continue;
+                    };
+                    if val.get("isArchived").and_then(|b| b.as_bool()) == Some(true) {
+                        continue;
+                    }
+                    let Some(cli_sid) = val
+                        .get("cliSessionId")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.trim().is_empty() && !s.starts_with("mesh-"))
+                    else {
+                        continue;
+                    };
+                    let cwd = val
+                        .get("cwd")
+                        .or_else(|| val.get("originCwd"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if is_ephemeral_workspace_for_home(cwd, home_root) {
+                        continue;
+                    }
+                    if !seen_cli_ids.insert(cli_sid.to_string()) {
+                        continue;
+                    }
+                    let enc = crate::adapters_tier1::claude_project_directory_name(cwd);
+                    let cc_jsonl = home_root
+                        .join(".claude")
+                        .join("projects")
+                        .join(&enc)
+                        .join(format!("{cli_sid}.jsonl"));
+                    if cc_jsonl.is_file()
+                        && fs::metadata(&cc_jsonl).map(|m| m.len()).unwrap_or(0) > 0
+                    {
                         found.push(DiscoveredNativeSession {
-                            harness_id: "claude-code".into(),
-                            native_session_id: stem.to_string(),
-                            native_locator: f,
+                            harness_id: harness.into(),
+                            native_session_id: cli_sid.to_string(),
+                            native_locator: p,
                         });
                     }
                 }
@@ -470,44 +759,108 @@ pub(crate) fn discover_harness_sessions(
             );
             for f in files {
                 if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
-                    if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > 0 {
-                        let nid = if stem.len() >= 36 && is_valid_uuid(&stem[stem.len() - 36..]) {
-                            &stem[stem.len() - 36..]
-                        } else {
-                            stem.strip_prefix("rollout-").unwrap_or(stem)
-                        };
-                        found.push(DiscoveredNativeSession {
-                            harness_id: "codex".into(),
-                            native_session_id: nid.to_string(),
-                            native_locator: f,
-                        });
+                    if stem.contains("mesh-") {
+                        continue;
                     }
+                    if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    if codex_rollout_is_subagent_or_scratch(&f, home_root) {
+                        continue;
+                    }
+                    let nid = if stem.len() >= 36 && is_valid_uuid(&stem[stem.len() - 36..]) {
+                        &stem[stem.len() - 36..]
+                    } else {
+                        stem.strip_prefix("rollout-").unwrap_or(stem)
+                    };
+                    if nid.starts_with("mesh-") {
+                        continue;
+                    }
+                    found.push(DiscoveredNativeSession {
+                        harness_id: "codex".into(),
+                        native_session_id: nid.to_string(),
+                        native_locator: f,
+                    });
                 }
             }
         }
         "antigravity" => {
-            let mut brain_roots = vec![home_root.join(".gemini").join("antigravity").join("brain")];
-            let t3_ag_dir = home_root
-                .join(".t3")
-                .join("userdata")
-                .join("providers")
-                .join("antigravity");
-            if let Ok(rd) = fs::read_dir(&t3_ag_dir) {
-                let mut profiles: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                profiles.sort();
-                for prof in profiles {
-                    let b = prof.join("antigravity-acp").join("brain");
-                    if b.is_dir() {
-                        brain_roots.push(b);
+            let ag_root = home_root.join(".gemini").join("antigravity");
+            let summaries_db = ag_root.join("conversation_summaries.db");
+            let convs_dir = ag_root.join("conversations");
+            let brain_dir = ag_root.join("brain");
+            let mut seen = std::collections::HashSet::new();
+
+            if summaries_db.is_file() {
+                if let Ok(ro) = Connection::open_with_flags(
+                    &summaries_db,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                    let sql = "SELECT conversation_id, COALESCE(workspace_uris, '')
+                               FROM conversation_summaries
+                               WHERE raw_summary IS NOT NULL
+                                 AND COALESCE(parent_conversation_id, '') = ''
+                                 AND conversation_id NOT LIKE 'mesh-%'
+                                 AND COALESCE(killed, 0) = 0
+                               ORDER BY last_modified_time DESC";
+                    if let Ok(mut stmt) = ro.prepare(sql) {
+                        if let Ok(rows) = stmt
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        {
+                            for (cid, ws_uris) in rows.flatten() {
+                                if cid.trim().is_empty()
+                                    || is_ephemeral_workspace_for_home(
+                                        ws_uris.trim_matches(|c| c == '[' || c == ']' || c == '"'),
+                                        home_root,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let conv_db = convs_dir.join(format!("{cid}.db"));
+                                if conv_db.is_file() {
+                                    seen.insert(cid.clone());
+                                    found.push(DiscoveredNativeSession {
+                                        harness_id: "antigravity".into(),
+                                        native_session_id: cid,
+                                        native_locator: conv_db,
+                                    });
+                                } else {
+                                    let bdir = brain_dir.join(&cid);
+                                    let transcript = bdir
+                                        .join(".system_generated")
+                                        .join("logs")
+                                        .join("transcript.jsonl");
+                                    if transcript.is_file()
+                                        && fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0)
+                                            > 0
+                                    {
+                                        seen.insert(cid.clone());
+                                        found.push(DiscoveredNativeSession {
+                                            harness_id: "antigravity".into(),
+                                            native_session_id: cid,
+                                            native_locator: bdir,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            for brain in brain_roots {
-                if let Ok(rd) = fs::read_dir(&brain) {
+
+            if !summaries_db.is_file() && brain_dir.is_dir() {
+                if let Ok(rd) = fs::read_dir(&brain_dir) {
                     let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
                     kids.sort();
                     for dir in kids {
                         if !dir.is_dir() {
+                            continue;
+                        }
+                        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if name.starts_with("mesh-") || !seen.insert(name.to_string()) {
                             continue;
                         }
                         let transcript = dir
@@ -517,13 +870,11 @@ pub(crate) fn discover_harness_sessions(
                         if transcript.is_file()
                             && fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0) > 0
                         {
-                            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
-                                found.push(DiscoveredNativeSession {
-                                    harness_id: "antigravity".into(),
-                                    native_session_id: name.to_string(),
-                                    native_locator: dir,
-                                });
-                            }
+                            found.push(DiscoveredNativeSession {
+                                harness_id: "antigravity".into(),
+                                native_session_id: name.to_string(),
+                                native_locator: dir,
+                            });
                         }
                     }
                 }
@@ -540,6 +891,15 @@ pub(crate) fn discover_harness_sessions(
                     .and_then(|n| n.to_str())
                     == Some("chats");
                 if !in_chats {
+                    continue;
+                }
+                let slug_name = f
+                    .parent()
+                    .and_then(|c| c.parent())
+                    .and_then(|s| s.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if slug_name.eq_ignore_ascii_case("default") {
                     continue;
                 }
                 let json_sid = match f.extension().and_then(|e| e.to_str()) {
@@ -572,6 +932,9 @@ pub(crate) fn discover_harness_sessions(
                         .and_then(|s| s.to_str())
                         .map(|stem| stem.strip_prefix("session-").unwrap_or(stem).to_string())
                 }) {
+                    if nid.starts_with("mesh-") {
+                        continue;
+                    }
                     found.push(DiscoveredNativeSession {
                         harness_id: "gemini-cli".into(),
                         native_session_id: nid,
@@ -1249,32 +1612,35 @@ impl EventStore {
             if self.get_binding(canon_sid, sibling_h)?.is_some() {
                 continue;
             }
-            let (sib_native_id, sib_path, extra_home) = if sibling_h == "claude-desktop-3p-code" {
+            let (sib_native_id, sib_path, extra_home) = if matches!(
+                sibling_h.as_str(),
+                "claude-desktop" | "claude-desktop-3p-code"
+            ) {
                 if let Some(cc_b) = self.get_binding(canon_sid, "claude-code")? {
                     (
                         cc_b.native_session_id.clone(),
                         PathBuf::from(&cc_b.native_locator),
-                        None,
+                        Some(home_root.to_path_buf()),
                     )
                 } else {
+                    let claude_uuid = if is_valid_uuid(canon_sid) {
+                        canon_sid.to_string()
+                    } else {
+                        deterministic_uuid_v4(&format!("claude:{canon_sid}"))
+                    };
                     let Some((p, eh)) = derive_sibling_target_paths(
-                        home_root, sibling_h, canon_sid, &ws_cwd, &proj_slug,
+                        home_root,
+                        sibling_h,
+                        &claude_uuid,
+                        &ws_cwd,
+                        &proj_slug,
                     ) else {
                         continue;
                     };
-                    (canon_sid.to_string(), p, eh)
+                    (claude_uuid, p, eh)
                 }
             } else if sibling_h == "claude-code" {
-                // Real `claude --resume <id>` & T3 Code's Claude Agent SDK require a valid UUID!
-                let looks_uuid = canon_sid.len() == 36
-                    && canon_sid.chars().enumerate().all(|(i, c)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            c == '-'
-                        } else {
-                            c.is_ascii_hexdigit()
-                        }
-                    });
-                let claude_uuid = if looks_uuid {
+                let claude_uuid = if is_valid_uuid(canon_sid) {
                     canon_sid.to_string()
                 } else {
                     deterministic_uuid_v4(&format!("claude:{canon_sid}"))
@@ -1289,8 +1655,24 @@ impl EventStore {
                     continue;
                 };
                 (claude_uuid, p, eh)
+            } else if sibling_h == "antigravity" {
+                let ag_uuid = if is_valid_uuid(canon_sid) {
+                    canon_sid.to_string()
+                } else {
+                    deterministic_uuid_v4(&format!("antigravity:{canon_sid}"))
+                };
+                let Some((p, eh)) = derive_sibling_target_paths(
+                    home_root, sibling_h, &ag_uuid, &ws_cwd, &proj_slug,
+                ) else {
+                    continue;
+                };
+                (ag_uuid, p, eh)
             } else if matches!(sibling_h.as_str(), "codex" | "codex-cli" | "codex-app") {
-                let codex_uuid = deterministic_uuid_v4(&format!("codex:{canon_sid}"));
+                let codex_uuid = if is_valid_uuid(canon_sid) {
+                    canon_sid.to_string()
+                } else {
+                    deterministic_uuid_v4(&format!("codex:{canon_sid}"))
+                };
                 let Some((p, eh)) = derive_sibling_target_paths(
                     home_root,
                     sibling_h,
@@ -1346,16 +1728,29 @@ impl EventStore {
             if !home_root.is_dir() {
                 continue;
             }
-            let (provider_to_t3, t3_to_providers) = load_t3_provider_thread_links(&home_root);
+            // NEVER touch `~/.t3/userdata/statev2.sqlite` unless `t3code` is explicitly configured in this mesh!
+            let mesh_has_t3 = mesh
+                .harnesses
+                .iter()
+                .any(|h| matches!(h.as_str(), "t3code" | "t3-code"));
+            let (provider_to_t3, t3_to_providers) = if mesh_has_t3 {
+                load_t3_provider_thread_links(&home_root)
+            } else {
+                (
+                    std::collections::HashMap::new(),
+                    std::collections::HashMap::new(),
+                )
+            };
             let t3_db_path = home_root
                 .join(".t3")
                 .join("userdata")
                 .join("statev2.sqlite");
-            let t3_updated_ms: std::collections::HashMap<String, i64> = if mesh.min_mtime_ms > 0 {
-                load_t3_thread_updated_ms(&t3_db_path)
-            } else {
-                std::collections::HashMap::new()
-            };
+            let t3_updated_ms: std::collections::HashMap<String, i64> =
+                if mesh_has_t3 && mesh.min_mtime_ms > 0 {
+                    load_t3_thread_updated_ms(&t3_db_path)
+                } else {
+                    std::collections::HashMap::new()
+                };
 
             // Pre-collect discovered items across all harnesses in this mesh so linked T3 ↔ provider
             // transcripts can be bound onto the SAME canonical session before projecting siblings!
@@ -1474,11 +1869,39 @@ impl EventStore {
                     continue;
                 }
 
-                // Check if this item is the native provider transcript of an ALREADY-BOUND T3 Code
-                // thread (or a T3 Code thread whose provider transcript is ALREADY bound)!
-                // MUST use `lookup_bound_canonical_session_id` (not `resolve_canonical_session_id`,
-                // which falls back to returning `native_id` even when unbound!).
-                let linked_existing_canon: Option<String> = if item.harness_id == "t3code" {
+                // Unify `claude-code` <-> `claude-desktop` when they share the SAME `cliSessionId`!
+                let linked_existing_canon: Option<String> = if matches!(
+                    item.harness_id.as_str(),
+                    "claude-desktop" | "claude-desktop-3p-code"
+                ) {
+                    self.lookup_bound_canonical_session_id("claude-code", &item.native_session_id)
+                        .ok()
+                        .flatten()
+                } else if item.harness_id == "claude-code" {
+                    self.lookup_bound_canonical_session_id(
+                        "claude-desktop",
+                        &item.native_session_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        self.lookup_bound_canonical_session_id(
+                            "claude-desktop-3p-code",
+                            &item.native_session_id,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .or_else(|| {
+                        provider_to_t3
+                            .get(&(item.harness_id.clone(), item.native_session_id.clone()))
+                            .and_then(|t3_tid| {
+                                self.lookup_bound_canonical_session_id("t3code", t3_tid)
+                                    .ok()
+                                    .flatten()
+                            })
+                    })
+                } else if item.harness_id == "t3code" {
                     t3_to_providers
                         .get(&item.native_session_id)
                         .and_then(|peers| {
@@ -1555,9 +1978,13 @@ impl EventStore {
                     }
                 }
 
-                // Deterministic canonical session ID derived from discovering (harness, native_id)
-                let seed = format!("{}:{}", item.harness_id, item.native_session_id);
-                let canon_sid = format!("mesh-{}", &sha256_hex(seed.as_bytes())[..16]);
+                // Clean native UUID canonical session ID — NEVER invent synthetic `mesh-*` IDs!
+                let canon_sid = if is_valid_uuid(&item.native_session_id) {
+                    item.native_session_id.clone()
+                } else {
+                    let seed = format!("{}:{}", item.harness_id, item.native_session_id);
+                    deterministic_uuid_v4(&seed)
+                };
 
                 let ingest_res = self.ingest_jsonl_delta(
                     &canon_sid,
@@ -1690,12 +2117,26 @@ fn discovered_item_mtime_ms(
 ) -> i64 {
     match item.harness_id.as_str() {
         "antigravity" => {
-            let (_, tfile) = crate::adapters_tier1::resolve_antigravity_paths(&item.native_locator);
-            let tf = path_mtime_ms(&tfile);
-            if tf > 0 {
-                tf
+            if item.native_locator.extension().and_then(|e| e.to_str()) == Some("db") {
+                let db_m = path_mtime_ms(&item.native_locator);
+                let wal_name = format!(
+                    "{}-wal",
+                    item.native_locator
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                );
+                let wal_m = path_mtime_ms(&item.native_locator.with_file_name(wal_name));
+                db_m.max(wal_m)
             } else {
-                path_mtime_ms(&item.native_locator)
+                let (_, tfile) =
+                    crate::adapters_tier1::resolve_antigravity_paths(&item.native_locator);
+                let tf = path_mtime_ms(&tfile);
+                if tf > 0 {
+                    tf
+                } else {
+                    path_mtime_ms(&item.native_locator)
+                }
             }
         }
         "t3code" | "t3-code" => t3_updated_ms

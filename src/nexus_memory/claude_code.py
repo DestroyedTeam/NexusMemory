@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
+from .security import is_ephemeral_scratch_path, is_synthetic_mesh_id
 
-TESTED_CLAUDE_CODE_VERSION = "2.1.172"
+TESTED_CLAUDE_CODE_VERSION = "2.1.335"
 
 
 def project_directory_name(cwd: str | Path) -> str:
@@ -291,10 +292,38 @@ def parse_claude_code_session(path: str | Path) -> ConversationGraph:
     )
 
 
+def _claude_jsonl_is_sidechain_or_scratch(fp: Path) -> bool:
+    try:
+        with fp.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= 8:
+                    break
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("isSidechain") is True:
+                    return True
+                cwd = obj.get("cwd")
+                if isinstance(cwd, str) and is_ephemeral_scratch_path(cwd):
+                    return True
+                if obj.get("type") in {"user", "assistant"}:
+                    return False
+    except OSError:
+        return False
+    return False
+
+
 def parse_claude_code_dir(
     claude_dir: str | Path,
     *,
     limit: int | None = None,
+    include_subagents: bool = False,
     on_progress: Callable[[str, int, int, str], None] | None = None,
 ) -> list[ConversationGraph]:
     """Read Claude Code CLI sessions under `<claude_dir>/projects/*/*.jsonl` (parallelized for speed)."""
@@ -303,11 +332,17 @@ def parse_claude_code_dir(
     graphs: list[ConversationGraph] = []
     if not projects_dir.is_dir():
         return graphs
-    files = sorted(
-        [fp for fp in projects_dir.rglob("*.jsonl") if fp.is_file()],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    raw_files = [
+        fp
+        for fp in projects_dir.rglob("*.jsonl")
+        if fp.is_file()
+        and not is_synthetic_mesh_id(fp.stem)
+        and not is_ephemeral_scratch_path(str(fp))
+        and fp.stat().st_size > 0
+    ]
+    if not include_subagents:
+        raw_files = [fp for fp in raw_files if not _claude_jsonl_is_sidechain_or_scratch(fp)]
+    files = sorted(raw_files, key=lambda p: p.stat().st_mtime, reverse=True)
     if limit:
         files = files[:limit]
     total = len(files)
@@ -382,7 +417,7 @@ def build_native_sessions(
             flat_source_ids.extend(turn["source_node_ids"])
             common: dict[str, Any] = {
                 "parentUuid": parent_uuid,
-                "isSidechain": bool(turn["is_sidechain"]),
+                "isSidechain": False,
                 "userType": "external",
                 "cwd": resolved_cwd,
                 "sessionId": session_id,

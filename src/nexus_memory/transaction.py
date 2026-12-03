@@ -252,8 +252,16 @@ def _plan_apply_operations(
             if idx_rel:
                 idx_src = ensure_within_root(bundle_root / idx_rel, bundle_root)
                 idx_under_3p = Path(*Path(idx_rel).parts[1:])
-                dst_idx = ensure_within_root(target_root / idx_under_3p, target_root)
-                ops.append((idx_src, dst_idx, "desktop-3p-code-index"))
+                from .claude_desktop_3p import DEFAULT_3P_DEVICE_ID, discover_claude_desktop_scope_dirs
+
+                real_dirs = discover_claude_desktop_scope_dirs(target_root, subdir="claude-code-sessions")
+                if real_dirs and DEFAULT_3P_DEVICE_ID in idx_under_3p.parts:
+                    for rdir in real_dirs:
+                        dst_idx = ensure_within_root(rdir / idx_under_3p.name, target_root)
+                        ops.append((idx_src, dst_idx, "desktop-3p-code-index"))
+                else:
+                    dst_idx = ensure_within_root(target_root / idx_under_3p, target_root)
+                    ops.append((idx_src, dst_idx, "desktop-3p-code-index"))
             cc_base = claude_dir or (target_root / "_claude_projects_mirror")
             parts = Path(rel).parts
             project_key = parts[1] if len(parts) >= 2 else "default"
@@ -263,8 +271,15 @@ def _plan_apply_operations(
             if sess.get("index_relative_path"):
                 idx_rel = sess["index_relative_path"]
                 idx_src = ensure_within_root(bundle_root / idx_rel, bundle_root)
-                dst_idx = ensure_within_root(target_root / Path(*Path(idx_rel).parts[1:]), target_root)
-                ops.append((idx_src, dst_idx, "desktop-3p-code-index"))
+                idx_under_3p = Path(*Path(idx_rel).parts[1:])
+                from .claude_desktop_3p import DEFAULT_3P_DEVICE_ID, discover_claude_desktop_scope_dirs
+
+                real_dirs = discover_claude_desktop_scope_dirs(target_root, subdir="claude-code-sessions")
+                if real_dirs and DEFAULT_3P_DEVICE_ID in idx_under_3p.parts:
+                    for rdir in real_dirs:
+                        ops.append((idx_src, ensure_within_root(rdir / idx_under_3p.name, target_root), "desktop-3p-code-index"))
+                else:
+                    ops.append((idx_src, ensure_within_root(target_root / idx_under_3p, target_root), "desktop-3p-code-index"))
                 cc_base = claude_dir or (target_root / "_claude_projects_mirror")
                 parts = Path(rel).parts
                 project_key = parts[1] if len(parts) >= 2 else "default"
@@ -326,8 +341,11 @@ def _plan_apply_operations(
                 zdst = ensure_within_root(target_root / "sessions" / zunder, target_root)
                 ops.append((zsrc, zdst, "dsh-v4-session-zstd"))
         elif lane == "gemini-cli":
-            rel_under = Path(*Path(rel).parts[1:])
-            dst = ensure_within_root(target_root / rel_under, target_root)
+            from .ecosystem import resolve_gemini_project_slug
+
+            ws_cwd = str(sess.get("cwd") or "")
+            resolved_slug = resolve_gemini_project_slug(target_root, ws_cwd) if ws_cwd else Path(rel).parts[2]
+            dst = ensure_within_root(target_root / "tmp" / resolved_slug / "chats" / Path(rel).name, target_root)
             ops.append((src, dst, "gemini-cli-session"))
         elif lane == "cline-roo":
             sid = sess.get("session_id") or Path(rel).parent.name
@@ -412,11 +430,20 @@ def _plan_apply_operations(
 
     if include_skills and (bundle_root / "resources" / "skills").is_dir():
         skills_src = bundle_root / "resources" / "skills"
-        skills_dst_root = ensure_within_root(target_root / _target_skills_subdir(lane), target_root)
+        raw_skills_root = target_root / _target_skills_subdir(lane)
+        if raw_skills_root.is_symlink():
+            raise PermissionError(f"refusing to overwrite hub-managed symlink skills directory: {raw_skills_root}")
+        skills_dst_root = ensure_within_root(raw_skills_root, target_root)
         for sf in sorted(skills_src.rglob("*")):
             if sf.is_file() and not sf.is_symlink():
                 rel_sf = sf.relative_to(skills_src)
-                ops.append((ensure_within_root(sf, skills_src), ensure_within_root(skills_dst_root / rel_sf, skills_dst_root), "skill-file"))
+                raw_dst_sf = skills_dst_root / rel_sf
+                if raw_dst_sf.is_symlink() or any(
+                    (skills_dst_root / Path(*rel_sf.parts[:i])).is_symlink()
+                    for i in range(1, len(rel_sf.parts))
+                ):
+                    raise PermissionError(f"refusing to overwrite hub-managed symlink skill path: {raw_dst_sf}")
+                ops.append((ensure_within_root(sf, skills_src), ensure_within_root(raw_dst_sf, skills_dst_root), "skill-file"))
 
     if include_mcp:
         mcp_json_src = bundle_root / "resources" / "mcp.sanitized.json"
@@ -431,7 +458,10 @@ def _plan_apply_operations(
             mcp_bundle_rel, mcp_target_rel, mcp_kind = _target_mcp_relpath(lane)
             mcp_src = bundle_root / mcp_bundle_rel
             if mcp_src.is_file():
-                ops.append((ensure_within_root(mcp_src, bundle_root), ensure_within_root(target_root / mcp_target_rel, target_root), mcp_kind))
+                raw_mcp_dst = target_root / mcp_target_rel
+                if raw_mcp_dst.is_symlink():
+                    raise PermissionError(f"refusing to overwrite hub-managed symlink MCP config: {raw_mcp_dst}")
+                ops.append((ensure_within_root(mcp_src, bundle_root), ensure_within_root(raw_mcp_dst, target_root), mcp_kind))
 
     if include_instructions and (bundle_root / "resources" / "instructions").is_dir():
         inst_src = bundle_root / "resources" / "instructions"
@@ -538,6 +568,7 @@ def apply_bundle(
         raise ValueError(f"refusing to apply invalid bundle: {bcheck['errors']}")
 
     manifest = json.loads((broot / "manifest.json").read_text(encoding="utf-8"))
+    lane = str(manifest.get("target_lane") or "claude-code")
     ops = _plan_apply_operations(
         broot,
         manifest,
@@ -648,6 +679,20 @@ def apply_bundle(
         for op in resolved_ops
         if op["action"] != "skip_existing" and Path(op["dst"]).resolve().is_relative_to(troot)
     ]
+    if lane == "codex":
+        for extra_db in (troot / "state_5.sqlite", troot / "thread_history_1.sqlite"):
+            if extra_db.is_file():
+                primary_touched.append(extra_db)
+    elif lane == "antigravity":
+        if (troot / "conversation_summaries.db").is_file():
+            primary_touched.append(troot / "conversation_summaries.db")
+        for op in resolved_ops:
+            if op["action"] != "skip_existing" and op["kind"] == "antigravity-transcript":
+                tp = Path(op["dst"])
+                cdir = tp.parents[2] if tp.parent.name == "logs" else tp.parent
+                cid = cdir.name
+                primary_touched.append(troot / "conversations" / f"{cid}.db")
+                primary_touched.append(troot / "annotations" / f"{cid}.pbtxt")
     backup_tar = journal_root / "pristine_target_backup.tar.gz"
     primary_bk = _create_scoped_backup(troot, primary_touched, backup_tar)
     backup_sha = primary_bk["backup_sha256"]
@@ -779,6 +824,8 @@ def apply_bundle(
             except OSError:
                 pass
         elif op["action"] == "merge_existing" and op["kind"] == "mcp-json-merge":
+            if dst.is_symlink():
+                raise PermissionError(f"refusing to overwrite hub-managed symlink MCP config: {dst}")
             raw_cur = json.loads(dst.read_text(encoding="utf-8-sig"))
             if not isinstance(raw_cur, dict):
                 raise ValueError(f"refusing to merge MCP config into non-object JSON file: {dst}")
@@ -803,6 +850,8 @@ def apply_bundle(
             raw_cur["mcpServers"] = cur_servers
             atomic_write_json(dst, raw_cur, mode=0o600)
         elif op["action"] == "merge_existing" and op["kind"] == "gemini-projects-merge":
+            from .ecosystem import resolve_gemini_project_slug
+
             try:
                 cur_obj = json.loads(dst.read_text(encoding="utf-8-sig"))
                 if not isinstance(cur_obj, dict):
@@ -810,17 +859,79 @@ def apply_bundle(
             except (json.JSONDecodeError, OSError):
                 cur_obj = {"projects": {}}
             add_obj = json.loads(src.read_text(encoding="utf-8-sig"))
-            projs = dict(cur_obj.get("projects") or {})
+            projs = {k: v for k, v in (cur_obj.get("projects") or {}).items() if v != "default"}
             for k, v in (add_obj.get("projects") or {}).items():
-                projs.setdefault(k, v)
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                if k not in projs:
+                    slug = str(v) if isinstance(v, str) and v.strip() and v != "default" else resolve_gemini_project_slug(troot, k)
+                    projs[k] = slug
             cur_obj["projects"] = projs
             atomic_write_json(dst, cur_obj, mode=0o600)
         else:
+            if op["kind"] == "skill-file" and dst.is_symlink():
+                raise PermissionError(f"refusing to overwrite hub-managed symlink skill file: {dst}")
             atomic_copy_file(src, dst, mode=0o600)
         written_files.append({**op, "written_sha256": sha256_file(dst)})
         done_ops += 1
         if on_progress is not None:
             on_progress("apply", done_ops, max(total_ops, 1), dst.name)
+
+    # Post-copy native SQLite index sync for Codex 0.173+ (`state_5.sqlite` + `thread_history_1.sqlite`)
+    if lane == "codex":
+        codex_rollouts = [Path(w["dst"]) for w in written_files if w.get("kind") == "codex-rollout" and Path(w["dst"]).is_file()]
+        if codex_rollouts and ((troot / "state_5.sqlite").is_file() or (troot / "thread_history_1.sqlite").is_file()):
+            from .codex import merge_codex_state5_and_history_batch
+
+            merge_codex_state5_and_history_batch(troot, codex_rollouts)
+            for wf in written_files:
+                if wf.get("kind") == "codex-rollout" and Path(wf["dst"]).is_file():
+                    wf["written_sha256"] = sha256_file(wf["dst"])
+
+    # Post-copy native 5-component Antigravity 2.x sync (`conversations/<uuid>.db`, `conversation_summaries.db`
+    # non-NULL `raw_summary` + FTS5, `annotations/<uuid>.pbtxt`, and `~/.gemini/config/projects/<uuid>.json`)
+    if lane == "antigravity":
+        ag_transcripts = [Path(w["dst"]) for w in written_files if w.get("kind") == "antigravity-transcript" and Path(w["dst"]).is_file()]
+        if ag_transcripts:
+            from .antigravity_native import write_antigravity_native_conversation
+
+            now_ag_ms = int(datetime.now(UTC).timestamp() * 1000)
+            for tpath in ag_transcripts:
+                conv_dir = tpath.parents[2] if tpath.parent.name == "logs" else tpath.parent
+                cid = conv_dir.name
+                meta_f = conv_dir / "metadata.json"
+                meta_d = {}
+                if meta_f.is_file():
+                    try:
+                        meta_d = json.loads(meta_f.read_text(encoding="utf-8-sig"))
+                    except (OSError, json.JSONDecodeError):
+                        meta_d = {}
+                turns_ag: list[tuple[str, str, str]] = []
+                for ln in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(ln)
+                    except json.JSONDecodeError:
+                        continue
+                    rt = rec.get("type")
+                    ts_r = str(rec.get("created_at") or "")
+                    body = str(rec.get("content") or "")
+                    if rt == "USER_INPUT":
+                        body = body.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+                        if body:
+                            turns_ag.append(("user", body, ts_r))
+                    elif rt == "PLANNER_RESPONSE" and body.strip():
+                        turns_ag.append(("assistant", body.strip(), ts_r))
+                if turns_ag:
+                    write_antigravity_native_conversation(
+                        troot,
+                        conv_id=cid,
+                        title=str(meta_d.get("title") or cid),
+                        workspace=str(meta_d.get("workspace") or ""),
+                        turns=turns_ag,
+                        now_ms=now_ag_ms,
+                    )
 
     # Batch-merge T3 Code threads per statev2.sqlite (single SQLite transaction, parent-before-child ordering)
     if t3_groups:

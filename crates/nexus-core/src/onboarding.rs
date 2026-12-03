@@ -135,28 +135,15 @@ pub struct DetachReport {
     pub user_history_files_deleted: usize,
 }
 
+/// Strict 5-harness live sync set for Nexus Memory System:
+/// Codex (CLI + App), Claude Code CLI, Claude Desktop (Claude / Claude-3p),
+/// Antigravity (App/IDE), and Gemini CLI.
 const KNOWN_HARNESSES: &[&str] = &[
     "claude-code",
+    "claude-desktop",
     "codex",
     "antigravity",
-    "t3code",
     "gemini-cli",
-    "opencode",
-    "pi",
-    "workbuddy",
-    "cursor",
-    "windsurf",
-    "cline",
-    "roo",
-    "dsh",
-    "kiro",
-    "zed",
-    "goose",
-    "aider",
-    "continue",
-    "amp",
-    "trae",
-    "warp-oz",
 ];
 
 fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
@@ -186,14 +173,6 @@ fn harness_sqlite_probe_path(home_root: &Path, harness_id: &str) -> Option<PathB
                 .join("conversation_summaries.db");
             if standalone.is_file() {
                 return Some(standalone);
-            }
-            for prof in t3_embedded_antigravity_profile_dirs(home_root) {
-                let embedded = prof
-                    .join("antigravity-acp")
-                    .join("conversation_summaries.db");
-                if embedded.is_file() {
-                    return Some(embedded);
-                }
             }
             None
         }
@@ -319,12 +298,11 @@ pub fn detect_local_harnesses(
                 }
             }
         }
-        if h == "antigravity" {
-            for prof in t3_embedded_antigravity_profile_dirs(home_root) {
-                let pm = prof.join("config").join("mcp_config.json");
-                if pm.is_file() {
-                    cfg_files.push(pm.to_string_lossy().into_owned());
-                }
+        if h == "claude-desktop" {
+            for dir in crate::adapters_tier1::discover_claude_desktop_code_session_dirs_from_root(
+                home_root,
+            ) {
+                cfg_files.push(dir.to_string_lossy().into_owned());
             }
         }
 
@@ -468,7 +446,9 @@ pub fn execute_zero_downtime_onboard(
 
     let mut enabled_harnesses = Vec::new();
     let mut degraded_harnesses = Vec::new();
+    let mut seen_detected = BTreeSet::new();
     for info in &detected {
+        seen_detected.insert(info.harness_id.clone());
         let selected = match &requested_set {
             Some(req) => req.contains(&info.harness_id),
             None => info.detected,
@@ -483,6 +463,27 @@ pub fn execute_zero_downtime_onboard(
             }
         }
         enabled_harnesses.push(info.harness_id.clone());
+    }
+    // Honor explicitly requested harnesses outside default 5-harness auto-detection (operator override)
+    if let Some(ref req_list) = opts.harnesses {
+        for h in req_list {
+            if seen_detected.contains(h)
+                || enabled_harnesses.contains(h)
+                || degraded_harnesses.contains(h)
+            {
+                continue;
+            }
+            let sg = harness_sqlite_probe_path(&opts.home_root, h)
+                .filter(|p| p.is_file())
+                .and_then(|dbp| verify_external_sqlite_schema(h, &dbp).ok());
+            if let Some(ref guard) = sg {
+                if !guard.compatible {
+                    degraded_harnesses.push(h.clone());
+                    continue;
+                }
+            }
+            enabled_harnesses.push(h.clone());
+        }
     }
     if enabled_harnesses.is_empty() && requested_set.is_none() {
         enabled_harnesses = vec!["claude-code".into(), "codex".into()];
@@ -566,30 +567,35 @@ pub fn execute_zero_downtime_onboard(
             }
         }
     }
-    let auto_sync_user_rules = distinct_user_rule_hashes.len() <= 1;
-    // If an authoritative external MCP Hub (such as Magpie Library `/mcp/magpie/hub/`) is already
-    // distributing per-agent MCP configs across the user's harnesses, default user-scope
-    // `auto_sync_mcp = false` so Nexus Memory never fights it with dual-writes!
-    let mut has_authoritative_mcp_hub = false;
-    let mut mcp_probe_paths: Vec<PathBuf> = enabled_harnesses
-        .iter()
-        .filter_map(|h| {
-            harness_mcp_config_rel_paths(h).map(|(u_rel, _)| opts.home_root.join(u_rel))
-        })
-        .collect();
-    mcp_probe_paths.push(opts.home_root.join(".claude.json"));
-    for prof in t3_embedded_antigravity_profile_dirs(&opts.home_root) {
-        mcp_probe_paths.push(prof.join("config").join("mcp_config.json"));
-    }
-    for p in mcp_probe_paths {
-        if let Ok(txt) = fs::read_to_string(&p) {
-            if txt.to_ascii_lowercase().contains("/mcp/magpie/hub/") {
-                has_authoritative_mcp_hub = true;
-                break;
+    let auto_sync_user_rules_default = distinct_user_rule_hashes.len() <= 1;
+    // If an authoritative external Hub (such as Magpie Library `/mcp/magpie/hub/` or `~/.magpie`)
+    // is already managing Skills, MCPs, Plugins & Rules across the user's harnesses, default
+    // user-scope `auto_sync_skills = false`, `auto_sync_mcp = false`, and `auto_sync_rules = false`
+    // so Nexus Memory NEVER fights Magpie with dual-writes!
+    let mut has_authoritative_mcp_hub = opts.home_root.join(".magpie").is_dir();
+    if !has_authoritative_mcp_hub {
+        let mut mcp_probe_paths: Vec<PathBuf> = enabled_harnesses
+            .iter()
+            .filter_map(|h| {
+                harness_mcp_config_rel_paths(h).map(|(u_rel, _)| opts.home_root.join(u_rel))
+            })
+            .collect();
+        mcp_probe_paths.push(opts.home_root.join(".claude.json"));
+        for prof in t3_embedded_antigravity_profile_dirs(&opts.home_root) {
+            mcp_probe_paths.push(prof.join("config").join("mcp_config.json"));
+        }
+        for p in mcp_probe_paths {
+            if let Ok(txt) = fs::read_to_string(&p) {
+                if txt.to_ascii_lowercase().contains("/mcp/magpie/hub/") {
+                    has_authoritative_mcp_hub = true;
+                    break;
+                }
             }
         }
     }
+    let auto_sync_user_skills = !has_authoritative_mcp_hub;
     let auto_sync_user_mcp = !has_authoritative_mcp_hub;
+    let auto_sync_user_rules = auto_sync_user_rules_default && !has_authoritative_mcp_hub;
     store.register_resource_watch_root(
         &user_rw_id,
         "user",
@@ -597,7 +603,7 @@ pub fn execute_zero_downtime_onboard(
         &opts.home_root,
         &canon_skills_root,
         &enabled_harnesses,
-        true,
+        auto_sync_user_skills,
         auto_sync_user_mcp,
         auto_sync_user_rules,
         now_ms,

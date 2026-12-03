@@ -59,6 +59,121 @@ pub struct ProjectionReport {
     pub merged_consecutive_turns: usize,
 }
 
+/// Runtime metadata read from `<codex_home>/config.toml` & `<codex_home>/auth.json`
+/// so projected Codex `0.173.0+` rollouts, `state_5.sqlite` rows, and `thread_history_1.sqlite`
+/// records match the user's real Codex CLI & ChatGPT/Codex App account & model configuration.
+#[derive(Debug, Clone)]
+pub struct CodexRuntimeProfile {
+    pub model_provider: String,
+    pub model: String,
+    pub creator_user_id: Option<String>,
+    pub creator_account_id: Option<String>,
+}
+
+fn base64url_decode_segment(input: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity((input.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(buf)
+}
+
+pub fn read_codex_runtime_profile(codex_home: Option<&Path>) -> CodexRuntimeProfile {
+    let mut profile = CodexRuntimeProfile {
+        model_provider: detect_codex_model_provider(codex_home),
+        model: "gpt-5.4".into(),
+        creator_user_id: None,
+        creator_account_id: None,
+    };
+    let Some(home) = codex_home else {
+        return profile;
+    };
+    if let Ok(raw) = fs::read_to_string(home.join("config.toml")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == "model" {
+                    let cleaned = v
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    if !cleaned.is_empty() {
+                        profile.model = cleaned.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw_auth) = fs::read_to_string(home.join("auth.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_auth) {
+            if let Some(toks) = val.get("tokens") {
+                if let Some(acc) = toks
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    profile.creator_account_id = Some(acc.to_string());
+                }
+                if let Some(id_tok) = toks.get("id_token").and_then(Value::as_str) {
+                    let mut parts = id_tok.split('.');
+                    let _hdr = parts.next();
+                    if let Some(payload_b64) = parts.next() {
+                        if let Some(decoded) = base64url_decode_segment(payload_b64) {
+                            if let Ok(claims) = serde_json::from_slice::<Value>(&decoded) {
+                                if let Some(auth_obj) = claims.get("https://api.openai.com/auth") {
+                                    if let Some(uid) = auth_obj
+                                        .get("chatgpt_user_id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        profile.creator_user_id = Some(uid.to_string());
+                                    }
+                                    if profile.creator_account_id.is_none() {
+                                        if let Some(aid) = auth_obj
+                                            .get("chatgpt_account_id")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
+                                            profile.creator_account_id = Some(aid.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    profile
+}
+
 /// Read top-level `model_provider = "..."` from `<codex_home>/config.toml` (defaults to `"openai"`).
 /// Ensures Codex `0.172+` `codex exec resume` NEVER fails with "Cannot change model provider on resume"
 /// when the user configures a custom 3P / local / gateway provider!
@@ -647,9 +762,20 @@ impl EventStore {
                     probe,
                 );
             }
-            "claude-desktop-3p-code" => {
+            "antigravity" if path.extension().and_then(|e| e.to_str()) == Some("db") => {
+                return self.ingest_antigravity_conv_db(
+                    session_id,
+                    native_session_id,
+                    path,
+                    lease_id,
+                    now_ms,
+                    probe,
+                );
+            }
+            "claude-desktop" | "claude-desktop-3p-code" => {
                 return self.ingest_claude_desktop_3p_code(
                     session_id,
+                    harness_id,
                     native_session_id,
                     path,
                     lease_id,
@@ -884,8 +1010,9 @@ impl EventStore {
                     cwd,
                     now_ms,
                 ),
-            "claude-desktop-3p-code" => self.project_to_claude_desktop_3p_code(
+            "claude-desktop" | "claude-desktop-3p-code" => self.project_to_claude_desktop_code(
                 session_id,
+                target_harness,
                 native_session_id,
                 target_path,
                 extra_home,
@@ -957,7 +1084,7 @@ impl EventStore {
 
         for turn in turns {
             seq_idx += 1;
-            let rec_uuid = format!("{native_session_id}-turn-{seq_idx}");
+            let rec_uuid = deterministic_uuid_v4(&format!("cc-turn:{native_session_id}:{seq_idx}"));
             let record = if turn.role == "user" {
                 json!({
                     "parentUuid": parent_uuid,
@@ -965,7 +1092,7 @@ impl EventStore {
                     "userType": "external",
                     "cwd": cwd,
                     "sessionId": native_session_id,
-                    "version": "2.1.172",
+                    "version": "2.1.335",
                     "gitBranch": "",
                     "uuid": rec_uuid,
                     "timestamp": turn.timestamp,
@@ -982,7 +1109,7 @@ impl EventStore {
                     "userType": "external",
                     "cwd": cwd,
                     "sessionId": native_session_id,
-                    "version": "2.1.172",
+                    "version": "2.1.335",
                     "gitBranch": "",
                     "uuid": rec_uuid,
                     "timestamp": turn.timestamp,
@@ -1250,49 +1377,290 @@ impl EventStore {
         }
         let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
 
-        let model_provider = detect_codex_model_provider(codex_home);
+        let profile = read_codex_runtime_profile(codex_home);
         let mut lines: Vec<String> = Vec::new();
-        lines.push(
-            serde_json::to_string(&json!({
-                "timestamp": now_iso,
-                "type": "session_meta",
-                "payload": {
-                    "id": native_thread_id,
-                    "session_id": native_thread_id,
-                    "title": title,
-                    "timestamp": now_iso,
-                    "cwd": effective_cwd,
-                    "originator": "codex_cli_rs",
-                    "cli_version": "0.172.0",
-                    "source": "cli",
-                    "model_provider": model_provider
-                }
-            }))
-            .unwrap(),
-        );
+        let mut cur_byte_offset: u64 = 0;
+        let mut push_line = |obj: &Value| -> (i64, u64, u64) {
+            let ordinal = lines.len() as i64;
+            let start_off = cur_byte_offset;
+            let mut val = obj.clone();
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ordinal".into(), json!(ordinal));
+            }
+            let s = serde_json::to_string(&val).unwrap();
+            cur_byte_offset += (s.len() as u64) + 1;
+            lines.push(s);
+            (ordinal, start_off, cur_byte_offset)
+        };
 
+        let mut session_meta_payload = serde_json::Map::new();
+        if profile.creator_user_id.is_some() || profile.creator_account_id.is_some() {
+            session_meta_payload.insert("account_scoped".into(), json!(true));
+        }
+        if let Some(ref uid) = profile.creator_user_id {
+            session_meta_payload.insert("creator_user_id".into(), json!(uid));
+        }
+        if let Some(ref aid) = profile.creator_account_id {
+            session_meta_payload.insert("creator_account_id".into(), json!(aid));
+        }
+        session_meta_payload.insert("session_id".into(), json!(native_thread_id));
+        session_meta_payload.insert("id".into(), json!(native_thread_id));
+        session_meta_payload.insert("title".into(), json!(title));
+        session_meta_payload.insert("timestamp".into(), json!(now_iso));
+        session_meta_payload.insert("cwd".into(), json!(effective_cwd));
+        session_meta_payload.insert("runtime_workspace_roots".into(), json!([effective_cwd]));
+        session_meta_payload.insert("originator".into(), json!("codex_cli_rs"));
+        session_meta_payload.insert("cli_version".into(), json!("0.173.0"));
+        let has_history_db = codex_home
+            .map(|h| h.join("thread_history_1.sqlite").is_file())
+            .unwrap_or(false);
+        session_meta_payload.insert("source".into(), json!("cli"));
+        session_meta_payload.insert("thread_source".into(), json!("user"));
+        if has_history_db {
+            session_meta_payload.insert("history_mode".into(), json!("paginated"));
+        }
+        session_meta_payload.insert("model_provider".into(), json!(profile.model_provider));
+
+        let _ = push_line(&json!({
+            "timestamp": now_iso,
+            "type": "session_meta",
+            "payload": Value::Object(session_meta_payload)
+        }));
+
+        // Group coalesced user/assistant exchanges into real Codex 0.173+ turns so BOTH
+        // `codex app-server thread/read(includeTurns=true)` AND `thread_history_1.sqlite`
+        // reconstruct every turn and item immediately with zero `turns=[]` failures!
         let (turns, merged_count) = coalesce_turns_from_events(&events);
-        for turn in turns {
-            let ctype = if turn.role == "user" {
-                "input_text"
+        let mut history_turns: Vec<CodexHistoryTurnRecord> = Vec::new();
+        let mut t_idx: usize = 0;
+        let mut i: usize = 0;
+        while i < turns.len() {
+            let user_turn = &turns[i];
+            let assistant_turn = if i + 1 < turns.len() && turns[i + 1].role == "assistant" {
+                let a = &turns[i + 1];
+                i += 2;
+                Some(a)
             } else {
-                "output_text"
+                i += 1;
+                None
             };
-            lines.push(
-                serde_json::to_string(&json!({
-                    "timestamp": turn.timestamp,
+
+            let turn_id = deterministic_uuid_v4(&format!("codex-turn:{native_thread_id}:{t_idx}"));
+            let user_item_id =
+                deterministic_uuid_v4(&format!("codex-uitem:{native_thread_id}:{t_idx}"));
+            let agent_item_id = format!(
+                "msg_{}",
+                &sha256_hex(format!("codex-aitem:{native_thread_id}:{t_idx}").as_bytes())[..24]
+            );
+            let start_ms = rfc3339_to_epoch_ms(&user_turn.timestamp).unwrap_or(created_ms);
+            let end_ms = assistant_turn
+                .and_then(|a| rfc3339_to_epoch_ms(&a.timestamp).ok())
+                .unwrap_or(start_ms)
+                .max(start_ms);
+            let start_sec = start_ms / 1_000;
+            let end_sec = end_ms / 1_000;
+            let dur_ms = (end_ms - start_ms).max(0);
+            let end_ts = assistant_turn
+                .map(|a| a.timestamp.as_str())
+                .unwrap_or(user_turn.timestamp.as_str());
+
+            let (start_ord, start_byte, _) = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_started",
+                    "turn_attribution": {
+                        "turn_id": turn_id,
+                        "turn_trigger": "user",
+                        "parent_turn_id": Value::Null,
+                        "initiating_agent_path": Value::Null,
+                        "root_turn_id": turn_id
+                    },
+                    "turn_id": turn_id,
+                    "root_turn_id": turn_id,
+                    "started_at": start_sec,
+                    "collaboration_mode_kind": "default"
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": turn_id,
+                    "root_turn_id": turn_id,
+                    "cwd": effective_cwd,
+                    "approval_policy": "on-request",
+                    "sandbox_policy": {"type": "danger-full-access"},
+                    "model": profile.model,
+                    "collaboration_mode": {
+                        "mode": "default",
+                        "settings": {
+                            "model": profile.model,
+                            "reasoning_effort": "medium",
+                            "developer_instructions": Value::Null
+                        }
+                    }
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": user_turn.text}]
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": user_turn.text,
+                    "images": [],
+                    "local_images": [],
+                    "text_elements": []
+                }
+            }));
+
+            let (user_item_ord, _, _) = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": native_thread_id,
+                    "turn_id": turn_id,
+                    "item": {
+                        "type": "UserMessage",
+                        "id": user_item_id,
+                        "content": [{"type": "text", "text": user_turn.text}]
+                    },
+                    "started_at_ms": start_ms,
+                    "completed_at_ms": start_ms
+                }
+            }));
+
+            let mut items = vec![CodexHistoryItemRecord {
+                item_id: user_item_id.clone(),
+                rollout_ordinal: user_item_ord,
+                created_at_ms: start_ms,
+                started_at_ms: start_ms,
+                completed_at_ms: start_ms,
+                item_type: "userMessage".into(),
+                item_json: serde_json::to_string(&json!({
+                    "type": "userMessage",
+                    "id": user_item_id,
+                    "clientId": Value::Null,
+                    "content": [{
+                        "type": "text",
+                        "text": user_turn.text,
+                        "text_elements": []
+                    }]
+                }))
+                .unwrap(),
+            }];
+
+            let mut final_agent_id: Option<String> = None;
+            let mut last_agent_msg: Option<String> = None;
+            if let Some(a_turn) = assistant_turn {
+                let _ = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "message": a_turn.text,
+                        "phase": "final_answer"
+                    }
+                }));
+                let (agent_item_ord, _, _) = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "thread_id": native_thread_id,
+                        "turn_id": turn_id,
+                        "item": {
+                            "type": "AgentMessage",
+                            "id": agent_item_id,
+                            "content": [{"type": "Text", "text": a_turn.text}],
+                            "phase": "final_answer"
+                        },
+                        "started_at_ms": end_ms,
+                        "completed_at_ms": end_ms
+                    }
+                }));
+                let _ = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
                     "type": "response_item",
                     "payload": {
                         "type": "message",
-                        "role": turn.role,
-                        "content": [{"type": ctype, "text": turn.text}]
+                        "status": "completed",
+                        "id": agent_item_id,
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": a_turn.text,
+                            "annotations": [],
+                            "logprobs": []
+                        }],
+                        "phase": "final_answer"
                     }
-                }))
-                .unwrap(),
-            );
+                }));
+                items.push(CodexHistoryItemRecord {
+                    item_id: agent_item_id.clone(),
+                    rollout_ordinal: agent_item_ord,
+                    created_at_ms: end_ms,
+                    started_at_ms: end_ms,
+                    completed_at_ms: end_ms,
+                    item_type: "agentMessage".into(),
+                    item_json: serde_json::to_string(&json!({
+                        "type": "agentMessage",
+                        "id": agent_item_id,
+                        "text": a_turn.text,
+                        "phase": "final_answer",
+                        "memoryCitation": Value::Null,
+                        "delivery": Value::Null
+                    }))
+                    .unwrap(),
+                });
+                final_agent_id = Some(agent_item_id);
+                last_agent_msg = Some(a_turn.text.clone());
+            }
+
+            let (end_ord, _, end_byte) = push_line(&json!({
+                "timestamp": end_ts,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "root_turn_id": turn_id,
+                    "turn_id": turn_id,
+                    "last_agent_message": last_agent_msg,
+                    "started_at": start_sec,
+                    "completed_at": end_sec,
+                    "duration_ms": dur_ms
+                }
+            }));
+
+            history_turns.push(CodexHistoryTurnRecord {
+                turn_id,
+                rollout_ordinal: start_ord,
+                rollout_byte_offset: start_byte as i64,
+                rollout_end_ordinal: end_ord,
+                rollout_end_byte_offset: end_byte as i64,
+                started_at: start_sec,
+                completed_at: end_sec,
+                duration_ms: dur_ms,
+                first_user_item_id: user_item_id,
+                final_agent_item_id: final_agent_id,
+                items,
+            });
+            t_idx += 1;
         }
 
-        // Also preserve paired tool calls/outputs
+        // Also preserve paired tool calls/outputs with sequential ordinals
         for ev in &events {
             if ev.event_type != "message.appended" {
                 continue;
@@ -1317,38 +1685,34 @@ impl EventStore {
                     .get("arguments_json")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                lines.push(
-                    serde_json::to_string(&json!({
-                        "timestamp": ev.recorded_at,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "name": name,
-                            "call_id": cid,
-                            "arguments": args
-                        }
-                    }))
-                    .unwrap(),
-                );
+                let _ = push_line(&json!({
+                    "timestamp": ev.recorded_at,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": name,
+                        "call_id": cid,
+                        "arguments": args
+                    }
+                }));
             } else if role == "tool_result" {
                 let out_txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
-                lines.push(
-                    serde_json::to_string(&json!({
-                        "timestamp": ev.recorded_at,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call_output",
-                            "call_id": cid,
-                            "output": out_txt
-                        }
-                    }))
-                    .unwrap(),
-                );
+                let _ = push_line(&json!({
+                    "timestamp": ev.recorded_at,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": out_txt
+                    }
+                }));
             }
         }
 
+        let next_rollout_ordinal = lines.len() as i64;
         let mut payload_bytes = lines.join("\n").into_bytes();
         payload_bytes.push(b'\n');
+        let next_rollout_byte_offset = payload_bytes.len() as i64;
         self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
         atomic_write_private(target_rollout_path, &payload_bytes)?;
         let digest = sha256_hex(&payload_bytes);
@@ -1403,6 +1767,20 @@ impl EventStore {
                     &first_user_msg,
                     created_ms,
                     now_ms,
+                )?;
+            }
+
+            // Also sync Codex 0.173+ `thread_history_1.sqlite` (`thread_turns`, `thread_items`,
+            // `thread_history_projection_state`) so paginated `thread/read(includeTurns=true)`
+            // loads instantaneously with all user & agent messages!
+            let hist_db = chome.join("thread_history_1.sqlite");
+            if hist_db.is_file() {
+                upsert_codex_thread_history(
+                    &hist_db,
+                    native_thread_id,
+                    &history_turns,
+                    next_rollout_byte_offset,
+                    next_rollout_ordinal,
                 )?;
             }
         }
@@ -1480,14 +1858,44 @@ impl EventStore {
     }
 
     pub fn session_title(&self, session_id: &str) -> Result<Option<String>, StoreError> {
-        self.conn
+        let stored: Option<String> = self
+            .conn
             .query_row(
                 "SELECT title FROM sessions WHERE session_id = ?1",
                 [session_id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(StoreError::from)
+            .optional()?;
+        let needs_fallback = match stored.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(t) => t == session_id || is_valid_uuid(t),
+        };
+        if !needs_fallback {
+            return Ok(stored);
+        }
+        // Derive a readable single-line title from the first user message when the session
+        // has no explicit custom title (avoids showing raw UUIDs in Codex/Antigravity/Claude sidebars).
+        let events = self.list_session(session_id)?;
+        if let Some(first_user) = events.iter().find_map(|ev| {
+            if ev.event_type == "message.appended"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("user")
+            {
+                ev.payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        }) {
+            let single_line: String = first_user.split_whitespace().collect::<Vec<_>>().join(" ");
+            let truncated: String = single_line.chars().take(72).collect();
+            if !truncated.is_empty() {
+                return Ok(Some(truncated));
+            }
+        }
+        Ok(stored)
     }
 }
 
@@ -1749,7 +2157,7 @@ fn is_synthetic_codex_user_context(text: &str) -> bool {
             && t.ends_with("</permissions instructions>"))
         || (t.starts_with("<collaboration_mode>") && t.ends_with("</collaboration_mode>"))
         || (t.starts_with("<INSTRUCTIONS>") && t.ends_with("</INSTRUCTIONS>"))
-        || (t.starts_with("# AGENTS.md instructions for ") && t.ends_with("</INSTRUCTIONS>"))
+        || t.starts_with("# AGENTS.md instructions")
 }
 
 pub(crate) fn parse_codex_lines(
@@ -1997,9 +2405,41 @@ pub fn upsert_codex_state_5_thread(
     } else {
         1i64
     };
-    let sandbox_policy = "{\"type\":\"read-only\"}";
+    let sandbox_policy = "{\"type\":\"danger-full-access\"}";
+    let profile = read_codex_runtime_profile(state5_path.parent());
 
-    // Build dynamic column list so we match both Codex 0.154 and Codex 0.172+ schemas cleanly
+    // Match an existing `project_roots` entry by canonicalized workspace path if present
+    let matched_project_id: Option<String> = {
+        let has_pr: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_pr {
+            let canon_target = canonicalize_workspace_cwd(cwd);
+            let mut found = None;
+            if let Ok(mut stmt) = tx.prepare("SELECT project_id, path FROM project_roots") {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
+                    for (pid, ppath) in rows.flatten() {
+                        if ppath == cwd || canonicalize_workspace_cwd(&ppath) == canon_target {
+                            found = Some(pid);
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        }
+    };
+
+    // Build dynamic column list so we match Codex 0.154 through Codex 0.173+ schemas cleanly
     let mut insert_cols: Vec<&str> = vec![
         "id",
         "rollout_path",
@@ -2024,12 +2464,17 @@ pub fn upsert_codex_state_5_thread(
     }
     if cols.contains("cli_version") {
         insert_cols.push("cli_version");
+        updates.push("cli_version = excluded.cli_version");
     }
     if cols.contains("first_user_message") {
         insert_cols.push("first_user_message");
         updates.push(
             "first_user_message = CASE WHEN threads.first_user_message = '' THEN excluded.first_user_message ELSE threads.first_user_message END",
         );
+    }
+    if cols.contains("model") {
+        insert_cols.push("model");
+        updates.push("model = COALESCE(threads.model, excluded.model)");
     }
     if cols.contains("created_at_ms") {
         insert_cols.push("created_at_ms");
@@ -2039,6 +2484,9 @@ pub fn upsert_codex_state_5_thread(
         updates.push(
             "updated_at_ms = MAX(COALESCE(threads.updated_at_ms, 0), excluded.updated_at_ms)",
         );
+    }
+    if cols.contains("thread_source") {
+        insert_cols.push("thread_source");
     }
     if cols.contains("preview") {
         insert_cols.push("preview");
@@ -2054,16 +2502,41 @@ pub fn upsert_codex_state_5_thread(
         insert_cols.push("recency_at_ms");
         updates.push("recency_at_ms = MAX(threads.recency_at_ms, excluded.recency_at_ms)");
     }
+    if cols.contains("history_mode") {
+        insert_cols.push("history_mode");
+        updates.push("history_mode = 'paginated'");
+    }
+    if cols.contains("name") {
+        insert_cols.push("name");
+        updates.push("name = COALESCE(threads.name, excluded.name)");
+    }
+    if cols.contains("project_id") && matched_project_id.is_some() {
+        insert_cols.push("project_id");
+        updates.push("project_id = COALESCE(threads.project_id, excluded.project_id)");
+    }
     if cols.contains("originator") {
         insert_cols.push("originator");
+    }
+    if cols.contains("creator_user_id") && profile.creator_user_id.is_some() {
+        insert_cols.push("creator_user_id");
+        updates
+            .push("creator_user_id = COALESCE(threads.creator_user_id, excluded.creator_user_id)");
+    }
+    if cols.contains("creator_account_id") && profile.creator_account_id.is_some() {
+        insert_cols.push("creator_account_id");
+        updates.push(
+            "creator_account_id = COALESCE(threads.creator_account_id, excluded.creator_account_id)",
+        );
     }
 
     let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(insert_cols.len());
     let mut numbered_placeholders: Vec<String> = Vec::with_capacity(insert_cols.len());
-    let cli_ver = "0.172.0";
+    let cli_ver = "0.173.0";
     let src_cli = "cli";
-    let prov_owned = detect_codex_model_provider(state5_path.parent());
-    let prov = prov_owned.as_str();
+    let thread_src = "user";
+    let hist_mode = "paginated";
+    let prov = profile.model_provider.as_str();
+    let model_str = profile.model.as_str();
     let approval = "on-request";
     let orig = "codex_cli_rs";
 
@@ -2082,12 +2555,19 @@ pub fn upsert_codex_state_5_thread(
             "has_user_event" => &has_user,
             "cli_version" => &cli_ver,
             "first_user_message" => &first_user_message,
+            "model" => &model_str,
             "created_at_ms" => &created_at_ms,
             "updated_at_ms" => &updated_at_ms,
+            "thread_source" => &thread_src,
             "preview" => &preview,
             "recency_at" => &updated_sec,
             "recency_at_ms" => &updated_at_ms,
+            "history_mode" => &hist_mode,
+            "name" => &title,
+            "project_id" => &matched_project_id,
             "originator" => &orig,
+            "creator_user_id" => &profile.creator_user_id,
+            "creator_account_id" => &profile.creator_account_id,
             _ => &title,
         };
         vals.push(val);
@@ -2100,6 +2580,136 @@ pub fn upsert_codex_state_5_thread(
         updates.join(", ")
     );
     tx.execute(&final_sql, rusqlite::params_from_iter(vals))?;
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(true)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexHistoryItemRecord {
+    pub item_id: String,
+    pub rollout_ordinal: i64,
+    pub created_at_ms: i64,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+    pub item_type: String,
+    pub item_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexHistoryTurnRecord {
+    pub turn_id: String,
+    pub rollout_ordinal: i64,
+    pub rollout_byte_offset: i64,
+    pub rollout_end_ordinal: i64,
+    pub rollout_end_byte_offset: i64,
+    pub started_at: i64,
+    pub completed_at: i64,
+    pub duration_ms: i64,
+    pub first_user_item_id: String,
+    pub final_agent_item_id: Option<String>,
+    pub items: Vec<CodexHistoryItemRecord>,
+}
+
+/// Safely upsert paginated turn/item history into an existing Codex `0.173+`
+/// `thread_history_1.sqlite` (`thread_turns`, `thread_items`, `thread_history_projection_state`)
+/// inside a bounded `busy_timeout` WAL transaction.
+pub(crate) fn upsert_codex_thread_history(
+    hist_db_path: &Path,
+    thread_id: &str,
+    turns: &[CodexHistoryTurnRecord],
+    next_rollout_byte_offset: i64,
+    next_rollout_ordinal: i64,
+) -> Result<bool, StoreError> {
+    if !hist_db_path.is_file() {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        hist_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(1_000))?;
+
+    let has_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('thread_turns', 'thread_items', 'thread_history_projection_state')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_tables < 3 {
+        return Ok(false);
+    }
+
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            return Err(StoreError::Conflict(format!(
+                "codex thread_history_1.sqlite busy: {}",
+                hist_db_path.display()
+            )));
+        }
+        Err(e) => return Err(StoreError::Sql(e)),
+    };
+
+    tx.execute("DELETE FROM thread_items WHERE thread_id = ?1", [thread_id])?;
+    tx.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [thread_id])?;
+
+    for turn in turns {
+        tx.execute(
+            "INSERT INTO thread_turns (
+                thread_id, turn_id, rollout_ordinal, status, error_json,
+                started_at, completed_at, duration_ms,
+                first_user_item_id, final_agent_item_id,
+                rollout_byte_offset, rollout_end_ordinal, rollout_end_byte_offset, root_turn_id
+             ) VALUES (?1, ?2, ?3, 'completed', NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?2)",
+            params![
+                thread_id,
+                turn.turn_id,
+                turn.rollout_ordinal,
+                turn.started_at,
+                turn.completed_at,
+                turn.duration_ms,
+                turn.first_user_item_id,
+                turn.final_agent_item_id,
+                turn.rollout_byte_offset,
+                turn.rollout_end_ordinal,
+                turn.rollout_end_byte_offset
+            ],
+        )?;
+        for item in &turn.items {
+            tx.execute(
+                "INSERT INTO thread_items (
+                    thread_id, turn_id, item_id, rollout_ordinal, created_at_ms,
+                    item_json, item_type, updated_at_ordinal, started_at_ms, completed_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?8, ?9)",
+                params![
+                    thread_id,
+                    turn.turn_id,
+                    item.item_id,
+                    item.rollout_ordinal,
+                    item.created_at_ms,
+                    item.item_json,
+                    item.item_type,
+                    item.started_at_ms,
+                    item.completed_at_ms
+                ],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO thread_history_projection_state (
+            thread_id, next_rollout_byte_offset, next_rollout_ordinal
+         ) VALUES (?1, ?2, ?3)",
+        params![thread_id, next_rollout_byte_offset, next_rollout_ordinal],
+    )?;
+
     tx.commit()?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(true)

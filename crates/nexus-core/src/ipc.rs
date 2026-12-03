@@ -1546,9 +1546,9 @@ pub fn serve_ipc_unix_with_log(
                 }
                 if do_full {
                     last_full_discovery = std::time::Instant::now();
-                }
-                if let Some(ref mut watcher) = fs_watcher {
-                    watcher.sync_paths(&store.collect_kernel_watch_paths());
+                    if let Some(ref mut watcher) = fs_watcher {
+                        watcher.sync_paths(&store.collect_kernel_watch_paths());
+                    }
                 }
                 last_watch_tick = std::time::Instant::now();
             }
@@ -1604,9 +1604,9 @@ pub fn serve_ipc_unix_with_log(
                 }
                 if do_full {
                     last_full_discovery = std::time::Instant::now();
-                }
-                if let Some(ref mut watcher) = fs_watcher {
-                    watcher.sync_paths(&store.collect_kernel_watch_paths());
+                    if let Some(ref mut watcher) = fs_watcher {
+                        watcher.sync_paths(&store.collect_kernel_watch_paths());
+                    }
                 }
                 last_watch_tick = std::time::Instant::now();
             }
@@ -1644,6 +1644,15 @@ pub fn serve_ipc_unix_with_log(
                     }
                     _ => None,
                 };
+                let mutates_watch_paths = matches!(
+                    req,
+                    IpcRequest::BindHarnessSession { .. }
+                        | IpcRequest::IngestJsonl { .. }
+                        | IpcRequest::ProjectSession { .. }
+                        | IpcRequest::RegisterSessionMesh { .. }
+                        | IpcRequest::RegisterResourceWatch { .. }
+                        | IpcRequest::WatchTick { .. }
+                );
                 let triggers_post_turn_sync = matches!(
                     req,
                     IpcRequest::ReleaseLock { .. }
@@ -1653,6 +1662,11 @@ pub fn serve_ipc_unix_with_log(
                 let out = dispatch_ipc_request(&mut store, req, &probe);
                 if triggers_post_turn_sync && eager_watch_sync {
                     pending_fs_sync = true;
+                }
+                if mutates_watch_paths {
+                    if let Some(ref mut watcher) = fs_watcher {
+                        watcher.sync_paths(&store.collect_kernel_watch_paths());
+                    }
                 }
                 if let Some((ev_name, sid, hid)) = log_tag {
                     let outcome_str = match &out.0 {
@@ -1684,9 +1698,6 @@ pub fn serve_ipc_unix_with_log(
                 false,
             ),
         };
-        if let Some(ref mut watcher) = fs_watcher {
-            watcher.sync_paths(&store.collect_kernel_watch_paths());
-        }
         if let Ok(mut encoded) = serde_json::to_vec(&resp) {
             encoded.push(b'\n');
             let mut writer = &stream;
