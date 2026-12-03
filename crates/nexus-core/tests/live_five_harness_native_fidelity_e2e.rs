@@ -647,3 +647,306 @@ fn five_harness_native_fidelity_codex_0173_antigravity_claude_desktop_and_gemini
         Some("repo-beta")
     );
 }
+
+#[test]
+fn lossless_claude_code_origin_codex_rollout_reuse_and_t3_antigravity_acp_read_only_live_sync() {
+    let tmp = TempDirGuard::new("lossless-acp-live");
+    let home = tmp.path().join("home");
+    let main_repo = tmp.path().join("MainRepo");
+    let worktree_dir = home.join(".t3/worktrees/MainRepo/t3-wt-live-01");
+    fs::create_dir_all(main_repo.join(".git/worktrees/t3-wt-live-01")).unwrap();
+    fs::create_dir_all(&worktree_dir).unwrap();
+    let main_repo_canon = fs::canonicalize(&main_repo).unwrap();
+    let main_repo_str = main_repo_canon.to_string_lossy().into_owned();
+    // Realistic git worktree `.git` pointer file!
+    fs::write(
+        worktree_dir.join(".git"),
+        format!(
+            "gitdir: {}/.git/worktrees/t3-wt-live-01\n",
+            main_repo_canon.display()
+        ),
+    )
+    .unwrap();
+
+    // Seed native 5-harness directories
+    let claude_official_dir =
+        home.join("Library/Application Support/Claude/claude-code-sessions/org-1111/user-2222");
+    fs::create_dir_all(&claude_official_dir).unwrap();
+    init_codex_0173_dbs(&home.join(".codex"), "proj-main", &main_repo_str);
+    init_antigravity_summaries_db(&home.join(".gemini/antigravity/conversation_summaries.db"));
+    fs::create_dir_all(home.join(".gemini/config/projects")).unwrap();
+    fs::write(
+        home.join(".gemini/projects.json"),
+        serde_json::to_string_pretty(&json!({"projects": {}})).unwrap(),
+    )
+    .unwrap();
+
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let probe = nexus_core::coordinator::OsProcessProbe;
+    let now_ms = 1_796_320_000_000i64;
+    let harnesses: Vec<String> = LIVE_FIVE_HARNESSES.iter().map(|s| s.to_string()).collect();
+    store
+        .register_session_watch_mesh("live-5", &home, None, "", &harnesses, true, now_ms)
+        .unwrap();
+
+    // ── 1. Lossless Claude Code origin `.jsonl` MUST stay byte-for-byte untouched! ──
+    let cc_sid = "12345678-90ab-4cde-8f01-23456789abcd";
+    let enc_repo = nexus_core::adapters_tier1::claude_project_directory_name(&main_repo_str);
+    let cc_path = home
+        .join(".claude/projects")
+        .join(&enc_repo)
+        .join(format!("{cc_sid}.jsonl"));
+    fs::create_dir_all(cc_path.parent().unwrap()).unwrap();
+    let native_cc_payload = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "user",
+            "uuid": "aaaaaaaa-1111-4111-8111-111111111111",
+            "parentUuid": Value::Null,
+            "isSidechain": false,
+            "sessionId": cc_sid,
+            "cwd": main_repo_str,
+            "timestamp": "2026-12-03T12:00:00.000Z",
+            "message": {"role": "user", "content": "Preserve native Claude thinking blocks"}
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "bbbbbbbb-2222-4222-8222-222222222222",
+            "parentUuid": "aaaaaaaa-1111-4111-8111-111111111111",
+            "isSidechain": false,
+            "sessionId": cc_sid,
+            "cwd": main_repo_str,
+            "timestamp": "2026-12-03T12:00:01.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "LOSS_GUARD_NATIVE_THINKING_MARKER"},
+                    {"type": "text", "text": "Confirmed native Claude reply."}
+                ]
+            }
+        }),
+        json!({
+            "type": "custom-native-cost-state",
+            "sessionId": cc_sid,
+            "marker": "MUST_NOT_BE_STRIPPED_BY_CLAUDE_DESKTOP_PROJECTION"
+        }),
+    );
+    fs::write(&cc_path, &native_cc_payload).unwrap();
+    let orig_bytes = fs::read(&cc_path).unwrap();
+
+    // Also pre-create an existing Codex rollout for `cc_sid` to verify rollout reuse!
+    let existing_codex_rollout = home.join(format!(
+        ".codex/sessions/2026/11/19/rollout-2026-11-19T08-00-00-{cc_sid}.jsonl"
+    ));
+    fs::create_dir_all(existing_codex_rollout.parent().unwrap()).unwrap();
+    fs::write(&existing_codex_rollout, "").unwrap();
+    let (derived_codex_path, _) = nexus_core::mesh_sync::derive_sibling_target_paths(
+        &home,
+        "codex",
+        cc_sid,
+        &main_repo_str,
+        "mainrepo",
+    )
+    .unwrap();
+    assert_eq!(
+        derived_codex_path, existing_codex_rollout,
+        "must reuse existing rollout file instead of creating duplicate rollout-<now>-<uuid>.jsonl"
+    );
+
+    // Run mesh discovery -> projects `claude-desktop` sibling without modifying `cc_path`!
+    let disc1 = store
+        .run_session_mesh_discovery_pass(now_ms + 1_000, &probe)
+        .unwrap();
+    assert!(disc1.new_sessions_discovered >= 1);
+    assert_eq!(
+        fs::read(&cc_path).unwrap(),
+        orig_bytes,
+        "claude-desktop sibling projection MUST NEVER overwrite or truncate native claude-code .jsonl!"
+    );
+    assert!(
+        claude_official_dir
+            .join(format!("local_{cc_sid}.json"))
+            .is_file(),
+        "claude-desktop lightweight index JSON must still be written"
+    );
+
+    // ── 2. T3 Code Antigravity ACP strict read-only concurrent ingest + worktree resolution ──
+    let acp_root = home.join(".t3/userdata/providers/antigravity/deadbeef1234/antigravity-acp");
+    let acp_conv_id = "abcdef01-2345-4678-89ab-cdef01234567";
+    let acp_conv_db = acp_root.join(format!("conversations/{acp_conv_id}.db"));
+    let acp_sum_db = acp_root.join("conversation_summaries.db");
+    init_antigravity_summaries_db(&acp_sum_db);
+
+    let wt_uri = nexus_core::antigravity_native::encode_antigravity_file_uri(
+        &worktree_dir.to_string_lossy(),
+    );
+    let wrapped_prompt = "<t3_code_instructions>\n## T3 Code Mode\n</t3_code_instructions>\n\n<user_request>\nCheck live concurrent read of T3 Antigravity session\n</user_request>";
+    let t1 = vec![
+        (
+            "user".to_string(),
+            wrapped_prompt.to_string(),
+            "2026-12-03T12:00:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Live T3 Antigravity response turn 1".to_string(),
+            "2026-12-03T12:00:01Z".to_string(),
+        ),
+    ];
+    let _ = nexus_core::antigravity_native::write_antigravity_conv_db(
+        &acp_conv_db,
+        acp_conv_id,
+        acp_conv_id,
+        "proj-wt",
+        &wt_uri,
+        &t1,
+        now_ms,
+        now_ms + 500,
+    )
+    .unwrap();
+    let raw_sum = nexus_core::antigravity_native::encode_raw_summary_blob(
+        "Live T3 Long Session",
+        2,
+        now_ms,
+        now_ms + 500,
+        now_ms,
+        0,
+        acp_conv_id,
+        &wt_uri,
+        &[],
+    );
+    nexus_core::antigravity_native::upsert_antigravity_summary_and_fts(
+        &acp_sum_db,
+        acp_conv_id,
+        "Live T3 Long Session",
+        "Check live concurrent read",
+        &wt_uri,
+        &worktree_dir.to_string_lossy(),
+        "proj-wt",
+        "MainRepo",
+        "",
+        "",
+        &t1,
+        0,
+        now_ms,
+        now_ms + 500,
+        &raw_sum,
+    )
+    .unwrap();
+    let acp_db_bytes_before = fs::read(&acp_conv_db).unwrap();
+
+    // Mesh discovery must ingest `antigravity-acp` read-only and project ONE-WAY to all 5 harnesses!
+    let disc2 = store
+        .run_session_mesh_discovery_pass(now_ms + 5_000, &probe)
+        .unwrap();
+    assert!(disc2.new_sessions_discovered >= 1);
+
+    let acp_binding = store
+        .get_binding(acp_conv_id, "antigravity-acp")
+        .unwrap()
+        .expect("antigravity-acp binding must exist");
+    assert_eq!(acp_binding.sync_mode, "read_only_source");
+    // Architecturally refuse any projection back into `antigravity-acp`!
+    assert!(
+        store
+            .project_harness_session(
+                acp_conv_id,
+                "antigravity-acp",
+                acp_conv_id,
+                &acp_conv_db,
+                None,
+                &main_repo_str,
+                now_ms + 6_000,
+            )
+            .is_err(),
+        "project_harness_session must refuse writing back to antigravity-acp"
+    );
+    // Clean user prompt unwrapped (no `<t3_code_instructions>` XML) & worktree resolved to MainRepo!
+    let evs = store.list_session(acp_conv_id).unwrap();
+    let joined_texts: String = evs
+        .iter()
+        .filter_map(|e| e.payload.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined_texts.contains("Check live concurrent read of T3 Antigravity session"));
+    assert!(!joined_texts.contains("<t3_code_instructions>"));
+    let meta = store.session_metadata(acp_conv_id).unwrap().unwrap();
+    assert_eq!(
+        meta.workspace_cwd.as_deref(),
+        Some(main_repo_str.as_str()),
+        "T3 git worktree cwd must resolve cleanly to main repo root"
+    );
+
+    // Projected ONE-WAY to standalone Antigravity + Codex + Claude Code + Claude Desktop + Gemini CLI!
+    assert!(home
+        .join(format!(
+            ".gemini/antigravity/conversations/{acp_conv_id}.db"
+        ))
+        .is_file());
+    assert!(store.get_binding(acp_conv_id, "codex").unwrap().is_some());
+    assert!(store
+        .get_binding(acp_conv_id, "claude-code")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_binding(acp_conv_id, "claude-desktop")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_binding(acp_conv_id, "gemini-cli")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        fs::read(&acp_conv_db).unwrap(),
+        acp_db_bytes_before,
+        "T3 Antigravity ACP DB must stay strictly read-only (zero writes)!"
+    );
+
+    // Simulate live T3 Antigravity turn 2 appended to ACP DB -> watch tick dynamically propagates!
+    let t2 = vec![
+        (
+            "user".to_string(),
+            wrapped_prompt.to_string(),
+            "2026-12-03T12:00:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Live T3 Antigravity response turn 1".to_string(),
+            "2026-12-03T12:00:01Z".to_string(),
+        ),
+        (
+            "user".to_string(),
+            "Turn 2 appended live while T3 executes".to_string(),
+            "2026-12-03T12:00:10Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Turn 2 dynamic sync verified".to_string(),
+            "2026-12-03T12:00:11Z".to_string(),
+        ),
+    ];
+    let _ = nexus_core::antigravity_native::write_antigravity_conv_db(
+        &acp_conv_db,
+        acp_conv_id,
+        acp_conv_id,
+        "proj-wt",
+        &wt_uri,
+        &t2,
+        now_ms,
+        now_ms + 10_500,
+    )
+    .unwrap();
+    let tick = store
+        .run_watch_tick_with_discovery(true, false, now_ms + 12_000, &probe)
+        .unwrap();
+    assert!(tick.events_appended >= 2);
+    assert!(tick.siblings_projected >= 4);
+    let cc_projected_loc = store
+        .get_binding(acp_conv_id, "claude-code")
+        .unwrap()
+        .unwrap()
+        .native_locator;
+    assert!(fs::read_to_string(&cc_projected_loc)
+        .unwrap()
+        .contains("Turn 2 dynamic sync verified"));
+}

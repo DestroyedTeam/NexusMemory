@@ -178,7 +178,11 @@ def decode_antigravity_file_uri(uri: str) -> str | None:
     if not s.startswith("file://"):
         return None
     decoded = urllib.parse.unquote(s[len("file://") :])
-    return decoded if decoded and decoded != "/" else None
+    if len(decoded) >= 3 and decoded[0] == "/" and decoded[1].isalpha() and decoded[2] == ":":
+        decoded = decoded[1:]
+    if not decoded or decoded in ("/", "\\"):
+        return None
+    return str(Path(decoded))
 
 
 def epoch_ms_to_antigravity_sqlite_ts(ms: int) -> str:

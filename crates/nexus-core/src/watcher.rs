@@ -184,7 +184,7 @@ fn stat_binding_locator(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)>
             }
             Some((p, max_mtime, total_size))
         }
-        "antigravity" => {
+        "antigravity" | "antigravity-acp" => {
             let p = PathBuf::from(&binding.native_locator);
             if p.extension().and_then(|e| e.to_str()) == Some("db") {
                 let (mut max_mtime, mut total_size) = file_mtime_and_size(&p)?;
@@ -238,14 +238,27 @@ impl EventStore {
                         paths.push(parent.to_path_buf());
                     }
                 }
-                if b.harness_id == "antigravity" {
-                    let (_, tfile) = resolve_antigravity_paths(&p);
-                    if tfile.exists() {
-                        paths.push(tfile.clone());
-                    }
-                    if let Some(tp) = tfile.parent() {
-                        if tp.is_dir() {
-                            paths.push(tp.to_path_buf());
+                if matches!(b.harness_id.as_str(), "antigravity" | "antigravity-acp") {
+                    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                        let wal_name = format!(
+                            "{}-wal",
+                            p.file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                        let wal = p.with_file_name(wal_name);
+                        if wal.exists() {
+                            paths.push(wal);
+                        }
+                    } else {
+                        let (_, tfile) = resolve_antigravity_paths(&p);
+                        if tfile.exists() {
+                            paths.push(tfile.clone());
+                        }
+                        if let Some(tp) = tfile.parent() {
+                            if tp.is_dir() {
+                                paths.push(tp.to_path_buf());
+                            }
                         }
                     }
                 }
@@ -862,6 +875,7 @@ impl EventStore {
                 // Never project to sibling Harnesses mid-turn while ANY active write lock is held
                 // on this session (prevents clobbering paired orchestrators like T3 Code mid-run
                 // and eliminates redundant per-chunk writes — siblings project cleanly on release).
+                // Also NEVER write to `read_only_source` bindings (e.g. T3 embedded `antigravity-acp`).
                 if eager_sync_siblings && active_lease.is_none() {
                     let ws = self
                         .session_metadata(&binding.session_id)?
@@ -870,6 +884,8 @@ impl EventStore {
                     let siblings = self.list_session_bindings(&binding.session_id)?;
                     for sib in siblings {
                         if sib.harness_id == binding.harness_id
+                            || sib.sync_mode == "read_only_source"
+                            || sib.harness_id == "antigravity-acp"
                             || sib.projected_sequence >= rep.head_sequence
                         {
                             continue;
@@ -943,7 +959,10 @@ impl EventStore {
                          FROM session_events
                          GROUP BY session_id
                      ) h ON h.session_id = b.session_id
-                     WHERE h.head_seq > 0 AND b.projected_sequence < h.head_seq
+                     WHERE h.head_seq > 0
+                       AND b.projected_sequence < h.head_seq
+                       AND b.sync_mode != 'read_only_source'
+                       AND b.harness_id != 'antigravity-acp'
                      ORDER BY b.updated_at_ms DESC",
                 )?;
                 let rows = stmt.query_map([], |r| {
@@ -971,6 +990,9 @@ impl EventStore {
                 out
             };
             for (sib, head_seq) in lagging {
+                if sib.sync_mode == "read_only_source" || sib.harness_id == "antigravity-acp" {
+                    continue;
+                }
                 // Wait until ANY active write lock on this session releases before projecting
                 // to siblings so in-flight turns & paired orchestrators are never disrupted mid-run!
                 let active_lease = {

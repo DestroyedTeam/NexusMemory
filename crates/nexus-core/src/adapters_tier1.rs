@@ -299,7 +299,16 @@ fn enrich_antigravity_meta_payload(
                             }
                             if let Some(uris) = ws_uris {
                                 if let Some(ws) = decode_antigravity_workspace_uri(&uris) {
-                                    p.insert("cwd".into(), Value::String(ws));
+                                    let resolved_ws =
+                                        crate::adapters::resolve_git_worktree_main_root(&ws);
+                                    p.insert(
+                                        "cwd".into(),
+                                        Value::String(if resolved_ws.is_empty() {
+                                            ws
+                                        } else {
+                                            resolved_ws
+                                        }),
+                                    );
                                 }
                             }
                             if let Some(pid) = proj_id
@@ -2313,10 +2322,13 @@ impl EventStore {
     /// Native incremental ingestion from an Antigravity `conversations/<uuid>.db` SQLite WAL store.
     /// Reads protobuf-encoded `steps` (`step_type = 14` UserInput, `step_type = 15` PlannerResponse),
     /// enriched with title/workspace/project metadata from `conversation_summaries.db`.
+    /// When `harness_id == "antigravity-acp"`, binds strictly with `sync_mode = "read_only_source"`
+    /// so Nexus Memory NEVER writes back into `~/.t3/userdata/providers/antigravity/`.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_antigravity_conv_db(
         &mut self,
         session_id: &str,
+        harness_id: &str,
         native_conv_id: &str,
         conv_db_path: &Path,
         lease_id: Option<&str>,
@@ -2329,14 +2341,19 @@ impl EventStore {
                 "Antigravity conversation DB missing: {locator}"
             )));
         }
-        let binding = match self.get_binding(session_id, "antigravity")? {
+        let sync_mode = if harness_id == "antigravity-acp" {
+            "read_only_source"
+        } else {
+            "cow_mirror"
+        };
+        let binding = match self.get_binding(session_id, harness_id)? {
             Some(b) => b,
             None => self.bind_harness_session(
                 session_id,
-                "antigravity",
+                harness_id,
                 native_conv_id,
                 &locator,
-                "cow_mirror",
+                sync_mode,
                 now_ms,
             )?,
         };
@@ -2360,7 +2377,7 @@ impl EventStore {
         let mut drafts = Vec::new();
         if after_idx < 0 {
             let mut meta_p = BTreeMap::new();
-            meta_p.insert("source_harness".into(), Value::String("antigravity".into()));
+            meta_p.insert("source_harness".into(), Value::String(harness_id.into()));
             if let Some(ag_root) = conv_db_path.parent().and_then(|p| p.parent()) {
                 let fake_brain_dir = ag_root.join("brain").join(native_conv_id);
                 enrich_antigravity_meta_payload(&fake_brain_dir, native_conv_id, &mut meta_p);
@@ -2369,7 +2386,7 @@ impl EventStore {
                 drafts.push(EventDraft {
                     event_id: format!("agdb-{session_id}-meta"),
                     session_id: session_id.into(),
-                    actor_id: "ingest:antigravity".into(),
+                    actor_id: format!("ingest:{harness_id}"),
                     fencing_token: "1".into(),
                     event_type: "session.created".into(),
                     recorded_at: epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc()),
@@ -2381,12 +2398,12 @@ impl EventStore {
             let mut p = BTreeMap::new();
             p.insert("role".into(), Value::String(t.role.clone()));
             p.insert("text".into(), Value::String(t.text));
-            p.insert("source_harness".into(), Value::String("antigravity".into()));
+            p.insert("source_harness".into(), Value::String(harness_id.into()));
             let tag = if t.role == "user" { "u" } else { "a" };
             drafts.push(EventDraft {
                 event_id: format!("agdb-{session_id}-{tag}-{}", t.step_idx),
                 session_id: session_id.into(),
-                actor_id: "ingest:antigravity".into(),
+                actor_id: format!("ingest:{harness_id}"),
                 fencing_token: "1".into(),
                 event_type: "message.appended".into(),
                 recorded_at: epoch_ms_to_rfc3339(t.timestamp_ms)
@@ -2398,7 +2415,7 @@ impl EventStore {
             let head_seq = self.session_head_sequence(session_id)?;
             return Ok(IngestReport {
                 session_id: session_id.into(),
-                harness_id: "antigravity".into(),
+                harness_id: harness_id.into(),
                 native_locator: locator,
                 events_appended: 0,
                 new_byte_offset: new_cursor,
@@ -2408,7 +2425,7 @@ impl EventStore {
         }
         self.commit_ingested_drafts(
             session_id,
-            "antigravity",
+            harness_id,
             native_conv_id,
             &locator,
             new_cursor,
@@ -4352,8 +4369,32 @@ impl EventStore {
             (target_path.to_path_buf(), idxs)
         };
 
-        let mut rep =
-            self.project_to_claude_code(session_id, clean_sid, &transcript_path, &ws, now_ms)?;
+        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
+        // Never overwrite an already up-to-date native `claude-code` transcript `.jsonl` when
+        // projecting the `claude-desktop` sibling — Claude Desktop only needs its lightweight
+        // `local_<sid>.json` index pointing at the lossless native `.jsonl`!
+        let cc_already_current = self
+            .get_binding(session_id, "claude-code")?
+            .map(|b| {
+                b.projected_sequence >= head_seq
+                    && Path::new(&b.native_locator) == transcript_path
+                    && transcript_path.is_file()
+            })
+            .unwrap_or(false);
+        let mut rep = if cc_already_current {
+            let existing_bytes = fs::read(&transcript_path)?;
+            ProjectionReport {
+                session_id: session_id.into(),
+                target_harness: harness_id.into(),
+                native_locator: transcript_path.to_string_lossy().into_owned(),
+                projected_sequence: head_seq,
+                written_bytes: existing_bytes.len(),
+                content_sha256: sha256_hex(&existing_bytes),
+                merged_consecutive_turns: 0,
+            }
+        } else {
+            self.project_to_claude_code(session_id, clean_sid, &transcript_path, &ws, now_ms)?
+        };
 
         let real_ws = fs::canonicalize(&ws)
             .map(|p| p.to_string_lossy().into_owned())

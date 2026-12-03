@@ -381,6 +381,38 @@ pub struct AntigravityDecodedTurn {
     pub timestamp_ms: i64,
 }
 
+fn clean_antigravity_user_text(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip T3 Code ACP system-instruction wrapper and unwrap `<user_request>...</user_request>`
+    // so synced titles and message bubbles stay human-readable instead of XML boilerplate!
+    while let Some(start) = s.find("<t3_code_instructions>") {
+        if let Some(end_rel) = s[start..].find("</t3_code_instructions>") {
+            let after = start + end_rel + "</t3_code_instructions>".len();
+            s.replace_range(start..after, "");
+        } else {
+            break;
+        }
+    }
+    while let Some(start) = s.find("<system-reminder") {
+        if let Some(end_rel) = s[start..].find("</system-reminder>") {
+            let after = start + end_rel + "</system-reminder>".len();
+            s.replace_range(start..after, "");
+        } else {
+            break;
+        }
+    }
+    let trimmed = s.trim();
+    if let Some(u_start) = trimmed.find("<user_request>") {
+        let body_start = u_start + "<user_request>".len();
+        if let Some(u_end_rel) = trimmed[body_start..].find("</user_request>") {
+            return trimmed[body_start..body_start + u_end_rel]
+                .trim()
+                .to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Read user (`step_type = 14`) and planner response (`step_type = 15`) turns from a real
 /// Antigravity `conversations/<uuid>.db` SQLite store.
 pub fn read_antigravity_conv_db_turns(
@@ -451,7 +483,7 @@ pub fn read_antigravity_conv_db_turns(
                             .and_then(|f| pb_first_str(&f, 1))
                     });
                     if let Some(txt) = raw_text {
-                        let cleaned = txt.trim().to_string();
+                        let cleaned = clean_antigravity_user_text(&txt);
                         if !cleaned.is_empty() {
                             turns.push(AntigravityDecodedTurn {
                                 step_idx: idx,

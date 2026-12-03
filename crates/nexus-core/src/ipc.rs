@@ -698,6 +698,18 @@ pub fn dispatch_ipc_request(
                 }
                 let head_seq = store.session_head_sequence(&canonical_id)?;
                 let binding = store.get_binding(&canonical_id, &harness_id)?;
+                if binding
+                    .as_ref()
+                    .map(|b| b.sync_mode == "read_only_source" || b.harness_id == "antigravity-acp")
+                    .unwrap_or(false)
+                {
+                    let proj_seq = binding.as_ref().map(|b| b.projected_sequence).unwrap_or(0);
+                    return Ok(IpcResponse::SyncedStatus {
+                        canonical_session_id: canonical_id,
+                        updated: false,
+                        projected_sequence: proj_seq,
+                    });
+                }
                 let proj_seq = binding.as_ref().map(|b| b.projected_sequence).unwrap_or(0);
                 if head_seq > proj_seq {
                     let locator = transcript_path
@@ -706,12 +718,16 @@ pub fn dispatch_ipc_request(
                         if !loc.is_empty() {
                             let raw_loc = loc.split('#').next().unwrap_or(&loc);
                             let ws = cwd.unwrap_or_else(|| ".".into());
+                            let extra_home = crate::mesh_sync::infer_extra_home_from_locator(
+                                &harness_id,
+                                raw_loc,
+                            );
                             if let Ok(rep) = store.project_harness_session(
                                 &canonical_id,
                                 &harness_id,
                                 &native_session_id,
                                 Path::new(raw_loc),
-                                None,
+                                extra_home.as_deref(),
                                 &ws,
                                 now_ms,
                             ) {

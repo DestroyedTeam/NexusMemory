@@ -7,10 +7,11 @@
 //! with ZERO manual `nexus bind` calls and ZERO echo loops!
 
 use crate::adapters::{
-    canonicalize_workspace_cwd, deterministic_uuid_v4, is_valid_uuid, sha256_hex,
+    canonicalize_workspace_cwd, deterministic_uuid_v4, is_valid_uuid,
+    resolve_git_worktree_main_root, sha256_hex,
 };
 use crate::coordinator::ProcessLivenessProbe;
-use crate::resources::sanitize_single_segment;
+use crate::resources::{sanitize_single_segment, t3_embedded_antigravity_profile_dirs};
 use crate::store::{EventStore, StoreError};
 use crate::time_util::{epoch_ms_to_rfc3339, now_epoch_ms};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -241,6 +242,41 @@ pub fn derive_sibling_target_paths(
             } else {
                 deterministic_uuid_v4(&format!("codex:{native_session_id}"))
             };
+            // Reuse an existing Codex rollout path on disk / in `state_5.sqlite` instead of
+            // creating duplicate `rollout-<now>-<uuid>.jsonl` files!
+            let state5 = codex_home.join("state_5.sqlite");
+            if state5.is_file() {
+                if let Ok(ro) = Connection::open_with_flags(
+                    &state5,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+                    if let Ok(Some(rp)) = ro
+                        .query_row(
+                            "SELECT rollout_path FROM threads WHERE id = ?1",
+                            [&uuid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                    {
+                        let p = PathBuf::from(&rp);
+                        if rp.ends_with(".jsonl") && p.starts_with(codex_home.join("sessions")) {
+                            return Some((p, Some(codex_home)));
+                        }
+                    }
+                }
+            }
+            let suffix = format!("-{uuid}.jsonl");
+            let mut existing = Vec::new();
+            collect_files_with_ext(&codex_home.join("sessions"), "jsonl", &mut existing);
+            if let Some(found_rp) = existing.into_iter().rev().find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(&suffix))
+                    .unwrap_or(false)
+            }) {
+                return Some((found_rp, Some(codex_home)));
+            }
             let iso = epoch_ms_to_rfc3339(now_epoch_ms())
                 .unwrap_or_else(|_| "2026-12-01T00:00:00Z".into());
             let (yyyy, mm, dd, hhmmss) = if iso.len() >= 19 {
@@ -875,6 +911,57 @@ pub(crate) fn discover_harness_sessions(
                                 native_session_id: name.to_string(),
                                 native_locator: dir,
                             });
+                        }
+                    }
+                }
+            }
+
+            // Also discover active T3 Code embedded Antigravity ACP sessions as a STRICT
+            // READ-ONLY ingest source (`harness_id = "antigravity-acp"`): Nexus Memory reads
+            // their `conversations/<uuid>.db` WAL concurrently with `SQLITE_OPEN_READ_ONLY`
+            // and projects ONE-WAY to the 5 standalone harnesses without EVER writing into
+            // `~/.t3/userdata/`!
+            for prof in t3_embedded_antigravity_profile_dirs(home_root) {
+                let acp_root = prof.join("antigravity-acp");
+                let acp_summaries = acp_root.join("conversation_summaries.db");
+                let acp_convs = acp_root.join("conversations");
+                if !acp_summaries.is_file() || !acp_convs.is_dir() {
+                    continue;
+                }
+                if let Ok(ro) = Connection::open_with_flags(
+                    &acp_summaries,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                    let sql = "SELECT conversation_id, COALESCE(workspace_uris, '')
+                               FROM conversation_summaries
+                               WHERE raw_summary IS NOT NULL
+                                 AND COALESCE(parent_conversation_id, '') = ''
+                                 AND conversation_id NOT LIKE 'mesh-%'
+                                 AND COALESCE(killed, 0) = 0
+                               ORDER BY last_modified_time DESC";
+                    if let Ok(mut stmt) = ro.prepare(sql) {
+                        if let Ok(rows) = stmt
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        {
+                            for (cid, ws_uris) in rows.flatten() {
+                                if cid.trim().is_empty()
+                                    || is_ephemeral_workspace_for_home(
+                                        ws_uris.trim_matches(|c| c == '[' || c == ']' || c == '"'),
+                                        home_root,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let conv_db = acp_convs.join(format!("{cid}.db"));
+                                if conv_db.is_file() {
+                                    found.push(DiscoveredNativeSession {
+                                        harness_id: "antigravity-acp".into(),
+                                        native_session_id: cid,
+                                        native_locator: conv_db,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1557,9 +1644,14 @@ impl EventStore {
             .or_else(|| mesh.project_root.clone())
             .unwrap_or_else(|| mesh.home_root.clone());
         let ws_cwd = {
-            let c = canonicalize_workspace_cwd(&raw_ws_cwd);
+            let c = resolve_git_worktree_main_root(&raw_ws_cwd);
             if c.is_empty() {
-                raw_ws_cwd
+                let fb = canonicalize_workspace_cwd(&raw_ws_cwd);
+                if fb.is_empty() {
+                    raw_ws_cwd
+                } else {
+                    fb
+                }
             } else {
                 c
             }
@@ -1574,6 +1666,11 @@ impl EventStore {
             .as_ref()
             .and_then(|m| m.project_id.as_deref())
             .is_none()
+            || meta
+                .as_ref()
+                .and_then(|m| m.workspace_cwd.as_deref())
+                .map(|w| w != ws_cwd)
+                .unwrap_or(false)
         {
             let proj_title = Path::new(&ws_cwd)
                 .file_name()
@@ -1606,10 +1703,13 @@ impl EventStore {
         });
 
         for sibling_h in ordered_siblings {
-            if sibling_h == source_harness {
+            if sibling_h == source_harness || sibling_h == "antigravity-acp" {
                 continue;
             }
-            if self.get_binding(canon_sid, sibling_h)?.is_some() {
+            if let Some(existing_b) = self.get_binding(canon_sid, sibling_h)? {
+                if existing_b.sync_mode == "read_only_source" || existing_b.projected_sequence > 0 {
+                    continue;
+                }
                 continue;
             }
             let (sib_native_id, sib_path, extra_home) = if matches!(
@@ -1869,7 +1969,8 @@ impl EventStore {
                     continue;
                 }
 
-                // Unify `claude-code` <-> `claude-desktop` when they share the SAME `cliSessionId`!
+                // Unify `claude-code` <-> `claude-desktop` and `antigravity-acp` <-> `antigravity`
+                // when they share the SAME native UUID!
                 let linked_existing_canon: Option<String> = if matches!(
                     item.harness_id.as_str(),
                     "claude-desktop" | "claude-desktop-3p-code"
@@ -1877,6 +1978,17 @@ impl EventStore {
                     self.lookup_bound_canonical_session_id("claude-code", &item.native_session_id)
                         .ok()
                         .flatten()
+                } else if item.harness_id == "antigravity-acp" {
+                    self.lookup_bound_canonical_session_id("antigravity", &item.native_session_id)
+                        .ok()
+                        .flatten()
+                } else if item.harness_id == "antigravity" {
+                    self.lookup_bound_canonical_session_id(
+                        "antigravity-acp",
+                        &item.native_session_id,
+                    )
+                    .ok()
+                    .flatten()
                 } else if item.harness_id == "claude-code" {
                     self.lookup_bound_canonical_session_id(
                         "claude-desktop",
@@ -1935,12 +2047,17 @@ impl EventStore {
                         .get_binding(&existing_canon, &item.harness_id)?
                         .is_none()
                     {
+                        let bind_mode = if item.harness_id == "antigravity-acp" {
+                            "read_only_source"
+                        } else {
+                            "cow_mirror"
+                        };
                         let _ = self.bind_harness_session(
                             &existing_canon,
                             &item.harness_id,
                             &item.native_session_id,
                             &loc_str,
-                            "cow_mirror",
+                            bind_mode,
                             now_ms,
                         );
                         let _ = self.ingest_jsonl_delta(
@@ -2116,7 +2233,7 @@ fn discovered_item_mtime_ms(
     t3_updated_ms: &std::collections::HashMap<String, i64>,
 ) -> i64 {
     match item.harness_id.as_str() {
-        "antigravity" => {
+        "antigravity" | "antigravity-acp" => {
             if item.native_locator.extension().and_then(|e| e.to_str()) == Some("db") {
                 let db_m = path_mtime_ms(&item.native_locator);
                 let wal_name = format!(

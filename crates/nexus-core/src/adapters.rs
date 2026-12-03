@@ -322,6 +322,50 @@ pub fn canonicalize_workspace_cwd(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+/// If `cwd` is a T3 Code managed git worktree (e.g. `~/.t3/worktrees/<Repo>/<branch>`),
+/// resolve its `.git` pointer (`gitdir: <main_repo>/.git/worktrees/<name>`) back to `<main_repo>`
+/// so projected sessions land inside the user's real existing project in Codex / Claude / Antigravity
+/// instead of spawning spurious `t3-<hash>` projects!
+pub fn resolve_git_worktree_main_root(cwd: &str) -> String {
+    let canon = canonicalize_workspace_cwd(cwd);
+    if canon.is_empty() {
+        return canon;
+    }
+    let is_t3_worktree = canon.contains("/.t3/worktrees/") || canon.contains("\\.t3\\worktrees\\");
+    if !is_t3_worktree {
+        return canon;
+    }
+    let dot_git = Path::new(&canon).join(".git");
+    if dot_git.is_file() {
+        if let Ok(raw) = fs::read_to_string(&dot_git) {
+            for line in raw.lines() {
+                if let Some(rest) = line.trim().strip_prefix("gitdir:") {
+                    let gitdir = rest.trim();
+                    let gp = Path::new(gitdir);
+                    // Typical layout: `<main_repo>/.git/worktrees/<wt_name>`
+                    if let Some(wt_dir) = gp.parent() {
+                        if wt_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
+                            if let Some(dot_git_dir) = wt_dir.parent() {
+                                if dot_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+                                {
+                                    if let Some(main_repo) = dot_git_dir.parent() {
+                                        if main_repo.is_dir() {
+                                            return canonicalize_workspace_cwd(
+                                                &main_repo.to_string_lossy(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    canon
+}
+
 /// Check whether `s` is a valid hyphenated 36-character UUID (`8-4-4-4-12` hex).
 pub fn is_valid_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -762,9 +806,12 @@ impl EventStore {
                     probe,
                 );
             }
-            "antigravity" if path.extension().and_then(|e| e.to_str()) == Some("db") => {
+            "antigravity" | "antigravity-acp"
+                if path.extension().and_then(|e| e.to_str()) == Some("db") =>
+            {
                 return self.ingest_antigravity_conv_db(
                     session_id,
+                    harness_id,
                     native_session_id,
                     path,
                     lease_id,
@@ -978,6 +1025,9 @@ impl EventStore {
             "antigravity" => {
                 self.project_to_antigravity(session_id, native_session_id, target_path, cwd, now_ms)
             }
+            "antigravity-acp" => Err(StoreError::State(
+                "antigravity-acp is a strict read-only ingest source; never write into ~/.t3/userdata/".into(),
+            )),
             "pi" => self.project_to_pi(session_id, native_session_id, target_path, cwd, now_ms),
             "gemini-cli" | "gemini" => self.project_to_gemini_cli(
                 session_id,
