@@ -1,6 +1,6 @@
 # Winget manifest template for Nexus Memory v2 (populate InstallerSha256 from SHA256SUMS.txt on tag release)
 PackageIdentifier: DestroyedTeam.NexusMemory
-PackageVersion: 1.1.0
+PackageVersion: 1.2.0
 PackageLocale: en-US
 Publisher: DestroyedTeam
 PublisherUrl: https://github.com/DestroyedTeam/NexusMemory
@@ -12,7 +12,7 @@ ManifestVersion: 1.6.0
 Installers:
   - Architecture: x64
     InstallerType: wix
-    InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v1.1.0/NexusMemory-Windows-x64.msi
+    InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v1.2.0/NexusMemory-Windows-x64.msi
     InstallerSha256: REPLACE_WITH_RELEASE_MSI_SHA256
     Scope: user
     Commands:
