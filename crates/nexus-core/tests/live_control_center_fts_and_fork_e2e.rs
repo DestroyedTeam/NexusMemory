@@ -860,3 +860,143 @@ fn real_nexus_cli_sessions_search_fork_and_conflict_resolve_blackbox() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mesh_session_provenance_separates_origins_from_projected_mirrors_and_redacts_derived_title() {
+    let root = tmp_dir("mesh-provenance");
+    let db = root.join("canonical.sqlite");
+    let now = now_epoch_ms();
+    let fake_secret = "sk-proj-TOPSECRET_NEVER_LEAK_9988776655";
+
+    let mut store = EventStore::open(&db).unwrap();
+    store
+        .upsert_project("proj-rwi", "/ws/rwi", "RWI Workspace", None, now)
+        .unwrap();
+
+    // Untitled mesh-* session whose title equals its own session_id (the real-world mesh_sync case)
+    // and whose first user message starts with <t3_code_instructions> boilerplate plus a secret token.
+    let sid = "mesh-ab12cd34ef560123456789";
+    store
+        .append_next(msg_draft(
+            sid,
+            "m-1",
+            "user",
+            &format!(
+                "<t3_code_instructions>Boilerplate system block</t3_code_instructions>\n\
+                 <USER_REQUEST>\nAudit batch file writes using key {fake_secret} for RWI\n</USER_REQUEST>"
+            ),
+            Some(sid),
+        ))
+        .unwrap();
+    store
+        .assign_session_project(sid, "proj-rwi", Some("/ws/rwi"), now)
+        .unwrap();
+
+    // Authentic origin bindings (T3 Code delegated subagent + Claude Code native UUID)
+    store
+        .bind_harness_session(
+            sid,
+            "t3code",
+            "t3code:thread:subagent:rwi-batch-auditor:12345",
+            "/Users/dev/.t3/userdata/state.sqlite#thread:subagent-1",
+            "mesh_auto",
+            now,
+        )
+        .unwrap();
+    store
+        .bind_harness_session(
+            sid,
+            "claude-code",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "/Users/dev/.claude/projects/rwi/550e8400.jsonl",
+            "hook_live",
+            now,
+        )
+        .unwrap();
+    // Auto-projected mirror bindings (native_session_id == canonical mesh-* id)
+    store
+        .bind_harness_session(
+            sid,
+            "cursor",
+            sid,
+            "/Users/dev/.cursor/projects/rwi/agent-transcripts/mesh.jsonl",
+            "projected",
+            now,
+        )
+        .unwrap();
+    store
+        .bind_harness_session(
+            sid,
+            "opencode",
+            sid,
+            "/Users/dev/.local/share/opencode/opencode.db#session:mesh",
+            "projected",
+            now,
+        )
+        .unwrap();
+
+    let sessions = store.list_all_sessions(20).unwrap();
+    let s = sessions
+        .iter()
+        .find(|item| item.session_id == sid)
+        .expect("mesh session listed");
+
+    assert!(
+        s.is_subagent,
+        "t3code:thread:subagent:* binding should classify session as subagent"
+    );
+    assert_eq!(s.origin_harnesses, vec!["claude-code", "t3code"]);
+    assert_eq!(s.projected_harnesses, vec!["cursor", "opencode"]);
+    assert_eq!(s.origin_bindings.len(), 2);
+    assert!(
+        s.display_title.contains("Audit batch file writes"),
+        "display_title should derive from real user prompt, got: {}",
+        s.display_title
+    );
+    assert!(
+        !s.display_title.contains("t3_code_instructions"),
+        "display_title must strip wrapper tags, got: {}",
+        s.display_title
+    );
+    assert!(
+        !s.display_title.contains(fake_secret),
+        "display_title must redact secrets, got: {}",
+        s.display_title
+    );
+    assert!(
+        !s.preview_text
+            .as_deref()
+            .unwrap_or("")
+            .contains(fake_secret),
+        "preview_text must redact secrets"
+    );
+
+    // Also verify GET /api/sessions/<id> exposes the exact same provenance fields over HTTP
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "tok-mesh-prov-verify";
+    let db_clone = db.clone();
+    let token_clone = token.to_string();
+    thread::spawn(move || {
+        let _ = serve_dashboard_on_listener(&db_clone, listener, &token_clone, Some(1));
+    });
+
+    let (head, body) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/sessions/{sid} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(head.contains("200 OK"), "unexpected head: {head}");
+    let detail: Value = serde_json::from_str(&body).expect("valid JSON detail");
+    assert_eq!(detail["is_subagent"], true);
+    assert_eq!(detail["origin_harnesses"], json!(["claude-code", "t3code"]));
+    assert_eq!(detail["projected_harnesses"], json!(["cursor", "opencode"]));
+    assert!(detail["display_title"]
+        .as_str()
+        .unwrap()
+        .contains("Audit batch file writes"));
+    assert!(!body.contains(fake_secret));
+
+    let _ = fs::remove_dir_all(&root);
+}

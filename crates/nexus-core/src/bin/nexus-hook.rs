@@ -113,7 +113,7 @@ fn main() -> ExitCode {
     let actor_id = format!("harness:{harness_id}:pid:{owner_pid}");
 
     // Resolve canonical session_id if bound in Nexus Memory (falls back to native_session_id)
-    let canonical_session_id = match send_ipc_unix(
+    let (canonical_session_id, already_bound) = match send_ipc_unix(
         &sock,
         &IpcRequest::ResolveSession {
             harness_id: harness_id.clone(),
@@ -122,9 +122,13 @@ fn main() -> ExitCode {
     ) {
         Ok(IpcResponse::SessionResolved {
             canonical_session_id,
+            head_sequence,
             ..
-        }) => canonical_session_id,
-        Ok(_) => native_session_id.clone(),
+        }) => {
+            let bound = head_sequence > 0 || canonical_session_id != native_session_id;
+            (canonical_session_id, bound)
+        }
+        Ok(_) => (native_session_id.clone(), false),
         Err(err) => {
             // If daemon is unreachable, log non-blocking warning (Exit 1 != Exit 2 in Claude Code)
             eprintln!(
@@ -164,35 +168,38 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "UserPromptSubmit" | "PreToolUse" => {
-            // Runtime Workspace Root Guard: warn (or block under NEXUS_STRICT_WORKSPACE_GUARD=1)
-            // if a bound session is resumed from a mismatched repository working directory!
-            if let Some(ref incoming_cwd) = cwd {
-                if !incoming_cwd.trim().is_empty() {
-                    if let Ok(IpcResponse::WorkspaceGuardChecked { result }) = send_ipc_unix(
-                        &sock,
-                        &IpcRequest::CheckWorkspaceGuard {
-                            session_id: canonical_session_id.clone(),
-                            cwd: incoming_cwd.clone(),
-                        },
-                    ) {
-                        if !result.allowed {
-                            let reason = result
-                                .reason
-                                .unwrap_or_else(|| "workspace root mismatch".into());
-                            let strict = std::env::var("NEXUS_STRICT_WORKSPACE_GUARD")
-                                .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-                                .unwrap_or(false);
-                            let msg =
-                                format!("[Nexus Memory] WORKSPACE GUARD ({hook_event}): {reason}");
-                            eprintln!("{msg}");
-                            if strict {
-                                if matches!(harness_id.as_str(), "gemini-cli" | "gemini") {
-                                    println!(
-                                        "{}",
-                                        serde_json::json!({"decision": "deny", "reason": msg})
-                                    );
+            // Runtime Workspace Root Guard runs on turn submit (`UserPromptSubmit`); skip redundant
+            // per-tool workspace IPC round-trips on `PreToolUse` so multi-file edits stay fast.
+            if normalized_event == "UserPromptSubmit" {
+                if let Some(ref incoming_cwd) = cwd {
+                    if !incoming_cwd.trim().is_empty() {
+                        if let Ok(IpcResponse::WorkspaceGuardChecked { result }) = send_ipc_unix(
+                            &sock,
+                            &IpcRequest::CheckWorkspaceGuard {
+                                session_id: canonical_session_id.clone(),
+                                cwd: incoming_cwd.clone(),
+                            },
+                        ) {
+                            if !result.allowed {
+                                let reason = result
+                                    .reason
+                                    .unwrap_or_else(|| "workspace root mismatch".into());
+                                let strict = std::env::var("NEXUS_STRICT_WORKSPACE_GUARD")
+                                    .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                                    .unwrap_or(false);
+                                let msg = format!(
+                                    "[Nexus Memory] WORKSPACE GUARD ({hook_event}): {reason}"
+                                );
+                                eprintln!("{msg}");
+                                if strict {
+                                    if matches!(harness_id.as_str(), "gemini-cli" | "gemini") {
+                                        println!(
+                                            "{}",
+                                            serde_json::json!({"decision": "deny", "reason": msg})
+                                        );
+                                    }
+                                    return ExitCode::from(2);
                                 }
-                                return ExitCode::from(2);
                             }
                         }
                     }
@@ -213,18 +220,20 @@ fn main() -> ExitCode {
                 Ok(IpcResponse::AcquireResult {
                     outcome: AcquireOutcome::Granted { lease, .. },
                 }) => {
-                    // Auto-register transcript path binding on first lock grant if provided
-                    if let Some(tp) = transcript_path {
-                        if !tp.is_empty() {
-                            let _ = send_ipc_unix(
-                                &sock,
-                                &IpcRequest::BindHarnessSession {
-                                    session_id: lease.session_id.clone(),
-                                    harness_id: harness_id.clone(),
-                                    native_session_id,
-                                    native_locator: tp,
-                                },
-                            );
+                    // Auto-register transcript path binding on `UserPromptSubmit` or first unbound `PreToolUse`
+                    if normalized_event == "UserPromptSubmit" || !already_bound {
+                        if let Some(tp) = transcript_path {
+                            if !tp.is_empty() {
+                                let _ = send_ipc_unix(
+                                    &sock,
+                                    &IpcRequest::BindHarnessSession {
+                                        session_id: lease.session_id.clone(),
+                                        harness_id: harness_id.clone(),
+                                        native_session_id,
+                                        native_locator: tp,
+                                    },
+                                );
+                            }
                         }
                     }
                     // Warm-process live hot-sync: if this exact persistent process (e.g. warm

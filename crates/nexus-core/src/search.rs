@@ -13,6 +13,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOriginBinding {
+    pub harness_id: String,
+    pub native_session_id: String,
+    pub native_locator: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub session_id: String,
     pub project_id: Option<String>,
@@ -28,6 +35,18 @@ pub struct SessionSummary {
     pub harnesses: Vec<String>,
     pub sections: Vec<(String, String)>,
     pub is_locked: bool,
+    #[serde(default)]
+    pub display_title: String,
+    #[serde(default)]
+    pub origin_harnesses: Vec<String>,
+    #[serde(default)]
+    pub projected_harnesses: Vec<String>,
+    #[serde(default)]
+    pub origin_bindings: Vec<SessionOriginBinding>,
+    #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(default)]
+    pub preview_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,8 +130,193 @@ fn escape_like_pattern(raw: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Returns `true` if a binding on an auto-discovered `mesh-*` session is a projected mirror
+/// created by `mesh_sync` rather than an authentic origin harness session.
+pub(crate) fn is_projected_mesh_binding(session_id: &str, native_session_id: &str) -> bool {
+    session_id.starts_with("mesh-")
+        && (native_session_id == session_id || native_session_id.starts_with("mesh-"))
+}
+
+fn strip_tag_block(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut current = input.to_string();
+    while let Some(start) = current.find(open_tag) {
+        if let Some(rel_end) = current[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            current.replace_range(start..end, " ");
+        } else {
+            current.truncate(start);
+            break;
+        }
+    }
+    current
+}
+
+fn clean_human_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut s = raw.to_string();
+    for (open, close) in [
+        ("<t3_code_instructions>", "</t3_code_instructions>"),
+        ("<runtime_info>", "</runtime_info>"),
+        ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        ("<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>"),
+        ("<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"),
+    ] {
+        s = strip_tag_block(&s, open, close);
+    }
+    for tag in [
+        "<USER_REQUEST>",
+        "</USER_REQUEST>",
+        "<user_request>",
+        "</user_request>",
+    ] {
+        s = s.replace(tag, " ");
+    }
+    let (redacted, _) = redact_text(&s);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = collapsed.chars().count();
+    if char_count <= max_chars {
+        collapsed
+    } else {
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{}…", truncated.trim_end())
+    }
+}
+
+fn extract_delegated_slug(native_id: &str) -> Option<String> {
+    if !(native_id.contains("subagent") || native_id.contains("delegated-task")) {
+        return None;
+    }
+    let tail = native_id
+        .rsplit([':', '/'])
+        .next()
+        .unwrap_or("")
+        .replace("%3A", ":")
+        .trim()
+        .to_string();
+    if tail.is_empty() || tail.len() < 3 {
+        return None;
+    }
+    Some(tail)
+}
+
+pub(crate) struct SessionProvenance {
+    pub(crate) display_title: String,
+    pub(crate) harnesses: Vec<String>,
+    pub(crate) origin_harnesses: Vec<String>,
+    pub(crate) projected_harnesses: Vec<String>,
+    pub(crate) origin_bindings: Vec<SessionOriginBinding>,
+    pub(crate) is_subagent: bool,
+    pub(crate) preview_text: Option<String>,
+}
+
+pub(crate) fn derive_session_provenance(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    raw_title: &str,
+    relation_kind: Option<&str>,
+) -> SessionProvenance {
+    let mut harnesses = Vec::new();
+    let mut origin_harnesses = Vec::new();
+    let mut projected_harnesses = Vec::new();
+    let mut origin_bindings = Vec::new();
+    let mut is_subagent = matches!(relation_kind, Some("subagent"));
+    let mut delegated_slug: Option<String> = None;
+
+    if let Ok(mut hstmt) = conn.prepare(
+        "SELECT harness_id, native_session_id, native_locator
+         FROM harness_session_bindings
+         WHERE session_id = ?1
+         ORDER BY harness_id ASC",
+    ) {
+        if let Ok(rows) = hstmt.query_map([session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (hid, nid, loc) in rows.filter_map(Result::ok) {
+                harnesses.push(hid.clone());
+                if nid.contains("subagent") || nid.contains("delegated-task") {
+                    is_subagent = true;
+                    if delegated_slug.is_none() {
+                        delegated_slug = extract_delegated_slug(&nid);
+                    }
+                }
+                if is_projected_mesh_binding(session_id, &nid) {
+                    projected_harnesses.push(hid);
+                } else {
+                    origin_harnesses.push(hid.clone());
+                    origin_bindings.push(SessionOriginBinding {
+                        harness_id: hid,
+                        native_session_id: nid,
+                        native_locator: loc,
+                    });
+                }
+            }
+        }
+    }
+
+    // Extract a clean redacted first-turn user excerpt so untitled `mesh-*` sessions become readable.
+    let mut preview_text: Option<String> = None;
+    if let Ok(mut estmt) = conn.prepare(
+        "SELECT event_json FROM session_events WHERE session_id = ?1 ORDER BY sequence ASC LIMIT 8",
+    ) {
+        if let Ok(rows) = estmt.query_map([session_id], |r| r.get::<_, String>(0)) {
+            let mut fallback_excerpt: Option<String> = None;
+            for ej in rows.filter_map(Result::ok) {
+                if let Ok(ev) = serde_json::from_str::<SessionEvent>(&ej) {
+                    let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
+                    let text = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    let cleaned = clean_human_excerpt(text, 96);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if role == "user" {
+                        preview_text = Some(cleaned);
+                        break;
+                    }
+                    if fallback_excerpt.is_none() {
+                        fallback_excerpt = Some(cleaned);
+                    }
+                }
+            }
+            if preview_text.is_none() {
+                preview_text = fallback_excerpt;
+            }
+        }
+    }
+
+    let trimmed_title = raw_title.trim();
+    let title_is_opaque = trimmed_title.is_empty()
+        || trimmed_title == session_id
+        || trimmed_title.starts_with("mesh-");
+    let display_title = if !title_is_opaque {
+        clean_human_excerpt(trimmed_title, 88)
+    } else if let Some(ref ex) = preview_text {
+        clean_human_excerpt(ex, 72)
+    } else if let Some(slug) = delegated_slug {
+        format!("Subagent: {slug}")
+    } else {
+        session_id.to_string()
+    };
+
+    SessionProvenance {
+        display_title,
+        harnesses,
+        origin_harnesses,
+        projected_harnesses,
+        origin_bindings,
+        is_subagent,
+        preview_text,
+    }
+}
+
 impl EventStore {
-    /// List canonical sessions newest-updated first, enriched with bindings, sections & lock state.
+    /// List canonical sessions newest-updated first, enriched with origin provenance,
+    /// readable display titles, bindings, sections & lock state.
     pub fn list_all_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StoreError> {
         let cap = limit.clamp(1, 500) as i64;
         let locked_ids: HashSet<String> = {
@@ -164,16 +368,7 @@ impl EventStore {
 
         let mut out = Vec::with_capacity(raw_rows.len());
         for (sid, pid, parent, root, rel, title, cwd, head, status, created, updated) in raw_rows {
-            let harnesses: Vec<String> = {
-                let mut hstmt = self.conn.prepare(
-                    "SELECT harness_id FROM harness_session_bindings WHERE session_id = ?1 ORDER BY harness_id ASC",
-                )?;
-                let hs: Vec<String> = hstmt
-                    .query_map([&sid], |r| r.get::<_, String>(0))?
-                    .filter_map(Result::ok)
-                    .collect();
-                hs
-            };
+            let prov = derive_session_provenance(&self.conn, &sid, &title, rel.as_deref());
             let sections = self.list_session_sections(&sid)?;
             out.push(SessionSummary {
                 is_locked: locked_ids.contains(&sid),
@@ -188,8 +383,14 @@ impl EventStore {
                 status,
                 created_at_ms: created,
                 updated_at_ms: updated,
-                harnesses,
+                harnesses: prov.harnesses,
                 sections,
+                display_title: prov.display_title,
+                origin_harnesses: prov.origin_harnesses,
+                projected_harnesses: prov.projected_harnesses,
+                origin_bindings: prov.origin_bindings,
+                is_subagent: prov.is_subagent,
+                preview_text: prov.preview_text,
             });
         }
         Ok(out)
