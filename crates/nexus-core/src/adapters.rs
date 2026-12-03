@@ -322,6 +322,20 @@ pub fn canonicalize_workspace_cwd(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+/// Strip a Windows extended-length verbatim drive prefix (`\\?\C:\...` -> `C:\...`),
+/// while preserving UNC paths (`\\?\UNC\...`) and non-Windows paths unchanged.
+/// Necessary because Windows `\\?\` paths treat `/` literally instead of as a separator,
+/// which breaks parsing Git `.git` `gitdir:` lines that mix `\\?\` with `/`.
+fn strip_windows_verbatim_drive_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    raw
+}
+
 /// If `cwd` is a T3 Code managed git worktree (e.g. `~/.t3/worktrees/<Repo>/<branch>`),
 /// resolve its `.git` pointer (`gitdir: <main_repo>/.git/worktrees/<name>`) back to `<main_repo>`
 /// so projected sessions land inside the user's real existing project in Codex / Claude / Antigravity
@@ -340,8 +354,18 @@ pub fn resolve_git_worktree_main_root(cwd: &str) -> String {
         if let Ok(raw) = fs::read_to_string(&dot_git) {
             for line in raw.lines() {
                 if let Some(rest) = line.trim().strip_prefix("gitdir:") {
-                    let gitdir = rest.trim();
-                    let gp = Path::new(gitdir);
+                    let stripped = strip_windows_verbatim_drive_prefix(rest.trim());
+                    let gitdir_norm = if cfg!(windows) {
+                        stripped.replace('/', "\\")
+                    } else {
+                        stripped.to_string()
+                    };
+                    let gp_raw = Path::new(&gitdir_norm);
+                    let gp = if gp_raw.is_absolute() {
+                        gp_raw.to_path_buf()
+                    } else {
+                        Path::new(strip_windows_verbatim_drive_prefix(&canon)).join(gp_raw)
+                    };
                     // Typical layout: `<main_repo>/.git/worktrees/<wt_name>`
                     if let Some(wt_dir) = gp.parent() {
                         if wt_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
@@ -3197,4 +3221,25 @@ pub fn read_tail_from_offset(path: &Path, offset: u64) -> Result<Vec<u8>, std::i
     let mut buf = Vec::with_capacity((len - pos) as usize);
     f.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod worktree_path_tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_drive_prefix_preserves_unc_and_unix() {
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\runner\MainRepo/.git/worktrees/w1"),
+            r"C:\Users\runner\MainRepo/.git/worktrees/w1"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\repo"),
+            r"\\?\UNC\server\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix("/Users/dev/MainRepo/.git/worktrees/w1"),
+            "/Users/dev/MainRepo/.git/worktrees/w1"
+        );
+    }
 }
