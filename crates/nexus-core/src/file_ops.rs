@@ -352,7 +352,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, OpFailure> {
         }
     }
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for (ci, chunk) in cleaned.chunks_exact(4).enumerate() {
+    for (ci, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (ci + 1) * 4 == cleaned.len();
         let a = val(chunk[0])
             .ok_or_else(|| OpFailure::new("invalid_base64", "invalid base64 character"))?;
