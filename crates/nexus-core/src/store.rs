@@ -954,6 +954,49 @@ impl EventStore {
 
         Ok((head_seq, prev_seq, delta_context))
     }
+
+    pub fn get_coordinator_meta_text(&self, meta_key: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT text_value FROM coordinator_meta WHERE meta_key = ?1",
+                [meta_key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|opt| opt.flatten())
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_coordinator_meta_text(
+        &mut self,
+        meta_key: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO coordinator_meta(meta_key, int_value, text_value)
+             VALUES (?1, 0, ?2)
+             ON CONFLICT(meta_key) DO UPDATE SET text_value = excluded.text_value",
+            params![meta_key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_title(
+        &mut self,
+        session_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE sessions SET title = ?1, updated_at_ms = MAX(updated_at_ms, ?2) WHERE session_id = ?3",
+            params![trimmed, now_ms, session_id],
+        )?;
+        Ok(())
+    }
 }
 
 pub(crate) fn extract_fts_index_fields(event: &SessionEvent) -> (String, String) {

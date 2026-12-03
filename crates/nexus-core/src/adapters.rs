@@ -398,6 +398,84 @@ pub fn deterministic_uuid_v4(seed: &str) -> String {
     )
 }
 
+/// Pure-Rust RFC-4122 UUIDv5 (SHA-1) under `uuid.NAMESPACE_URL` (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+/// Matches Python's `uuid.uuid5(uuid.NAMESPACE_URL, name)` bit-for-bit so Nexus Memory Live can
+/// deterministically reverse-link T3 Code migrated sessions back to their original standalone UUIDs!
+pub fn uuid5_namespace_url(name: &str) -> String {
+    const NS_URL: [u8; 16] = [
+        0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30,
+        0xc8,
+    ];
+    let mut msg = Vec::with_capacity(16 + name.len() + 72);
+    msg.extend_from_slice(&NS_URL);
+    msg.extend_from_slice(name.as_bytes());
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&h0.to_be_bytes());
+    b[4..8].copy_from_slice(&h1.to_be_bytes());
+    b[8..12].copy_from_slice(&h2.to_be_bytes());
+    b[12..16].copy_from_slice(&h3.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x50; // version 5
+    b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceGuardResult {
     pub allowed: bool,
@@ -1099,12 +1177,83 @@ impl EventStore {
             .session_title(session_id)?
             .unwrap_or_else(|| session_id.into());
 
+        // Non-destructive in-place continuation watermark for pre-existing native Claude Code
+        // `.jsonl` files (preserves 100% of original native `thinking`/`tool_use`/`api-request`
+        // bytes verbatim and appends only continuation turns chained onto `last_uuid`!).
+        #[derive(Serialize, Deserialize)]
+        struct ClaudeCodePreserveBase {
+            base_byte_len: u64,
+            last_uuid: Option<String>,
+            base_canonical_seq: u64,
+        }
+        let preserve_key = format!("preserve:cc:{}", target_path.display());
+        let preserve_base: Option<ClaudeCodePreserveBase> =
+            match self.get_coordinator_meta_text(&preserve_key)? {
+                Some(raw) if raw == "none" => None,
+                Some(raw) => serde_json::from_str::<ClaudeCodePreserveBase>(&raw).ok(),
+                None => {
+                    let mut detected: Option<ClaudeCodePreserveBase> = None;
+                    if target_path.is_file() {
+                        if let Ok(meta) = fs::metadata(target_path) {
+                            let file_len = meta.len();
+                            if file_len > 0 {
+                                let mut last_uuid: Option<String> = None;
+                                if let Ok(f) = File::open(target_path) {
+                                    use std::io::{BufRead, BufReader};
+                                    for ln in BufReader::new(f).lines().map_while(Result::ok) {
+                                        let t = ln.trim();
+                                        if t.is_empty() {
+                                            continue;
+                                        }
+                                        if let Ok(v) = serde_json::from_str::<Value>(t) {
+                                            if let Some(u) = v
+                                                .get("uuid")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                last_uuid = Some(u.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                let base_seq = self
+                                    .get_binding(session_id, "claude-code")?
+                                    .map(|b| b.projected_sequence)
+                                    .unwrap_or(0);
+                                detected = Some(ClaudeCodePreserveBase {
+                                    base_byte_len: file_len,
+                                    last_uuid,
+                                    base_canonical_seq: base_seq,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ref b) = detected {
+                        if let Ok(enc) = serde_json::to_string(b) {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                        }
+                    } else {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                    }
+                    detected
+                }
+            };
+        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
+            events
+                .iter()
+                .filter(|e| e.sequence > base.base_canonical_seq)
+                .cloned()
+                .collect()
+        } else {
+            events
+        };
+
         // Coalesce consecutive user/assistant messages for strict API role alternation,
         // AND preserve paired `tool_call` + `tool_result` (e.g. from Codex `function_call`/`function_call_output`)
         // as valid Anthropic `assistant(tool_use)` + `user(tool_result)` blocks!
         let mut call_ids = HashSet::new();
         let mut out_ids = HashSet::new();
-        for ev in &events {
+        for ev in &render_events {
             if ev.event_type == "message.appended" {
                 match ev.payload.get("role").and_then(Value::as_str) {
                     Some("tool_call") => {
@@ -1127,14 +1276,19 @@ impl EventStore {
         }
         let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
 
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
+        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
         let mut lines: Vec<String> = Vec::new();
-        let mut parent_uuid: Option<String> = None;
+        let mut parent_uuid: Option<String> =
+            preserve_base.as_ref().and_then(|b| b.last_uuid.clone());
         let mut seq_idx = 0usize;
 
         for turn in turns {
             seq_idx += 1;
-            let rec_uuid = deterministic_uuid_v4(&format!("cc-turn:{native_session_id}:{seq_idx}"));
+            let rec_uuid = if preserve_base.is_some() {
+                deterministic_uuid_v4(&format!("cc-cont-turn:{native_session_id}:{seq_idx}"))
+            } else {
+                deterministic_uuid_v4(&format!("cc-turn:{native_session_id}:{seq_idx}"))
+            };
             let record = if turn.role == "user" {
                 json!({
                     "parentUuid": parent_uuid,
@@ -1190,7 +1344,7 @@ impl EventStore {
             let mut tool_use_blocks: Vec<Value> = Vec::new();
             let mut tool_result_blocks: Vec<Value> = Vec::new();
             let mut tool_ts = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
-            for ev in &events {
+            for ev in &render_events {
                 if ev.event_type != "message.appended" {
                     continue;
                 }
@@ -1335,8 +1489,31 @@ impl EventStore {
             .unwrap(),
         );
 
-        let mut payload_bytes = lines.join("\n").into_bytes();
-        payload_bytes.push(b'\n');
+        let payload_bytes = if let Some(ref base) = preserve_base {
+            if base.base_byte_len > 0 && target_path.is_file() {
+                let mut combined = Vec::with_capacity((base.base_byte_len as usize) + 1024);
+                {
+                    let f = File::open(target_path)?;
+                    f.take(base.base_byte_len).read_to_end(&mut combined)?;
+                }
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                if !lines.is_empty() {
+                    combined.extend_from_slice(lines.join("\n").as_bytes());
+                    combined.push(b'\n');
+                }
+                combined
+            } else {
+                let mut b = lines.join("\n").into_bytes();
+                b.push(b'\n');
+                b
+            }
+        } else {
+            let mut b = lines.join("\n").into_bytes();
+            b.push(b'\n');
+            b
+        };
         self.maybe_record_initial_backup_once(target_path, now_ms);
         atomic_write_private(target_path, &payload_bytes)?;
         let digest = sha256_hex(&payload_bytes);
@@ -1401,10 +1578,145 @@ impl EventStore {
             .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
             .unwrap_or(now_ms);
 
+        // Non-destructive in-place continuation watermark for pre-existing native Codex sessions
+        // (`thread_history_1.sqlite` rows and/or `.jsonl` rollout on disk): preserves 100% of
+        // original native turns, ordinals, and rollout bytes verbatim and appends only new
+        // continuation turns at `ordinal >= base_next_ordinal`!
+        #[derive(Serialize, Deserialize)]
+        struct CodexPreserveBase {
+            base_max_ordinal: i64,
+            base_next_ordinal: i64,
+            base_next_byte_offset: i64,
+            base_file_len: u64,
+            rollout_existed: bool,
+            base_canonical_seq: u64,
+        }
+        let preserve_key = format!("preserve:codex:{native_thread_id}");
+        let preserve_base: Option<CodexPreserveBase> = match self
+            .get_coordinator_meta_text(&preserve_key)?
+        {
+            Some(raw) if raw == "none" => None,
+            Some(raw) => serde_json::from_str::<CodexPreserveBase>(&raw).ok(),
+            None => {
+                let mut detected: Option<CodexPreserveBase> = None;
+                let rollout_existed = target_rollout_path.is_file();
+                let base_file_len = if rollout_existed {
+                    fs::metadata(target_rollout_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut hist_max_ord: i64 = -1;
+                let mut hist_next_ord: i64 = 0;
+                let mut hist_next_byte: i64 = 0;
+                let mut has_hist_rows = false;
+                if let Some(chome) = codex_home {
+                    let hist_db = chome.join("thread_history_1.sqlite");
+                    if hist_db.is_file() {
+                        if let Ok(ro) = rusqlite::Connection::open_with_flags(
+                            &hist_db,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        ) {
+                            let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                            let turns_max: i64 = ro
+                                    .query_row(
+                                        "SELECT COALESCE(MAX(rollout_end_ordinal), -1) FROM thread_turns WHERE thread_id = ?1",
+                                        [native_thread_id],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or(-1);
+                            let items_max: i64 = ro
+                                    .query_row(
+                                        "SELECT COALESCE(MAX(rollout_ordinal), -1) FROM thread_items WHERE thread_id = ?1",
+                                        [native_thread_id],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or(-1);
+                            if turns_max >= 0 || items_max >= 0 {
+                                has_hist_rows = true;
+                                hist_max_ord = turns_max.max(items_max);
+                            }
+                            if let Ok(Some((nb, no))) = ro
+                                .query_row::<(i64, i64), _, _>(
+                                    "SELECT next_rollout_byte_offset, next_rollout_ordinal
+                                         FROM thread_history_projection_state WHERE thread_id = ?1",
+                                    [native_thread_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()
+                            {
+                                if no > 0 || nb > 0 {
+                                    has_hist_rows = true;
+                                    hist_next_byte = nb;
+                                    hist_next_ord = no;
+                                    hist_max_ord = hist_max_ord.max(no - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_hist_rows || (rollout_existed && base_file_len > 0) {
+                    let (eff_max_ord, eff_next_ord, eff_next_byte) = if has_hist_rows {
+                        let no = hist_next_ord.max(hist_max_ord + 1);
+                        let nb = if rollout_existed && base_file_len > 0 {
+                            hist_next_byte.max(base_file_len as i64)
+                        } else {
+                            hist_next_byte
+                        };
+                        (hist_max_ord, no, nb)
+                    } else {
+                        let line_cnt: i64 = File::open(target_rollout_path)
+                            .map(|f| {
+                                use std::io::{BufRead, BufReader};
+                                BufReader::new(f)
+                                    .lines()
+                                    .map_while(Result::ok)
+                                    .filter(|l| !l.trim().is_empty())
+                                    .count() as i64
+                            })
+                            .unwrap_or(0);
+                        ((line_cnt - 1).max(0), line_cnt.max(1), base_file_len as i64)
+                    };
+                    let base_seq = self
+                        .get_binding(session_id, "codex")?
+                        .map(|b| b.projected_sequence)
+                        .unwrap_or(0);
+                    detected = Some(CodexPreserveBase {
+                        base_max_ordinal: eff_max_ord,
+                        base_next_ordinal: eff_next_ord,
+                        base_next_byte_offset: eff_next_byte,
+                        base_file_len,
+                        rollout_existed,
+                        base_canonical_seq: base_seq,
+                    });
+                }
+                if let Some(ref b) = detected {
+                    if let Ok(enc) = serde_json::to_string(b) {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                    }
+                } else {
+                    let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                }
+                detected
+            }
+        };
+
+        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
+            events
+                .iter()
+                .filter(|e| e.sequence > base.base_canonical_seq)
+                .cloned()
+                .collect()
+        } else {
+            events
+        };
+
         // Pre-compute paired tool call IDs so we NEVER emit an unpaired function_call or function_call_output!
         let mut call_ids = HashSet::new();
         let mut out_ids = HashSet::new();
-        for ev in &events {
+        for ev in &render_events {
             if ev.event_type == "message.appended" {
                 match ev.payload.get("role").and_then(Value::as_str) {
                     Some("tool_call") => {
@@ -1427,11 +1739,41 @@ impl EventStore {
         }
         let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
 
+        // If preserving an existing rollout file on disk, read its exact original `0..base_file_len`
+        // prefix now so we know whether a separator newline byte is needed before computing offsets!
+        let preserved_rollout_prefix: Option<Vec<u8>> = if let Some(ref base) = preserve_base {
+            if base.rollout_existed && base.base_file_len > 0 && target_rollout_path.is_file() {
+                let mut buf = Vec::with_capacity(base.base_file_len as usize + 1);
+                {
+                    let f = File::open(target_rollout_path)?;
+                    f.take(base.base_file_len).read_to_end(&mut buf)?;
+                }
+                if !buf.is_empty() && !buf.ends_with(b"\n") {
+                    buf.push(b'\n');
+                }
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let profile = read_codex_runtime_profile(codex_home);
+        let ordinal_offset: i64 = preserve_base
+            .as_ref()
+            .map(|b| b.base_next_ordinal)
+            .unwrap_or(0);
         let mut lines: Vec<String> = Vec::new();
-        let mut cur_byte_offset: u64 = 0;
+        let mut cur_byte_offset: u64 = if let Some(ref prefix) = preserved_rollout_prefix {
+            prefix.len() as u64
+        } else if let Some(ref base) = preserve_base {
+            base.base_next_byte_offset.max(0) as u64
+        } else {
+            0
+        };
         let mut push_line = |obj: &Value| -> (i64, u64, u64) {
-            let ordinal = lines.len() as i64;
+            let ordinal = ordinal_offset + (lines.len() as i64);
             let start_off = cur_byte_offset;
             let mut val = obj.clone();
             if let Some(map) = val.as_object_mut() {
@@ -1443,47 +1785,54 @@ impl EventStore {
             (ordinal, start_off, cur_byte_offset)
         };
 
-        let mut session_meta_payload = serde_json::Map::new();
-        if profile.creator_user_id.is_some() || profile.creator_account_id.is_some() {
-            session_meta_payload.insert("account_scoped".into(), json!(true));
-        }
-        if let Some(ref uid) = profile.creator_user_id {
-            session_meta_payload.insert("creator_user_id".into(), json!(uid));
-        }
-        if let Some(ref aid) = profile.creator_account_id {
-            session_meta_payload.insert("creator_account_id".into(), json!(aid));
-        }
-        session_meta_payload.insert("session_id".into(), json!(native_thread_id));
-        session_meta_payload.insert("id".into(), json!(native_thread_id));
-        session_meta_payload.insert("title".into(), json!(title));
-        session_meta_payload.insert("timestamp".into(), json!(now_iso));
-        session_meta_payload.insert("cwd".into(), json!(effective_cwd));
-        session_meta_payload.insert("runtime_workspace_roots".into(), json!([effective_cwd]));
-        session_meta_payload.insert("originator".into(), json!("codex_cli_rs"));
-        session_meta_payload.insert("cli_version".into(), json!("0.173.0"));
-        let has_history_db = codex_home
-            .map(|h| h.join("thread_history_1.sqlite").is_file())
-            .unwrap_or(false);
-        session_meta_payload.insert("source".into(), json!("cli"));
-        session_meta_payload.insert("thread_source".into(), json!("user"));
-        if has_history_db {
-            session_meta_payload.insert("history_mode".into(), json!("paginated"));
-        }
-        session_meta_payload.insert("model_provider".into(), json!(profile.model_provider));
+        if preserve_base.is_none() {
+            let mut session_meta_payload = serde_json::Map::new();
+            if profile.creator_user_id.is_some() || profile.creator_account_id.is_some() {
+                session_meta_payload.insert("account_scoped".into(), json!(true));
+            }
+            if let Some(ref uid) = profile.creator_user_id {
+                session_meta_payload.insert("creator_user_id".into(), json!(uid));
+            }
+            if let Some(ref aid) = profile.creator_account_id {
+                session_meta_payload.insert("creator_account_id".into(), json!(aid));
+            }
+            session_meta_payload.insert("session_id".into(), json!(native_thread_id));
+            session_meta_payload.insert("id".into(), json!(native_thread_id));
+            session_meta_payload.insert("title".into(), json!(title));
+            session_meta_payload.insert("timestamp".into(), json!(now_iso));
+            session_meta_payload.insert("cwd".into(), json!(effective_cwd));
+            session_meta_payload.insert("runtime_workspace_roots".into(), json!([effective_cwd]));
+            session_meta_payload.insert("originator".into(), json!("codex_cli_rs"));
+            session_meta_payload.insert("cli_version".into(), json!("0.173.0"));
+            let has_history_db = codex_home
+                .map(|h| h.join("thread_history_1.sqlite").is_file())
+                .unwrap_or(false);
+            session_meta_payload.insert("source".into(), json!("cli"));
+            session_meta_payload.insert("thread_source".into(), json!("user"));
+            if has_history_db {
+                session_meta_payload.insert("history_mode".into(), json!("paginated"));
+            }
+            session_meta_payload.insert("model_provider".into(), json!(profile.model_provider));
 
-        let _ = push_line(&json!({
-            "timestamp": now_iso,
-            "type": "session_meta",
-            "payload": Value::Object(session_meta_payload)
-        }));
+            let _ = push_line(&json!({
+                "timestamp": now_iso,
+                "type": "session_meta",
+                "payload": Value::Object(session_meta_payload)
+            }));
+        }
 
         // Group coalesced user/assistant exchanges into real Codex 0.173+ turns so BOTH
         // `codex app-server thread/read(includeTurns=true)` AND `thread_history_1.sqlite`
         // reconstruct every turn and item immediately with zero `turns=[]` failures!
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
+        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
         let mut history_turns: Vec<CodexHistoryTurnRecord> = Vec::new();
         let mut t_idx: usize = 0;
         let mut i: usize = 0;
+        let id_ns = if preserve_base.is_some() {
+            "codex-cont"
+        } else {
+            "codex"
+        };
         while i < turns.len() {
             let user_turn = &turns[i];
             let assistant_turn = if i + 1 < turns.len() && turns[i + 1].role == "assistant" {
@@ -1495,12 +1844,13 @@ impl EventStore {
                 None
             };
 
-            let turn_id = deterministic_uuid_v4(&format!("codex-turn:{native_thread_id}:{t_idx}"));
+            let turn_id =
+                deterministic_uuid_v4(&format!("{id_ns}-turn:{native_thread_id}:{t_idx}"));
             let user_item_id =
-                deterministic_uuid_v4(&format!("codex-uitem:{native_thread_id}:{t_idx}"));
+                deterministic_uuid_v4(&format!("{id_ns}-uitem:{native_thread_id}:{t_idx}"));
             let agent_item_id = format!(
                 "msg_{}",
-                &sha256_hex(format!("codex-aitem:{native_thread_id}:{t_idx}").as_bytes())[..24]
+                &sha256_hex(format!("{id_ns}-aitem:{native_thread_id}:{t_idx}").as_bytes())[..24]
             );
             let start_ms = rfc3339_to_epoch_ms(&user_turn.timestamp).unwrap_or(created_ms);
             let end_ms = assistant_turn
@@ -1711,7 +2061,7 @@ impl EventStore {
         }
 
         // Also preserve paired tool calls/outputs with sequential ordinals
-        for ev in &events {
+        for ev in &render_events {
             if ev.event_type != "message.appended" {
                 continue;
             }
@@ -1759,13 +2109,38 @@ impl EventStore {
             }
         }
 
-        let next_rollout_ordinal = lines.len() as i64;
-        let mut payload_bytes = lines.join("\n").into_bytes();
-        payload_bytes.push(b'\n');
-        let next_rollout_byte_offset = payload_bytes.len() as i64;
-        self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
-        atomic_write_private(target_rollout_path, &payload_bytes)?;
-        let digest = sha256_hex(&payload_bytes);
+        let next_rollout_ordinal = ordinal_offset + (lines.len() as i64);
+        let mut delta_bytes = lines.join("\n").into_bytes();
+        if !delta_bytes.is_empty() {
+            delta_bytes.push(b'\n');
+        }
+        let (written_len, digest, next_rollout_byte_offset) =
+            if let Some(mut combined) = preserved_rollout_prefix {
+                // Existing native rollout `.jsonl` on disk: preserve exact `0..base_file_len`
+                // bytes verbatim and atomically append continuation lines!
+                combined.extend_from_slice(&delta_bytes);
+                self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
+                atomic_write_private(target_rollout_path, &combined)?;
+                let len = combined.len();
+                let d = sha256_hex(&combined);
+                (len, d, len as i64)
+            } else if preserve_base.is_some() {
+                // Pre-existing paginated Codex thread whose original `.jsonl` was compressed/removed
+                // (all native turns live in `thread_history_1.sqlite`): DO NOT create a truncated
+                // `.jsonl` file that would mismatch `next_rollout_byte_offset`! Update SQLite only.
+                let len = delta_bytes.len();
+                let d = sha256_hex(&delta_bytes);
+                (len, d, cur_byte_offset as i64)
+            } else {
+                if delta_bytes.is_empty() {
+                    delta_bytes.push(b'\n');
+                }
+                self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
+                atomic_write_private(target_rollout_path, &delta_bytes)?;
+                let len = delta_bytes.len();
+                let d = sha256_hex(&delta_bytes);
+                (len, d, len as i64)
+            };
         let locator = target_rollout_path.to_string_lossy().into_owned();
 
         // Losslessly merge `session_index.jsonl` if `codex_home` is given
@@ -1808,7 +2183,7 @@ impl EventStore {
             if state5.is_file() {
                 let canon_rollout = fs::canonicalize(target_rollout_path)
                     .unwrap_or_else(|_| target_rollout_path.to_path_buf());
-                upsert_codex_state_5_thread(
+                upsert_codex_state_5_thread_inner(
                     &state5,
                     native_thread_id,
                     &canon_rollout,
@@ -1817,6 +2192,7 @@ impl EventStore {
                     &first_user_msg,
                     created_ms,
                     now_ms,
+                    preserve_base.is_some(),
                 )?;
             }
 
@@ -1831,6 +2207,7 @@ impl EventStore {
                     &history_turns,
                     next_rollout_byte_offset,
                     next_rollout_ordinal,
+                    preserve_base.as_ref().map(|b| b.base_max_ordinal),
                 )?;
             }
         }
@@ -1840,7 +2217,7 @@ impl EventStore {
             "codex",
             native_thread_id,
             &locator,
-            payload_bytes.len() as u64,
+            written_len as u64,
             head_seq,
             &digest,
             now_ms,
@@ -1851,7 +2228,7 @@ impl EventStore {
             target_harness: "codex".into(),
             native_locator: locator,
             projected_sequence: head_seq,
-            written_bytes: payload_bytes.len(),
+            written_bytes: written_len,
             content_sha256: digest,
             merged_consecutive_turns: merged_count,
         })
@@ -2397,6 +2774,31 @@ pub fn upsert_codex_state_5_thread(
     created_at_ms: i64,
     updated_at_ms: i64,
 ) -> Result<bool, StoreError> {
+    upsert_codex_state_5_thread_inner(
+        state5_path,
+        thread_id,
+        rollout_path,
+        cwd,
+        title,
+        first_user_message,
+        created_at_ms,
+        updated_at_ms,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_codex_state_5_thread_inner(
+    state5_path: &Path,
+    thread_id: &str,
+    rollout_path: &Path,
+    cwd: &str,
+    title: &str,
+    first_user_message: &str,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    preserve_existing: bool,
+) -> Result<bool, StoreError> {
     if !state5_path.is_file() {
         return Ok(false);
     }
@@ -2502,12 +2904,21 @@ pub fn upsert_codex_state_5_thread(
         "sandbox_policy",
         "approval_mode",
     ];
-    let mut updates: Vec<&str> = vec![
-        "rollout_path = excluded.rollout_path",
-        "updated_at = MAX(threads.updated_at, excluded.updated_at)",
-        "cwd = excluded.cwd",
-        "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
-    ];
+    let mut updates: Vec<&str> = if preserve_existing {
+        vec![
+            "rollout_path = CASE WHEN threads.rollout_path != '' THEN threads.rollout_path ELSE excluded.rollout_path END",
+            "updated_at = MAX(threads.updated_at, excluded.updated_at)",
+            "cwd = CASE WHEN threads.cwd != '' THEN threads.cwd ELSE excluded.cwd END",
+            "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
+        ]
+    } else {
+        vec![
+            "rollout_path = excluded.rollout_path",
+            "updated_at = MAX(threads.updated_at, excluded.updated_at)",
+            "cwd = excluded.cwd",
+            "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
+        ]
+    };
     if cols.contains("has_user_event") {
         insert_cols.push("has_user_event");
         updates.push("has_user_event = MAX(threads.has_user_event, excluded.has_user_event)");
@@ -2670,6 +3081,7 @@ pub(crate) fn upsert_codex_thread_history(
     turns: &[CodexHistoryTurnRecord],
     next_rollout_byte_offset: i64,
     next_rollout_ordinal: i64,
+    preserve_base_max_ordinal: Option<i64>,
 ) -> Result<bool, StoreError> {
     if !hist_db_path.is_file() {
         return Ok(false);
@@ -2707,8 +3119,19 @@ pub(crate) fn upsert_codex_thread_history(
         Err(e) => return Err(StoreError::Sql(e)),
     };
 
-    tx.execute("DELETE FROM thread_items WHERE thread_id = ?1", [thread_id])?;
-    tx.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [thread_id])?;
+    if let Some(base_max_ord) = preserve_base_max_ordinal {
+        tx.execute(
+            "DELETE FROM thread_items WHERE thread_id = ?1 AND rollout_ordinal > ?2",
+            params![thread_id, base_max_ord],
+        )?;
+        tx.execute(
+            "DELETE FROM thread_turns WHERE thread_id = ?1 AND rollout_ordinal > ?2",
+            params![thread_id, base_max_ord],
+        )?;
+    } else {
+        tx.execute("DELETE FROM thread_items WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [thread_id])?;
+    }
 
     for turn in turns {
         tx.execute(

@@ -196,7 +196,11 @@ pub fn encode_antigravity_file_uri(path_str: &str) -> String {
     if path_str.starts_with("file://") {
         return path_str.to_string();
     }
-    let norm = path_str.replace('\\', "/");
+    let stripped = path_str
+        .strip_prefix(r"\\?\")
+        .or_else(|| path_str.strip_prefix("//?/"))
+        .unwrap_or(path_str);
+    let norm = stripped.replace('\\', "/");
     let mut out = String::with_capacity(norm.len() + 16);
     out.push_str("file://");
     if !norm.starts_with('/') {
@@ -233,7 +237,11 @@ pub fn decode_antigravity_file_uri(uri: &str) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    let decoded = String::from_utf8_lossy(&out).into_owned();
+    let mut decoded = String::from_utf8_lossy(&out).into_owned();
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded.remove(0);
+    }
     if decoded.is_empty() || decoded == "/" {
         None
     } else {
@@ -402,15 +410,35 @@ fn clean_antigravity_user_text(raw: &str) -> String {
         }
     }
     let trimmed = s.trim();
-    if let Some(u_start) = trimmed.find("<user_request>") {
+    let unwrapped = if let Some(u_start) = trimmed.find("<user_request>") {
         let body_start = u_start + "<user_request>".len();
         if let Some(u_end_rel) = trimmed[body_start..].find("</user_request>") {
-            return trimmed[body_start..body_start + u_end_rel]
+            trimmed[body_start..body_start + u_end_rel].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    // T3 Code injects synthetic `Context handoff (...): Provider context handoff. ...` preambles
+    // before the user's real message (`\n\nUser message:\n<real prompt>`) when taking over or
+    // switching providers. Strip the synthetic handoff digest and keep ONLY the real user prompt!
+    if unwrapped.starts_with("Context handoff (")
+        || unwrapped.starts_with("Provider context handoff.")
+    {
+        if let Some(marker_pos) = unwrapped.rfind("\n\nUser message:\n") {
+            return unwrapped[marker_pos + "\n\nUser message:\n".len()..]
                 .trim()
                 .to_string();
         }
+        if let Some(marker_pos) = unwrapped.rfind("\nUser message:\n") {
+            return unwrapped[marker_pos + "\nUser message:\n".len()..]
+                .trim()
+                .to_string();
+        }
+        return String::new();
     }
-    trimmed.to_string()
+    unwrapped.to_string()
 }
 
 /// Read user (`step_type = 14`) and planner response (`step_type = 15`) turns from a real
@@ -541,7 +569,8 @@ pub fn resolve_or_register_antigravity_project(
     let folder_uri = encode_antigravity_file_uri(&effective_ws);
     let now_iso = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
 
-    // 1. Scan existing project JSONs for a matching `folderUri`
+    // 1. Scan existing project JSONs: FIRST check if `conv_id` is ALREADY registered in ANY
+    //    existing project (preserve its authentic project membership!), else match `folderUri`.
     if projects_dir.is_dir() {
         let mut candidates: Vec<PathBuf> = fs::read_dir(&projects_dir)
             .ok()
@@ -551,6 +580,45 @@ pub fn resolve_or_register_antigravity_project(
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .collect();
         candidates.sort();
+        for pfile in &candidates {
+            let Ok(raw) = fs::read_to_string(pfile) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let has_conv = val
+                .get("projectConversations")
+                .and_then(|pc| pc.get("conversations"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().any(|item| {
+                        item.get("conversationId").and_then(Value::as_str) == Some(conv_id)
+                    })
+                })
+                .unwrap_or(false);
+            if has_conv {
+                let pid = val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        pfile
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default();
+                let pname = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Workspace")
+                    .to_string();
+                return Ok((pid, pname));
+            }
+        }
         for pfile in candidates {
             let Ok(raw) = fs::read_to_string(&pfile) else {
                 continue;
@@ -710,6 +778,35 @@ pub fn write_antigravity_conv_db(
     created_ms: i64,
     now_ms: i64,
 ) -> Result<Vec<u8>, StoreError> {
+    write_antigravity_conv_db_with_preserve(
+        conv_db_path,
+        conv_id,
+        traj_id,
+        project_id,
+        folder_uri,
+        turns,
+        created_ms,
+        now_ms,
+        None,
+    )
+}
+
+/// Non-destructive variant of `write_antigravity_conv_db`: when `preserve_base_max_idx` is
+/// `Some(base_max_idx)`, ALL pre-existing native `steps WHERE idx <= base_max_idx`,
+/// `trajectory_meta`, `trajectory_metadata_blob`, and auxiliary tables are kept 100% UNTOUCHED,
+/// and continuation turns are inserted starting at `idx = base_max_idx + 1`!
+#[allow(clippy::too_many_arguments)]
+pub fn write_antigravity_conv_db_with_preserve(
+    conv_db_path: &Path,
+    conv_id: &str,
+    traj_id: &str,
+    project_id: &str,
+    folder_uri: &str,
+    turns: &[(String, String, String)], // (role, text, rfc3339_ts)
+    created_ms: i64,
+    now_ms: i64,
+    preserve_base_max_idx: Option<i64>,
+) -> Result<Vec<u8>, StoreError> {
     if let Some(parent) = conv_db_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -730,24 +827,46 @@ pub fn write_antigravity_conv_db(
          CREATE TABLE IF NOT EXISTS `battle_mode_infos` (`idx` integer,`data` blob,PRIMARY KEY (`idx`));",
     )?;
 
-    let traj_meta_blob =
-        encode_trajectory_metadata_blob(conv_id, folder_uri, project_id, created_ms);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM trajectory_meta", [])?;
-    tx.execute(
-        "INSERT INTO trajectory_meta(trajectory_id, cascade_id, trajectory_type, source)
-         VALUES (?1, ?2, 4, 1)",
-        params![traj_id, conv_id],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO trajectory_metadata_blob(id, data) VALUES ('main', ?1)",
-        params![&traj_meta_blob],
-    )?;
-    tx.execute("DELETE FROM steps", [])?;
+    let (traj_meta_blob, start_idx) = if let Some(base_max_idx) = preserve_base_max_idx {
+        // Preserve existing `trajectory_meta`, `trajectory_metadata_blob`, and steps `0..=base_max_idx`!
+        let existing_blob: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .filter(|b: &Vec<u8>| !b.is_empty());
+        let blob = existing_blob.unwrap_or_else(|| {
+            encode_trajectory_metadata_blob(conv_id, folder_uri, project_id, created_ms)
+        });
+        tx.execute("DELETE FROM steps WHERE idx > ?1", [base_max_idx])?;
+        (blob, base_max_idx + 1)
+    } else {
+        let blob = encode_trajectory_metadata_blob(conv_id, folder_uri, project_id, created_ms);
+        tx.execute("DELETE FROM trajectory_meta", [])?;
+        tx.execute(
+            "INSERT INTO trajectory_meta(trajectory_id, cascade_id, trajectory_type, source)
+             VALUES (?1, ?2, 4, 1)",
+            params![traj_id, conv_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO trajectory_metadata_blob(id, data) VALUES ('main', ?1)",
+            params![&blob],
+        )?;
+        tx.execute("DELETE FROM steps", [])?;
+        (blob, 0i64)
+    };
 
-    for (idx, (role, text, ts_iso)) in turns.iter().enumerate() {
-        let step_ms = rfc3339_to_epoch_ms(ts_iso).unwrap_or(now_ms + idx as i64);
-        let step_uuid = deterministic_uuid_v4(&format!("ag-step:{conv_id}:{idx}"));
+    for (rel_idx, (role, text, ts_iso)) in turns.iter().enumerate() {
+        let abs_idx = start_idx + (rel_idx as i64);
+        let step_ms = rfc3339_to_epoch_ms(ts_iso).unwrap_or(now_ms + rel_idx as i64);
+        let step_uuid = if preserve_base_max_idx.is_some() {
+            deterministic_uuid_v4(&format!("ag-cont-step:{conv_id}:{abs_idx}"))
+        } else {
+            deterministic_uuid_v4(&format!("ag-step:{conv_id}:{abs_idx}"))
+        };
         let (step_type, meta_pb, payload_pb) = if role == "user" {
             let (m, p) = encode_user_step_blobs(text, &step_uuid, step_ms);
             (14i64, m, p)
@@ -761,7 +880,7 @@ pub fn write_antigravity_conv_db(
                 metadata, error_details, permissions, task_details, render_info,
                 step_payload, step_format
              ) VALUES (?1, ?2, 3, 0, ?3, NULL, NULL, NULL, NULL, ?4, 0)",
-            params![idx as i64, step_type, meta_pb, payload_pb],
+            params![abs_idx, step_type, meta_pb, payload_pb],
         )?;
     }
     tx.commit()?;
@@ -788,6 +907,45 @@ pub fn upsert_antigravity_summary_and_fts(
     last_user_ms: i64,
     now_ms: i64,
     raw_summary_blob: &[u8],
+) -> Result<bool, StoreError> {
+    upsert_antigravity_summary_and_fts_with_preserve(
+        summaries_db_path,
+        conv_id,
+        title,
+        preview,
+        folder_uri,
+        workspace_path,
+        project_id,
+        project_name,
+        parent_id,
+        group_id,
+        turns,
+        last_user_idx,
+        last_user_ms,
+        now_ms,
+        raw_summary_blob,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_antigravity_summary_and_fts_with_preserve(
+    summaries_db_path: &Path,
+    conv_id: &str,
+    title: &str,
+    preview: &str,
+    folder_uri: &str,
+    workspace_path: &str,
+    project_id: &str,
+    project_name: &str,
+    parent_id: &str,
+    group_id: &str,
+    turns: &[(String, String, String)],
+    last_user_idx: i64,
+    last_user_ms: i64,
+    now_ms: i64,
+    raw_summary_blob: &[u8],
+    preserve_base_max_idx: Option<i64>,
 ) -> Result<bool, StoreError> {
     if !summaries_db_path.is_file() {
         return Ok(false);
@@ -836,7 +994,8 @@ pub fn upsert_antigravity_summary_and_fts(
         .unwrap_or("antigravity");
     let last_mod_sql_ts = epoch_ms_to_antigravity_sqlite_ts(now_ms);
     let last_user_sql_ts = epoch_ms_to_antigravity_sqlite_ts(last_user_ms);
-    let step_count = turns.len() as i64;
+    let base_count = preserve_base_max_idx.map(|m| m + 1).unwrap_or(0);
+    let step_count = base_count + (turns.len() as i64);
 
     let tx = match rw.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
@@ -854,8 +1013,22 @@ pub fn upsert_antigravity_summary_and_fts(
         Err(e) => return Err(StoreError::Sql(e)),
     };
 
+    let (title_update_expr, ws_update_expr, proj_update_expr) = if preserve_base_max_idx.is_some() {
+        (
+            "CASE WHEN conversation_summaries.title != '' THEN conversation_summaries.title ELSE excluded.title END",
+            "CASE WHEN conversation_summaries.workspace_uris != '' AND conversation_summaries.workspace_uris != '[]' THEN conversation_summaries.workspace_uris ELSE excluded.workspace_uris END",
+            "CASE WHEN conversation_summaries.project_id != '' THEN conversation_summaries.project_id ELSE excluded.project_id END",
+        )
+    } else {
+        (
+            "excluded.title",
+            "excluded.workspace_uris",
+            "CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE conversation_summaries.project_id END",
+        )
+    };
+
     if has_raw_summary {
-        tx.execute(
+        let sql = format!(
             "INSERT INTO conversation_summaries (
                 conversation_id, title, preview, step_count, last_modified_time,
                 workspace_uris, status, source, project_id, agent_name,
@@ -864,16 +1037,19 @@ pub fn upsert_antigravity_summary_and_fts(
                 app_data_dir, raw_summary, group_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'CASCADE_RUN_STATUS_IDLE', '', ?7, '', ?8, 0, '', '', 0, 0, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(conversation_id) DO UPDATE SET
-                title = excluded.title,
+                title = {title_update_expr},
                 preview = excluded.preview,
                 step_count = excluded.step_count,
                 last_modified_time = excluded.last_modified_time,
-                workspace_uris = excluded.workspace_uris,
+                workspace_uris = {ws_update_expr},
                 status = 'CASCADE_RUN_STATUS_IDLE',
-                project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE conversation_summaries.project_id END,
+                project_id = {proj_update_expr},
                 last_user_input_time = excluded.last_user_input_time,
                 last_user_input_step_index = excluded.last_user_input_step_index,
-                raw_summary = excluded.raw_summary",
+                raw_summary = excluded.raw_summary"
+        );
+        tx.execute(
+            &sql,
             params![
                 conv_id,
                 title,
@@ -891,7 +1067,7 @@ pub fn upsert_antigravity_summary_and_fts(
             ],
         )?;
     } else {
-        tx.execute(
+        let sql = format!(
             "INSERT INTO conversation_summaries (
                 conversation_id, title, preview, step_count, last_modified_time,
                 workspace_uris, status, source, project_id, agent_name,
@@ -900,15 +1076,18 @@ pub fn upsert_antigravity_summary_and_fts(
                 app_data_dir, group_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'CASCADE_RUN_STATUS_IDLE', '', ?7, '', ?8, 0, '', '', 0, 0, ?9, ?10, ?11, ?12)
              ON CONFLICT(conversation_id) DO UPDATE SET
-                title = excluded.title,
+                title = {title_update_expr},
                 preview = excluded.preview,
                 step_count = excluded.step_count,
                 last_modified_time = excluded.last_modified_time,
-                workspace_uris = excluded.workspace_uris,
+                workspace_uris = {ws_update_expr},
                 status = 'CASCADE_RUN_STATUS_IDLE',
-                project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE conversation_summaries.project_id END,
+                project_id = {proj_update_expr},
                 last_user_input_time = excluded.last_user_input_time,
-                last_user_input_step_index = excluded.last_user_input_step_index",
+                last_user_input_step_index = excluded.last_user_input_step_index"
+        );
+        tx.execute(
+            &sql,
             params![
                 conv_id,
                 title,
@@ -927,23 +1106,34 @@ pub fn upsert_antigravity_summary_and_fts(
     }
 
     if has_fts {
-        let _ = tx.execute(
-            "DELETE FROM conversations_fts WHERE conversation_id = ?1",
-            [conv_id],
-        );
+        let (chunk_idx, chunk_first_step) = if let Some(base_max) = preserve_base_max_idx {
+            // Preserve all original native FTS chunks (< 1000) and upsert continuation chunk 1000!
+            let _ = tx.execute(
+                "DELETE FROM conversations_fts WHERE conversation_id = ?1 AND chunk_index >= 1000",
+                [conv_id],
+            );
+            (1000i64, base_max + 1)
+        } else {
+            let _ = tx.execute(
+                "DELETE FROM conversations_fts WHERE conversation_id = ?1",
+                [conv_id],
+            );
+            (0i64, 0i64)
+        };
         let mut user_body = String::new();
         let mut agent_body = String::new();
         let mut user_offsets: Vec<[i64; 2]> = Vec::new();
         let mut agent_offsets: Vec<[i64; 2]> = Vec::new();
         for (idx, (role, text, _)) in turns.iter().enumerate() {
+            let abs_step = chunk_first_step + (idx as i64);
             if role == "user" {
-                user_offsets.push([idx as i64, user_body.len() as i64]);
+                user_offsets.push([abs_step, user_body.len() as i64]);
                 if !user_body.is_empty() {
                     user_body.push('\n');
                 }
                 user_body.push_str(text);
             } else {
-                agent_offsets.push([idx as i64, agent_body.len() as i64]);
+                agent_offsets.push([abs_step, agent_body.len() as i64]);
                 if !agent_body.is_empty() {
                     agent_body.push('\n');
                 }
@@ -952,16 +1142,18 @@ pub fn upsert_antigravity_summary_and_fts(
         }
         let u_off_bytes = serde_json::to_vec(&user_offsets).unwrap_or_else(|_| b"[]".to_vec());
         let a_off_bytes = serde_json::to_vec(&agent_offsets).unwrap_or_else(|_| b"[]".to_vec());
-        let last_step = (step_count - 1).max(0);
+        let last_step = (step_count - 1).max(chunk_first_step);
         let _ = tx.execute(
             "INSERT INTO conversations_fts (
                 conversation_id, chunk_index, chunk_first_step, chunk_last_step,
                 last_modified_time, step_count, last_step_created_at, archived,
                 user_step_byte_offsets, agent_step_byte_offsets,
                 title, workspace, project, user_body, agent_body
-             ) VALUES (?1, 0, 0, ?2, ?3, ?4, ?3, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 conv_id,
+                chunk_idx,
+                chunk_first_step,
                 last_step,
                 now_ms / 1_000,
                 step_count,
@@ -996,6 +1188,60 @@ pub fn write_antigravity_annotation(
         format!("title:\"{escaped}\"  last_user_view_time:{{seconds:{secs}  nanos:{nanos}}}");
     atomic_write_private(&ann_dir.join(format!("{conv_id}.pbtxt")), body.as_bytes())?;
     Ok(())
+}
+
+/// Losslessly upsert `(conv_id, raw_summary_blob)` into Antigravity 2.x's
+/// `agyhub_summaries_proto.pb` (`repeated MapEntry { string id = 1; bytes raw_summary = 2; } = 1`).
+/// Without updating `agyhub_summaries_proto.pb`, Antigravity's hub daemon overwrites
+/// `conversation_summaries.db` back to the stale cached `step_count`/`last_modified_time` on startup!
+pub fn upsert_agyhub_summaries_proto(
+    ag_root: &Path,
+    conv_id: &str,
+    raw_summary_blob: &[u8],
+) -> Result<bool, StoreError> {
+    let pb_path = ag_root.join("agyhub_summaries_proto.pb");
+    if !pb_path.is_file() || raw_summary_blob.is_empty() {
+        return Ok(false);
+    }
+    let existing = fs::read(&pb_path)?;
+    let Ok(top_fields) = decode_pb_fields(&existing) else {
+        return Ok(false);
+    };
+    let mut out = Vec::with_capacity(existing.len() + raw_summary_blob.len() + 64);
+    for (field_num, val) in top_fields {
+        if field_num == 1 {
+            if let PbValue::Bytes(entry_bytes) = val {
+                let is_target = decode_pb_fields(&entry_bytes)
+                    .ok()
+                    .and_then(|sub| pb_first_str(&sub, 1))
+                    .map(|id| id == conv_id)
+                    .unwrap_or(false);
+                if is_target {
+                    continue;
+                }
+                encode_field_bytes(1, &entry_bytes, &mut out);
+                continue;
+            }
+        }
+        match val {
+            PbValue::Varint(v) => encode_field_varint(field_num, v, &mut out),
+            PbValue::Bytes(b) => encode_field_bytes(field_num, &b, &mut out),
+            PbValue::Fixed64(v) => {
+                encode_varint(((field_num as u64) << 3) | 1, &mut out);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            PbValue::Fixed32(v) => {
+                encode_varint(((field_num as u64) << 3) | 5, &mut out);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let mut new_entry = Vec::with_capacity(conv_id.len() + raw_summary_blob.len() + 16);
+    encode_field_str(1, conv_id, &mut new_entry);
+    encode_field_bytes(2, raw_summary_blob, &mut new_entry);
+    encode_field_bytes(1, &new_entry, &mut out);
+    atomic_write_private(&pb_path, &out)?;
+    Ok(true)
 }
 
 /// Ensure an Antigravity conversation ID is always a strict UUID (never `mesh-*`).
@@ -1038,10 +1284,26 @@ mod tests {
     }
 
     #[test]
-    fn file_uri_encode_decode_handles_spaces_and_cjk() {
+    fn file_uri_encode_decode_handles_spaces_cjk_and_windows_drives() {
         let p = "/Volumes/ChatGPT/Real World Interaction";
         let uri = encode_antigravity_file_uri(p);
         assert_eq!(uri, "file:///Volumes/ChatGPT/Real%20World%20Interaction");
         assert_eq!(decode_antigravity_file_uri(&uri).as_deref(), Some(p));
+
+        let win_uri = encode_antigravity_file_uri(r"\\?\C:\Users\Runner\My Repo");
+        assert_eq!(win_uri, "file:///C:/Users/Runner/My%20Repo");
+        assert_eq!(
+            decode_antigravity_file_uri(&win_uri).as_deref(),
+            Some("C:/Users/Runner/My Repo")
+        );
+    }
+
+    #[test]
+    fn clean_antigravity_user_text_unwraps_t3_instructions_and_context_handoff() {
+        let raw = "<t3_code_instructions>\nInternal rules\n</t3_code_instructions>\n\n<user_request>\nContext handoff (manual_context):\nProvider context handoff. Thread: c1f46ab0.\nLong summary...\n\nUser message:\n继续排查 Mac 端问题\n</user_request>";
+        assert_eq!(clean_antigravity_user_text(raw), "继续排查 Mac 端问题");
+
+        let pure_handoff = "<user_request>\nContext handoff (manual_context):\nProvider context handoff.\n</user_request>";
+        assert_eq!(clean_antigravity_user_text(pure_handoff), "");
     }
 }

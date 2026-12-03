@@ -1259,7 +1259,11 @@ def parse_t3code_source(
                     if not include_subagents and parent_tid:
                         continue
                     proj = projects_by_id.get(str(td.get("project_id") or ""), {})
-                    ws_val = tp.get("worktreePath") or proj.get("workspace_root")
+                    raw_wt = str(tp.get("worktreePath") or "")
+                    if "/.t3/worktrees/" in raw_wt or "\\.t3\\worktrees\\" in raw_wt:
+                        ws_val = proj.get("workspace_root") or raw_wt
+                    else:
+                        ws_val = raw_wt or proj.get("workspace_root")
                     if is_ephemeral_scratch_path(str(ws_val or "")):
                         continue
                     raw_items = []

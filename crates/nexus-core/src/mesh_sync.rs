@@ -8,7 +8,7 @@
 
 use crate::adapters::{
     canonicalize_workspace_cwd, deterministic_uuid_v4, is_valid_uuid,
-    resolve_git_worktree_main_root, sha256_hex,
+    resolve_git_worktree_main_root, sha256_hex, uuid5_namespace_url,
 };
 use crate::coordinator::ProcessLivenessProbe;
 use crate::resources::{sanitize_single_segment, t3_embedded_antigravity_profile_dirs};
@@ -219,22 +219,25 @@ pub fn derive_sibling_target_paths(
     let safe_id = sanitize_single_segment(native_session_id, "session");
     let enc_cwd = encode_cwd_segment(cwd);
     match target_harness {
-        "claude-code" => Some((
-            home_root
-                .join(".claude")
-                .join("projects")
-                .join(&enc_cwd)
-                .join(format!("{safe_id}.jsonl")),
-            None,
-        )),
-        "claude-desktop" | "claude-desktop-3p-code" => Some((
-            home_root
-                .join(".claude")
-                .join("projects")
-                .join(&enc_cwd)
-                .join(format!("{safe_id}.jsonl")),
-            Some(home_root.to_path_buf()),
-        )),
+        "claude-code" => {
+            let projects_dir = home_root.join(".claude").join("projects");
+            let file_name = format!("{safe_id}.jsonl");
+            if let Some(existing_cc) = find_existing_claude_jsonl(&projects_dir, &file_name) {
+                return Some((existing_cc, None));
+            }
+            Some((projects_dir.join(&enc_cwd).join(&file_name), None))
+        }
+        "claude-desktop" | "claude-desktop-3p-code" => {
+            let projects_dir = home_root.join(".claude").join("projects");
+            let file_name = format!("{safe_id}.jsonl");
+            if let Some(existing_cc) = find_existing_claude_jsonl(&projects_dir, &file_name) {
+                return Some((existing_cc, Some(home_root.to_path_buf())));
+            }
+            Some((
+                projects_dir.join(&enc_cwd).join(&file_name),
+                Some(home_root.to_path_buf()),
+            ))
+        }
         "codex" | "codex-cli" | "codex-app" => {
             let codex_home = home_root.join(".codex");
             let uuid = if is_valid_uuid(native_session_id) {
@@ -260,7 +263,12 @@ pub fn derive_sibling_target_paths(
                         .optional()
                     {
                         let p = PathBuf::from(&rp);
-                        if rp.ends_with(".jsonl") && p.starts_with(codex_home.join("sessions")) {
+                        let sessions_dir = codex_home.join("sessions");
+                        let canon_sessions = fs::canonicalize(&sessions_dir)
+                            .unwrap_or_else(|_| sessions_dir.clone());
+                        if rp.ends_with(".jsonl")
+                            && (p.starts_with(&sessions_dir) || p.starts_with(&canon_sessions))
+                        {
                             return Some((p, Some(codex_home)));
                         }
                     }
@@ -557,6 +565,22 @@ pub fn infer_extra_home_from_locator(harness_id: &str, locator: &str) -> Option<
         }
         _ => None,
     }
+}
+
+fn find_existing_claude_jsonl(projects_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(projects_dir).ok()?;
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let cand = dir.join(file_name);
+        if cand.is_file() && fs::metadata(&cand).map(|m| m.len()).unwrap_or(0) > 0 {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn collect_files_with_ext(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
@@ -1407,7 +1431,7 @@ fn map_t3_driver_to_nexus_harness(driver: &str) -> Option<&'static str> {
     match driver.trim() {
         "claudeAgent" | "claude-code" | "claude" => Some("claude-code"),
         "codex" | "codex-cli" | "codex-app" => Some("codex"),
-        "antigravity" | "antigravity-acp" => Some("antigravity"),
+        "antigravity" | "antigravity-acp" => Some("antigravity-acp"),
         "gemini" | "gemini-cli" => Some("gemini-cli"),
         "pi" => Some("pi"),
         "opencode" => Some("opencode"),
@@ -1415,72 +1439,324 @@ fn map_t3_driver_to_nexus_harness(driver: &str) -> Option<&'static str> {
     }
 }
 
-type T3ProviderThreadLinks = (
-    std::collections::HashMap<(String, String), String>,
-    std::collections::HashMap<String, Vec<(String, String)>>,
-);
+const MIGRATE_T3_SOURCE_FORMATS: &[&str] = &[
+    "antigravity_transcript",
+    "codex_rollout",
+    "codex_thread_history_sqlite",
+    "claude_code_jsonl",
+    "chatgpt_export",
+    "antigravity_conv_db",
+    "gemini_cli_session",
+    "portable",
+];
 
-/// Read-only inspection of T3 Code's `orchestration_v2_projection_provider_threads` so a T3 Code
-/// thread and its underlying native provider transcript (Claude Agent / Codex / Antigravity ACP)
-/// are unified into ONE canonical session instead of creating duplicate sibling sessions!
-fn load_t3_provider_thread_links(home_root: &Path) -> T3ProviderThreadLinks {
-    let mut provider_to_t3 = std::collections::HashMap::new();
-    let mut t3_to_providers: std::collections::HashMap<String, Vec<(String, String)>> =
-        std::collections::HashMap::new();
+#[derive(Debug, Default)]
+pub(crate) struct T3SessionLineage {
+    /// `(harness_id, native_id) -> t3_thread_id` (read-only from `statev2.sqlite`)
+    pub provider_to_t3: std::collections::HashMap<(String, String), String>,
+    /// `t3_thread_id -> [(harness_id, native_id)]` ordered by `first_run_ordinal ASC`
+    pub t3_to_providers: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// `t3_thread_id -> resolved canonical session ID`:
+    /// 1) Migrated origin UUID (`uuid5` match against `existing_standalone_ids`), OR
+    /// 2) Earliest pre-existing standalone peer (`claude-code` / `codex` / `gemini-cli`)!
+    pub t3_to_canonical_id: std::collections::HashMap<String, String>,
+    /// Reverse lookup `resolved_canon_sid -> t3_thread_id`
+    pub canonical_to_t3: std::collections::HashMap<String, String>,
+    /// T3 threads whose `t3_thread_id` cryptographically matched a migrated UUIDv5 origin
+    pub t3_is_migrated_origin: std::collections::HashSet<String>,
+    /// For non-migrated multi-provider T3 threads (e.g. Claude + Codex + Antigravity ACP),
+    /// `(t3_thread_id, standalone_harness) -> preferred_existing_native_id` so each standalone
+    /// harness updates its own pre-existing session in-place instead of creating duplicates!
+    pub t3_harness_preferred_native_id: std::collections::HashMap<(String, String), String>,
+    /// Clean human-readable thread titles from `orchestration_v2_projection_threads.title`
+    pub t3_titles: std::collections::HashMap<String, String>,
+    /// T3 Code delegated subagent / MCP helper threads (`thread:subagent:`, `thread:delegated-task:`,
+    /// `thread:mcp:`, or non-null `lineage.parentThreadId`) that should NOT clutter top-level
+    /// standalone harness sidebars!
+    pub subagent_t3_ids: std::collections::HashSet<String>,
+}
+
+impl T3SessionLineage {
+    pub fn preferred_native_id_for_harness(
+        &self,
+        canon_sid: &str,
+        sibling_harness: &str,
+    ) -> Option<&str> {
+        let t3_tid = self.canonical_to_t3.get(canon_sid)?;
+        if self.t3_is_migrated_origin.contains(t3_tid) {
+            // Migrated UUIDv5 sessions unify ALL standalone harnesses onto the migrated origin UUID!
+            return None;
+        }
+        let norm_h = match sibling_harness {
+            "codex-cli" | "codex-app" => "codex",
+            "claude-desktop" | "claude-desktop-3p-code" => "claude-code",
+            "gemini" => "gemini-cli",
+            other => other,
+        };
+        self.t3_harness_preferred_native_id
+            .get(&(t3_tid.clone(), norm_h.to_string()))
+            .map(String::as_str)
+    }
+
+    pub fn title_for_canon(&self, canon_sid: &str) -> Option<&str> {
+        let t3_tid = self.canonical_to_t3.get(canon_sid)?;
+        self.t3_titles
+            .get(t3_tid)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
+fn collect_existing_standalone_ids(
+    home_root: &Path,
+    all_discovered: &[DiscoveredNativeSession],
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for item in all_discovered {
+        if !matches!(
+            item.harness_id.as_str(),
+            "antigravity-acp" | "t3code" | "t3-code"
+        ) && !item.native_session_id.starts_with("mesh-")
+        {
+            ids.insert(item.native_session_id.clone());
+        }
+    }
+    // Include Codex `state_5.sqlite` IDs (covers older paginated sessions whose `.jsonl` was compressed!)
+    let state5 = home_root.join(".codex").join("state_5.sqlite");
+    if state5.is_file() {
+        if let Ok(ro) = Connection::open_with_flags(
+            &state5,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+            if let Ok(mut stmt) = ro.prepare("SELECT id FROM threads WHERE id NOT LIKE 'mesh-%'") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    // Include standalone Antigravity `conversation_summaries.db` IDs
+    let ag_sum = home_root
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
+    if ag_sum.is_file() {
+        if let Ok(ro) = Connection::open_with_flags(
+            &ag_sum,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+            if let Ok(mut stmt) = ro.prepare(
+                "SELECT conversation_id FROM conversation_summaries
+                 WHERE conversation_id NOT LIKE 'mesh-%' AND COALESCE(killed, 0) = 0",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Strictly READ-ONLY inspection of `~/.t3/userdata/statev2.sqlite` (`SQLITE_OPEN_READ_ONLY`,
+/// zero writes ever!) to unify:
+/// 1. T3 Code threads that took over an older pre-existing session migrated via deterministic UUIDv5
+///    (`uuid5(NAMESPACE_URL, "nexus-t3code:<fmt>:<orig_id>:<branch>")`);
+/// 2. Multi-provider T3 Code threads (e.g. Antigravity ACP + Codex + Claude Code peers) into ONE
+///    canonical session with zero duplicate standalone sessions and the authentic T3 thread title!
+pub(crate) fn load_t3_session_lineage(
+    home_root: &Path,
+    existing_standalone_ids: &std::collections::HashSet<String>,
+) -> T3SessionLineage {
+    let mut lineage = T3SessionLineage::default();
     let db_path = home_root
         .join(".t3")
         .join("userdata")
         .join("statev2.sqlite");
     if !db_path.is_file() {
-        return (provider_to_t3, t3_to_providers);
+        return lineage;
     }
     let Ok(ro) = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
-        return (provider_to_t3, t3_to_providers);
+        return lineage;
     };
-    let Ok(mut stmt) = ro.prepare(
-        "SELECT thread_id, provider, payload_json
-         FROM orchestration_v2_projection_provider_threads
-         WHERE thread_id IS NOT NULL",
-    ) else {
-        return (provider_to_t3, t3_to_providers);
-    };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    }) else {
-        return (provider_to_t3, t3_to_providers);
-    };
-    for (t3_tid, provider_col, pjson) in rows.flatten() {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&pjson) else {
-            continue;
-        };
-        let nref = val.get("nativeThreadRef");
-        let driver = nref
-            .and_then(|v| v.get("driver"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| val.get("driver").and_then(serde_json::Value::as_str))
-            .unwrap_or(&provider_col);
-        let Some(harness) = map_t3_driver_to_nexus_harness(driver) else {
-            continue;
-        };
-        let Some(native_id) = nref
-            .and_then(|v| v.get("nativeId"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.starts_with("pending:"))
-        else {
-            continue;
-        };
-        let key = (harness.to_string(), native_id.to_string());
-        provider_to_t3.insert(key.clone(), t3_tid.clone());
-        t3_to_providers.entry(t3_tid).or_default().push(key);
+    let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+
+    // 1. Read thread IDs, human-readable titles, and subagent/delegated-task lineage
+    let mut uuid5_t3_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let thread_sql_full = "SELECT thread_id, COALESCE(title, ''), COALESCE(payload_json, '{}')
+                           FROM orchestration_v2_projection_threads
+                           WHERE deleted_at IS NULL";
+    let thread_sql_fb = "SELECT thread_id, COALESCE(title, ''), '{}'
+                         FROM orchestration_v2_projection_threads
+                         WHERE deleted_at IS NULL";
+    let t_stmt_res = ro
+        .prepare(thread_sql_full)
+        .or_else(|_| ro.prepare(thread_sql_fb));
+    if let Ok(mut stmt) = t_stmt_res {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (tid, title, pjson) in rows.flatten() {
+                let is_subagent_id = tid.starts_with("thread:subagent:")
+                    || tid.starts_with("thread:delegated-task:")
+                    || tid.starts_with("thread:mcp:");
+                let has_parent = serde_json::from_str::<serde_json::Value>(&pjson)
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/lineage/parentThreadId")
+                            .or_else(|| v.get("parentThreadId"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(false);
+                if is_subagent_id || has_parent {
+                    lineage.subagent_t3_ids.insert(tid.clone());
+                }
+                let clean_t = title.trim();
+                if !clean_t.is_empty() && !is_valid_uuid(clean_t) {
+                    lineage.t3_titles.insert(tid.clone(), clean_t.to_string());
+                }
+                if tid.len() == 36 && tid.as_bytes().get(14) == Some(&b'5') {
+                    uuid5_t3_ids.insert(tid);
+                }
+            }
+        }
     }
-    (provider_to_t3, t3_to_providers)
+
+    // 2. Read provider thread links ordered by `first_run_ordinal ASC` (falling back to `rowid ASC`)
+    let pt_sql_ord = "SELECT thread_id, provider, payload_json
+                      FROM orchestration_v2_projection_provider_threads
+                      WHERE thread_id IS NOT NULL
+                      ORDER BY COALESCE(first_run_ordinal, 999999) ASC, rowid ASC";
+    let pt_sql_fb = "SELECT thread_id, provider, payload_json
+                     FROM orchestration_v2_projection_provider_threads
+                     WHERE thread_id IS NOT NULL
+                     ORDER BY rowid ASC";
+    let stmt_res = ro.prepare(pt_sql_ord).or_else(|_| ro.prepare(pt_sql_fb));
+    if let Ok(mut stmt) = stmt_res {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (t3_tid, provider_col, pjson) in rows.flatten() {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&pjson) else {
+                    continue;
+                };
+                let nref = val.get("nativeThreadRef");
+                let driver = nref
+                    .and_then(|v| v.get("driver"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| val.get("driver").and_then(serde_json::Value::as_str))
+                    .unwrap_or(&provider_col);
+                let Some(harness) = map_t3_driver_to_nexus_harness(driver) else {
+                    continue;
+                };
+                let Some(native_id) = nref
+                    .and_then(|v| v.get("nativeId"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("pending:"))
+                else {
+                    continue;
+                };
+                let key = (harness.to_string(), native_id.to_string());
+                lineage.provider_to_t3.insert(key.clone(), t3_tid.clone());
+                let entry = lineage.t3_to_providers.entry(t3_tid).or_default();
+                if !entry.contains(&key) {
+                    entry.push(key);
+                }
+            }
+        }
+    }
+
+    // 3. Deterministic UUIDv5 reverse-matching: link migrated T3 threads directly back to their
+    //    exact pre-existing standalone session UUID (`orig_id`)!
+    if !uuid5_t3_ids.is_empty() {
+        let mut sorted_oids: Vec<&String> = existing_standalone_ids.iter().collect();
+        sorted_oids.sort();
+        for oid in sorted_oids {
+            if lineage.canonical_to_t3.contains_key(oid) {
+                continue;
+            }
+            'fmt_loop: for fmt in MIGRATE_T3_SOURCE_FORMATS {
+                for branch_idx in 1..=2 {
+                    let candidate_t3 =
+                        uuid5_namespace_url(&format!("nexus-t3code:{fmt}:{oid}:{branch_idx}"));
+                    if uuid5_t3_ids.contains(&candidate_t3)
+                        && !lineage.t3_to_canonical_id.contains_key(&candidate_t3)
+                    {
+                        lineage
+                            .t3_to_canonical_id
+                            .insert(candidate_t3.clone(), oid.clone());
+                        lineage
+                            .canonical_to_t3
+                            .insert(oid.clone(), candidate_t3.clone());
+                        lineage.t3_is_migrated_origin.insert(candidate_t3);
+                        break 'fmt_loop;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. For native (non-migrated) multi-provider T3 threads, unify onto the earliest pre-existing
+    //    standalone peer (`claude-code`, `codex`, `gemini-cli`) and record per-harness preferred IDs!
+    let mut t3_ids: Vec<String> = lineage.t3_to_providers.keys().cloned().collect();
+    t3_ids.sort();
+    for t3_tid in t3_ids {
+        if lineage.t3_is_migrated_origin.contains(&t3_tid) {
+            continue;
+        }
+        let Some(peers) = lineage.t3_to_providers.get(&t3_tid).cloned() else {
+            continue;
+        };
+        let mut chosen_canon: Option<String> = None;
+        for (ph, pnid) in &peers {
+            if ph == "antigravity-acp" {
+                continue;
+            }
+            if existing_standalone_ids.contains(pnid) {
+                lineage
+                    .t3_harness_preferred_native_id
+                    .entry((t3_tid.clone(), ph.clone()))
+                    .or_insert_with(|| pnid.clone());
+                if chosen_canon.is_none() {
+                    chosen_canon = Some(pnid.clone());
+                }
+            }
+        }
+        if let Some(canon) = chosen_canon {
+            lineage
+                .t3_to_canonical_id
+                .insert(t3_tid.clone(), canon.clone());
+            lineage.canonical_to_t3.entry(canon).or_insert(t3_tid);
+        } else if let Some((_, first_acp_id)) = peers.iter().find(|(ph, _)| ph == "antigravity-acp")
+        {
+            // Single-provider new T3 Antigravity ACP thread: map its ACP UUID -> t3_tid so
+            // it adopts the clean human T3 thread title (`t3_titles`)!
+            lineage
+                .canonical_to_t3
+                .entry(first_acp_id.clone())
+                .or_insert(t3_tid);
+        }
+    }
+
+    lineage
 }
 
 impl EventStore {
@@ -1614,6 +1890,8 @@ impl EventStore {
         home_root: &Path,
         canon_sid: &str,
         source_harness: &str,
+        lineage: &T3SessionLineage,
+        reproject_stale_existing: bool,
         now_ms: i64,
         probe: &dyn ProcessLivenessProbe,
         report: &mut MeshDiscoveryReport,
@@ -1707,11 +1985,48 @@ impl EventStore {
                 continue;
             }
             if let Some(existing_b) = self.get_binding(canon_sid, sibling_h)? {
-                if existing_b.sync_mode == "read_only_source" || existing_b.projected_sequence > 0 {
+                if !reproject_stale_existing
+                    || existing_b.sync_mode == "read_only_source"
+                    || existing_b.projected_sequence >= head_seq
+                {
                     continue;
+                }
+                let raw_loc = existing_b
+                    .native_locator
+                    .split('#')
+                    .next()
+                    .unwrap_or(&existing_b.native_locator);
+                let sib_path = PathBuf::from(raw_loc);
+                let extra_home = if matches!(
+                    sibling_h.as_str(),
+                    "claude-desktop" | "claude-desktop-3p-code"
+                ) {
+                    Some(home_root.to_path_buf())
+                } else {
+                    infer_extra_home_from_locator(sibling_h, &existing_b.native_locator)
+                };
+                if let Ok(crate::runtime_guards::GuardedProjectOutcome::Projected { .. }) = self
+                    .project_harness_session_guarded(
+                        canon_sid,
+                        sibling_h,
+                        &existing_b.native_session_id,
+                        &sib_path,
+                        extra_home.as_deref(),
+                        &ws_cwd,
+                        now_ms,
+                        &crate::runtime_guards::OsGuiProcessProbe,
+                    )
+                {
+                    report.sibling_projections_created += 1;
+                    if let Some(fresh_sib) = self.get_binding(canon_sid, sibling_h)? {
+                        crate::watcher::prime_binding_cursor_pub(self, &fresh_sib, now_ms);
+                    }
                 }
                 continue;
             }
+            let target_id_base = lineage
+                .preferred_native_id_for_harness(canon_sid, sibling_h)
+                .unwrap_or(canon_sid);
             let (sib_native_id, sib_path, extra_home) = if matches!(
                 sibling_h.as_str(),
                 "claude-desktop" | "claude-desktop-3p-code"
@@ -1723,10 +2038,10 @@ impl EventStore {
                         Some(home_root.to_path_buf()),
                     )
                 } else {
-                    let claude_uuid = if is_valid_uuid(canon_sid) {
-                        canon_sid.to_string()
+                    let claude_uuid = if is_valid_uuid(target_id_base) {
+                        target_id_base.to_string()
                     } else {
-                        deterministic_uuid_v4(&format!("claude:{canon_sid}"))
+                        deterministic_uuid_v4(&format!("claude:{target_id_base}"))
                     };
                     let Some((p, eh)) = derive_sibling_target_paths(
                         home_root,
@@ -1740,10 +2055,10 @@ impl EventStore {
                     (claude_uuid, p, eh)
                 }
             } else if sibling_h == "claude-code" {
-                let claude_uuid = if is_valid_uuid(canon_sid) {
-                    canon_sid.to_string()
+                let claude_uuid = if is_valid_uuid(target_id_base) {
+                    target_id_base.to_string()
                 } else {
-                    deterministic_uuid_v4(&format!("claude:{canon_sid}"))
+                    deterministic_uuid_v4(&format!("claude:{target_id_base}"))
                 };
                 let Some((p, eh)) = derive_sibling_target_paths(
                     home_root,
@@ -1756,10 +2071,10 @@ impl EventStore {
                 };
                 (claude_uuid, p, eh)
             } else if sibling_h == "antigravity" {
-                let ag_uuid = if is_valid_uuid(canon_sid) {
-                    canon_sid.to_string()
+                let ag_uuid = if is_valid_uuid(target_id_base) {
+                    target_id_base.to_string()
                 } else {
-                    deterministic_uuid_v4(&format!("antigravity:{canon_sid}"))
+                    deterministic_uuid_v4(&format!("antigravity:{target_id_base}"))
                 };
                 let Some((p, eh)) = derive_sibling_target_paths(
                     home_root, sibling_h, &ag_uuid, &ws_cwd, &proj_slug,
@@ -1768,10 +2083,10 @@ impl EventStore {
                 };
                 (ag_uuid, p, eh)
             } else if matches!(sibling_h.as_str(), "codex" | "codex-cli" | "codex-app") {
-                let codex_uuid = if is_valid_uuid(canon_sid) {
-                    canon_sid.to_string()
+                let codex_uuid = if is_valid_uuid(target_id_base) {
+                    target_id_base.to_string()
                 } else {
-                    deterministic_uuid_v4(&format!("codex:{canon_sid}"))
+                    deterministic_uuid_v4(&format!("codex:{target_id_base}"))
                 };
                 let Some((p, eh)) = derive_sibling_target_paths(
                     home_root,
@@ -1785,11 +2100,15 @@ impl EventStore {
                 (codex_uuid, p, eh)
             } else {
                 let Some((p, eh)) = derive_sibling_target_paths(
-                    home_root, sibling_h, canon_sid, &ws_cwd, &proj_slug,
+                    home_root,
+                    sibling_h,
+                    target_id_base,
+                    &ws_cwd,
+                    &proj_slug,
                 ) else {
                     continue;
                 };
-                (canon_sid.to_string(), p, eh)
+                (target_id_base.to_string(), p, eh)
             };
             if let Ok(crate::runtime_guards::GuardedProjectOutcome::Projected { .. }) = self
                 .project_harness_session_guarded(
@@ -1828,19 +2147,10 @@ impl EventStore {
             if !home_root.is_dir() {
                 continue;
             }
-            // NEVER touch `~/.t3/userdata/statev2.sqlite` unless `t3code` is explicitly configured in this mesh!
             let mesh_has_t3 = mesh
                 .harnesses
                 .iter()
                 .any(|h| matches!(h.as_str(), "t3code" | "t3-code"));
-            let (provider_to_t3, t3_to_providers) = if mesh_has_t3 {
-                load_t3_provider_thread_links(&home_root)
-            } else {
-                (
-                    std::collections::HashMap::new(),
-                    std::collections::HashMap::new(),
-                )
-            };
             let t3_db_path = home_root
                 .join(".t3")
                 .join("userdata")
@@ -1853,7 +2163,7 @@ impl EventStore {
                 };
 
             // Pre-collect discovered items across all harnesses in this mesh so linked T3 ↔ provider
-            // transcripts can be bound onto the SAME canonical session before projecting siblings!
+            // transcripts and migrated UUIDv5 origins can be unified onto ONE canonical session!
             let mut all_discovered: Vec<DiscoveredNativeSession> = Vec::new();
             let mut by_key: std::collections::HashMap<(String, String), PathBuf> =
                 std::collections::HashMap::new();
@@ -1866,6 +2176,33 @@ impl EventStore {
                     all_discovered.push(item);
                 }
             }
+
+            // Strictly READ-ONLY T3 Code lineage inspection (runs even when `mesh_has_t3 == false`,
+            // NEVER writes a byte to `~/.t3/userdata/statev2.sqlite`) so T3 Code takeovers of older
+            // migrated sessions and multi-provider T3 threads update original sessions in-place!
+            let existing_standalone_ids =
+                collect_existing_standalone_ids(&home_root, &all_discovered);
+            let lineage = load_t3_session_lineage(&home_root, &existing_standalone_ids);
+
+            // Process active T3 `antigravity-acp` continuations of pre-existing origins FIRST so
+            // they bind onto the pre-existing origin UUID and non-destructively append ONLY new
+            // continuation turns onto original native history (zero duplication even at min_mtime=0!).
+            all_discovered.sort_by_key(|item| {
+                if item.harness_id == "antigravity-acp" {
+                    let resolves_existing = lineage
+                        .provider_to_t3
+                        .get(&(item.harness_id.clone(), item.native_session_id.clone()))
+                        .and_then(|t3| lineage.t3_to_canonical_id.get(t3))
+                        .is_some();
+                    if resolves_existing {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                } else {
+                    1u8
+                }
+            });
 
             for item in all_discovered {
                 if self.is_native_session_bound(&item.harness_id, &item.native_session_id)? {
@@ -1895,62 +2232,76 @@ impl EventStore {
                                 }
                             }
                         }
-                        // Before creating missing mesh siblings on an already-bound session (e.g.
-                        // Claude Code bound first by `nexus-hook Stop`), pre-attach any linked
-                        // T3 Code ↔ provider counterpart onto the SAME canonical session so we
-                        // NEVER spawn a duplicate sibling thread or file!
-                        if item.harness_id == "t3code" {
-                            if let Some(peers) = t3_to_providers.get(&item.native_session_id) {
-                                for (ph, pnid) in peers {
-                                    if self.get_binding(&canon_sid, ph)?.is_none() {
-                                        if let Some(ploc) = by_key.get(&(ph.clone(), pnid.clone()))
-                                        {
-                                            let _ = self.bind_harness_session(
-                                                &canon_sid,
-                                                ph,
-                                                pnid,
-                                                &ploc.to_string_lossy(),
-                                                "cow_mirror",
-                                                now_ms,
-                                            );
-                                            let _ = self.ingest_jsonl_delta(
-                                                &canon_sid, ph, pnid, ploc, None, now_ms, probe,
-                                            );
-                                            if let Some(pb) = self.get_binding(&canon_sid, ph)? {
-                                                crate::watcher::prime_binding_cursor_pub(
-                                                    self, &pb, now_ms,
+                        if mesh_has_t3 {
+                            // Before creating missing mesh siblings on an already-bound session (e.g.
+                            // Claude Code bound first by `nexus-hook Stop`), pre-attach any linked
+                            // T3 Code ↔ provider counterpart onto the SAME canonical session so we
+                            // NEVER spawn a duplicate sibling thread or file!
+                            if item.harness_id == "t3code" {
+                                if let Some(peers) =
+                                    lineage.t3_to_providers.get(&item.native_session_id)
+                                {
+                                    for (ph, pnid) in peers {
+                                        if self.get_binding(&canon_sid, ph)?.is_none() {
+                                            if let Some(ploc) =
+                                                by_key.get(&(ph.clone(), pnid.clone()))
+                                            {
+                                                let bind_mode = if ph == "antigravity-acp" {
+                                                    "read_only_source"
+                                                } else {
+                                                    "cow_mirror"
+                                                };
+                                                let _ = self.bind_harness_session(
+                                                    &canon_sid,
+                                                    ph,
+                                                    pnid,
+                                                    &ploc.to_string_lossy(),
+                                                    bind_mode,
+                                                    now_ms,
                                                 );
+                                                let _ = self.ingest_jsonl_delta(
+                                                    &canon_sid, ph, pnid, ploc, None, now_ms, probe,
+                                                );
+                                                if let Some(pb) =
+                                                    self.get_binding(&canon_sid, ph)?
+                                                {
+                                                    crate::watcher::prime_binding_cursor_pub(
+                                                        self, &pb, now_ms,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        } else if let Some(t3_tid) = provider_to_t3
-                            .get(&(item.harness_id.clone(), item.native_session_id.clone()))
-                        {
-                            if t3_db_path.is_file()
-                                && self.get_binding(&canon_sid, "t3code")?.is_none()
+                            } else if let Some(t3_tid) = lineage
+                                .provider_to_t3
+                                .get(&(item.harness_id.clone(), item.native_session_id.clone()))
                             {
-                                let t3_loc = format!("{}#thread={t3_tid}", t3_db_path.display());
-                                let _ = self.bind_harness_session(
-                                    &canon_sid,
-                                    "t3code",
-                                    t3_tid,
-                                    &t3_loc,
-                                    "cow_mirror",
-                                    now_ms,
-                                );
-                                let _ = self.ingest_jsonl_delta(
-                                    &canon_sid,
-                                    "t3code",
-                                    t3_tid,
-                                    &t3_db_path,
-                                    None,
-                                    now_ms,
-                                    probe,
-                                );
-                                if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
-                                    crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
+                                if t3_db_path.is_file()
+                                    && self.get_binding(&canon_sid, "t3code")?.is_none()
+                                {
+                                    let t3_loc =
+                                        format!("{}#thread={t3_tid}", t3_db_path.display());
+                                    let _ = self.bind_harness_session(
+                                        &canon_sid,
+                                        "t3code",
+                                        t3_tid,
+                                        &t3_loc,
+                                        "cow_mirror",
+                                        now_ms,
+                                    );
+                                    let _ = self.ingest_jsonl_delta(
+                                        &canon_sid,
+                                        "t3code",
+                                        t3_tid,
+                                        &t3_db_path,
+                                        None,
+                                        now_ms,
+                                        probe,
+                                    );
+                                    if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
+                                        crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
+                                    }
                                 }
                             }
                         }
@@ -1961,6 +2312,8 @@ impl EventStore {
                             &home_root,
                             &canon_sid,
                             &item.harness_id,
+                            &lineage,
+                            false,
                             now_ms,
                             probe,
                             &mut report,
@@ -1969,8 +2322,50 @@ impl EventStore {
                     continue;
                 }
 
-                // Unify `claude-code` <-> `claude-desktop` and `antigravity-acp` <-> `antigravity`
-                // when they share the SAME native UUID!
+                let item_t3_tid = lineage
+                    .provider_to_t3
+                    .get(&(item.harness_id.clone(), item.native_session_id.clone()))
+                    .cloned();
+                // Skip T3 Code delegated subagent / MCP helper threads so they never clutter
+                // top-level standalone Antigravity / Codex / Claude / Gemini sidebars!
+                if item_t3_tid
+                    .as_deref()
+                    .map(|t3| lineage.subagent_t3_ids.contains(t3))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let item_lineage_canon = item_t3_tid
+                    .as_deref()
+                    .and_then(|t3| lineage.t3_to_canonical_id.get(t3))
+                    .cloned();
+
+                // Guard: skip secondary/transient T3-spawned standalone peer threads (e.g. an empty
+                // Codex peer created after switching providers on a migrated session that already
+                // owns its pre-existing Codex origin UUID!) so they NEVER spawn duplicates or hijack
+                // the authoritative standalone harness binding.
+                if !matches!(
+                    item.harness_id.as_str(),
+                    "antigravity-acp" | "t3code" | "t3-code"
+                ) {
+                    if let (Some(ref t3_tid), Some(ref resolved_canon)) =
+                        (&item_t3_tid, &item_lineage_canon)
+                    {
+                        let auth_id = if lineage.t3_is_migrated_origin.contains(t3_tid) {
+                            resolved_canon.as_str()
+                        } else {
+                            lineage
+                                .preferred_native_id_for_harness(resolved_canon, &item.harness_id)
+                                .unwrap_or(resolved_canon.as_str())
+                        };
+                        if item.native_session_id != auth_id {
+                            continue;
+                        }
+                    }
+                }
+
+                // Unify `claude-code` <-> `claude-desktop`, `antigravity-acp` <-> `antigravity`,
+                // AND T3 Code lineage peers onto any already-bound canonical session!
                 let linked_existing_canon: Option<String> = if matches!(
                     item.harness_id.as_str(),
                     "claude-desktop" | "claude-desktop-3p-code"
@@ -2005,16 +2400,19 @@ impl EventStore {
                         .flatten()
                     })
                     .or_else(|| {
-                        provider_to_t3
-                            .get(&(item.harness_id.clone(), item.native_session_id.clone()))
-                            .and_then(|t3_tid| {
+                        if mesh_has_t3 {
+                            item_t3_tid.as_deref().and_then(|t3_tid| {
                                 self.lookup_bound_canonical_session_id("t3code", t3_tid)
                                     .ok()
                                     .flatten()
                             })
+                        } else {
+                            None
+                        }
                     })
                 } else if item.harness_id == "t3code" {
-                    t3_to_providers
+                    lineage
+                        .t3_to_providers
                         .get(&item.native_session_id)
                         .and_then(|peers| {
                             peers.iter().find_map(|(ph, pnid)| {
@@ -2023,15 +2421,24 @@ impl EventStore {
                                     .flatten()
                             })
                         })
+                } else if mesh_has_t3 {
+                    item_t3_tid.as_deref().and_then(|t3_tid| {
+                        self.lookup_bound_canonical_session_id("t3code", t3_tid)
+                            .ok()
+                            .flatten()
+                    })
                 } else {
-                    provider_to_t3
-                        .get(&(item.harness_id.clone(), item.native_session_id.clone()))
-                        .and_then(|t3_tid| {
-                            self.lookup_bound_canonical_session_id("t3code", t3_tid)
-                                .ok()
-                                .flatten()
-                        })
-                };
+                    None
+                }
+                .or_else(|| {
+                    item_lineage_canon.as_ref().and_then(|rc| {
+                        if self.session_metadata(rc).ok().flatten().is_some() {
+                            Some(rc.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
 
                 if let Some(existing_canon) = linked_existing_canon {
                     let loc_str = if item.harness_id == "t3code" {
@@ -2069,6 +2476,14 @@ impl EventStore {
                             now_ms,
                             probe,
                         );
+                        if let Some(t3_title) = item_t3_tid
+                            .as_deref()
+                            .and_then(|t3| lineage.t3_titles.get(t3))
+                            .map(String::as_str)
+                            .or_else(|| lineage.title_for_canon(&existing_canon))
+                        {
+                            let _ = self.update_session_title(&existing_canon, t3_title, now_ms);
+                        }
                         if let Some(b) = self.get_binding(&existing_canon, &item.harness_id)? {
                             crate::watcher::prime_binding_cursor_pub(self, &b, now_ms);
                         }
@@ -2078,6 +2493,8 @@ impl EventStore {
                         &home_root,
                         &existing_canon,
                         &item.harness_id,
+                        &lineage,
+                        true,
                         now_ms,
                         probe,
                         &mut report,
@@ -2095,13 +2512,16 @@ impl EventStore {
                     }
                 }
 
-                // Clean native UUID canonical session ID — NEVER invent synthetic `mesh-*` IDs!
-                let canon_sid = if is_valid_uuid(&item.native_session_id) {
-                    item.native_session_id.clone()
-                } else {
-                    let seed = format!("{}:{}", item.harness_id, item.native_session_id);
-                    deterministic_uuid_v4(&seed)
-                };
+                // Resolve canonical session ID: prefer T3 takeover origin / unified peer UUID so
+                // continuing an existing session updates it IN-PLACE with zero duplicates!
+                let canon_sid = item_lineage_canon.unwrap_or_else(|| {
+                    if is_valid_uuid(&item.native_session_id) {
+                        item.native_session_id.clone()
+                    } else {
+                        let seed = format!("{}:{}", item.harness_id, item.native_session_id);
+                        deterministic_uuid_v4(&seed)
+                    }
+                });
 
                 let ingest_res = self.ingest_jsonl_delta(
                     &canon_sid,
@@ -2118,55 +2538,68 @@ impl EventStore {
                 if ing.events_appended == 0 && self.session_head_sequence(&canon_sid)? == 0 {
                     continue;
                 }
+                if let Some(t3_title) = item_t3_tid
+                    .as_deref()
+                    .and_then(|t3| lineage.t3_titles.get(t3))
+                    .map(String::as_str)
+                    .or_else(|| lineage.title_for_canon(&canon_sid))
+                {
+                    let _ = self.update_session_title(&canon_sid, t3_title, now_ms);
+                }
                 report.new_sessions_discovered += 1;
 
                 // Pre-bind any linked T3 ↔ provider counterpart discovered in the SAME mesh pass
-                // so `ensure_mesh_project_and_missing_siblings` NEVER creates a duplicate file/thread!
-                if item.harness_id == "t3code" {
-                    if let Some(peers) = t3_to_providers.get(&item.native_session_id) {
-                        for (ph, pnid) in peers {
-                            if let Some(ploc) = by_key.get(&(ph.clone(), pnid.clone())) {
-                                let _ = self.bind_harness_session(
-                                    &canon_sid,
-                                    ph,
-                                    pnid,
-                                    &ploc.to_string_lossy(),
-                                    "cow_mirror",
-                                    now_ms,
-                                );
-                                let _ = self.ingest_jsonl_delta(
-                                    &canon_sid, ph, pnid, ploc, None, now_ms, probe,
-                                );
-                                if let Some(pb) = self.get_binding(&canon_sid, ph)? {
-                                    crate::watcher::prime_binding_cursor_pub(self, &pb, now_ms);
+                // (ONLY when `mesh_has_t3` is explicitly configured!).
+                if mesh_has_t3 {
+                    if item.harness_id == "t3code" {
+                        if let Some(peers) = lineage.t3_to_providers.get(&item.native_session_id) {
+                            for (ph, pnid) in peers {
+                                if let Some(ploc) = by_key.get(&(ph.clone(), pnid.clone())) {
+                                    let bind_mode = if ph == "antigravity-acp" {
+                                        "read_only_source"
+                                    } else {
+                                        "cow_mirror"
+                                    };
+                                    let _ = self.bind_harness_session(
+                                        &canon_sid,
+                                        ph,
+                                        pnid,
+                                        &ploc.to_string_lossy(),
+                                        bind_mode,
+                                        now_ms,
+                                    );
+                                    let _ = self.ingest_jsonl_delta(
+                                        &canon_sid, ph, pnid, ploc, None, now_ms, probe,
+                                    );
+                                    if let Some(pb) = self.get_binding(&canon_sid, ph)? {
+                                        crate::watcher::prime_binding_cursor_pub(self, &pb, now_ms);
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if let Some(t3_tid) =
-                    provider_to_t3.get(&(item.harness_id.clone(), item.native_session_id.clone()))
-                {
-                    if t3_db_path.is_file() {
-                        let t3_loc = format!("{}#thread={t3_tid}", t3_db_path.display());
-                        let _ = self.bind_harness_session(
-                            &canon_sid,
-                            "t3code",
-                            t3_tid,
-                            &t3_loc,
-                            "cow_mirror",
-                            now_ms,
-                        );
-                        let _ = self.ingest_jsonl_delta(
-                            &canon_sid,
-                            "t3code",
-                            t3_tid,
-                            &t3_db_path,
-                            None,
-                            now_ms,
-                            probe,
-                        );
-                        if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
-                            crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
+                    } else if let Some(ref t3_tid) = item_t3_tid {
+                        if t3_db_path.is_file() {
+                            let t3_loc = format!("{}#thread={t3_tid}", t3_db_path.display());
+                            let _ = self.bind_harness_session(
+                                &canon_sid,
+                                "t3code",
+                                t3_tid,
+                                &t3_loc,
+                                "cow_mirror",
+                                now_ms,
+                            );
+                            let _ = self.ingest_jsonl_delta(
+                                &canon_sid,
+                                "t3code",
+                                t3_tid,
+                                &t3_db_path,
+                                None,
+                                now_ms,
+                                probe,
+                            );
+                            if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
+                                crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
+                            }
                         }
                     }
                 }
@@ -2176,6 +2609,8 @@ impl EventStore {
                     &home_root,
                     &canon_sid,
                     &item.harness_id,
+                    &lineage,
+                    false,
                     now_ms,
                     probe,
                     &mut report,

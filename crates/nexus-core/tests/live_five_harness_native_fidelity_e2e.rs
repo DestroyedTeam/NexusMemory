@@ -950,3 +950,622 @@ fn lossless_claude_code_origin_codex_rollout_reuse_and_t3_antigravity_acp_read_o
         .unwrap()
         .contains("Turn 2 dynamic sync verified"));
 }
+
+#[test]
+fn t3_takeover_lineage_unifies_migrated_origin_and_appends_in_place_without_duplicates() {
+    // 1. Cryptographic RFC 4122 UUIDv5 parity with Python `uuid.uuid5(uuid.NAMESPACE_URL, ...)`
+    let orig_uuid = "01a0b8fc-631c-7cc0-bbeb-c8681babfabf";
+    let t3_migrated_tid = nexus_core::adapters::uuid5_namespace_url(&format!(
+        "nexus-t3code:antigravity_transcript:{orig_uuid}:1"
+    ));
+    assert_eq!(t3_migrated_tid, "c1f46ab0-b458-5dd9-b2f0-8186801355c3");
+
+    let tmp = TempDirGuard::new("t3-takeover-lineage");
+    let home = tmp.path().join("home");
+    let repo_dir = tmp.path().join("Real World Interaction");
+    let wt_dir = home.join(".t3/worktrees/Real World Interaction/t3-wt-rwi");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&wt_dir).unwrap();
+    let main_repo_str =
+        nexus_core::adapters::canonicalize_workspace_cwd(&repo_dir.to_string_lossy());
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {main_repo_str}/.git/worktrees/t3-wt-rwi\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(repo_dir.join(".git/worktrees/t3-wt-rwi")).unwrap();
+
+    let now_ms = 1_796_360_000_000i64;
+    let probe = nexus_core::coordinator::OsProcessProbe;
+    let store_path = tmp.path().join("canonical.sqlite");
+    let mut store = EventStore::open(&store_path).unwrap();
+
+    // 2. Seed pre-existing standalone Antigravity DB under `orig_uuid` with 5 native steps
+    //    (including a non-14/15 native tool step at idx=2 that MUST survive untouched!)
+    let ag_root = home.join(".gemini/antigravity");
+    let ag_sum_db = ag_root.join("conversation_summaries.db");
+    init_antigravity_summaries_db(&ag_sum_db);
+    let ag_orig_db = ag_root.join(format!("conversations/{orig_uuid}.db"));
+    let orig_uri = nexus_core::antigravity_native::encode_antigravity_file_uri(&main_repo_str);
+    let orig_ag_turns = vec![
+        (
+            "user".to_string(),
+            "Original native AG turn 0".to_string(),
+            "2026-10-01T10:00:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Original native AG reply 1".to_string(),
+            "2026-10-01T10:00:05Z".to_string(),
+        ),
+    ];
+    let orig_traj_blob = nexus_core::antigravity_native::write_antigravity_conv_db(
+        &ag_orig_db,
+        orig_uuid,
+        "11111111-2222-4333-8444-555555555555",
+        "proj-rwi-orig",
+        &orig_uri,
+        &orig_ag_turns,
+        now_ms - 86_400_000,
+        now_ms - 86_400_000,
+    )
+    .unwrap();
+    // Insert 3 extra native steps (idx 2 = tool step_type 9, idx 3 = user, idx 4 = assistant)
+    {
+        let conn = Connection::open(&ag_orig_db).unwrap();
+        conn.execute(
+            "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format)
+             VALUES (2, 9, 3, 0, X'0102', X'deadbeef', 0)",
+            [],
+        )
+        .unwrap();
+        let (um, up) = nexus_core::antigravity_native::encode_user_step_blobs(
+            "Original native AG turn 3",
+            "33333333-3333-4333-8333-333333333333",
+            now_ms - 86_000_000,
+        );
+        let (am, ap) = nexus_core::antigravity_native::encode_planner_step_blobs(
+            "Original native AG reply 4",
+            "44444444-4444-4444-8444-444444444444",
+            now_ms - 85_995_000,
+        );
+        conn.execute(
+            "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format)
+             VALUES (3, 14, 3, 0, ?1, ?2, 0)",
+            rusqlite::params![um, up],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format)
+             VALUES (4, 15, 3, 0, ?1, ?2, 0)",
+            rusqlite::params![am, ap],
+        )
+        .unwrap();
+    }
+    let orig_raw_sum = nexus_core::antigravity_native::encode_raw_summary_blob(
+        "Real World Interaction：Mac端",
+        5,
+        now_ms - 86_400_000,
+        now_ms - 85_995_000,
+        now_ms - 86_000_000,
+        3,
+        "11111111-2222-4333-8444-555555555555",
+        &orig_uri,
+        &orig_traj_blob,
+    );
+    nexus_core::antigravity_native::upsert_antigravity_summary_and_fts(
+        &ag_sum_db,
+        orig_uuid,
+        "Real World Interaction：Mac端",
+        "Original native AG reply 4",
+        &orig_uri,
+        &main_repo_str,
+        "proj-rwi-orig",
+        "Real World Interaction",
+        "",
+        "",
+        &orig_ag_turns,
+        3,
+        now_ms - 86_000_000,
+        now_ms - 85_995_000,
+        &orig_raw_sum,
+    )
+    .unwrap();
+    // Also seed Antigravity's `agyhub_summaries_proto.pb` with the stale 5-step summary + an
+    // unrelated conversation so we prove Nexus updates `orig_uuid` in-place while preserving others!
+    let agyhub_pb = ag_root.join("agyhub_summaries_proto.pb");
+    fs::write(&agyhub_pb, b"").unwrap();
+    nexus_core::antigravity_native::upsert_agyhub_summaries_proto(
+        &ag_root,
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        &orig_raw_sum,
+    )
+    .unwrap();
+    nexus_core::antigravity_native::upsert_agyhub_summaries_proto(
+        &ag_root,
+        orig_uuid,
+        &orig_raw_sum,
+    )
+    .unwrap();
+
+    // 3. Seed pre-existing Codex paginated `state_5.sqlite` + `thread_history_1.sqlite` under
+    //    `orig_uuid` with 2 native turns AND NO `.jsonl` on disk (compressed/archived rollout!)
+    let codex_home = home.join(".codex");
+    fs::create_dir_all(codex_home.join("sessions/2026/10/08")).unwrap();
+    let state5 = codex_home.join("state_5.sqlite");
+    let hist_db = codex_home.join("thread_history_1.sqlite");
+    init_codex_0173_dbs(&codex_home, "proj-rwi-orig", &main_repo_str);
+    let missing_rollout = codex_home.join(format!(
+        "sessions/2026/10/08/rollout-2026-10-08T15-10-37-{orig_uuid}.jsonl"
+    ));
+    {
+        let s5 = Connection::open(&state5).unwrap();
+        s5.execute(
+            "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, history_mode, recency_at, recency_at_ms)
+             VALUES (?1, ?2, 1790000000, 1790000100, 'cli', 'openai', ?3, 'Original Codex RWI Title', '{}', 'on-request', 'paginated', 1790000100, 1790000100000)",
+            rusqlite::params![orig_uuid, missing_rollout.to_string_lossy().as_ref(), &main_repo_str],
+        )
+        .unwrap();
+        let ch = Connection::open(&hist_db).unwrap();
+        ch.execute(
+            "INSERT INTO thread_turns(thread_id, turn_id, rollout_ordinal, status, started_at, completed_at, duration_ms, first_user_item_id, final_agent_item_id, rollout_byte_offset, rollout_end_ordinal, rollout_end_byte_offset, root_turn_id)
+             VALUES (?1, 'orig-turn-1', 1, 'completed', 1790000000, 1790000010, 10000, 'u1', 'a1', 100, 5, 500, 'orig-turn-1'),
+                    (?1, 'orig-turn-2', 6, 'completed', 1790000020, 1790000030, 10000, 'u2', 'a2', 500, 10, 1000, 'orig-turn-2')",
+            [orig_uuid],
+        )
+        .unwrap();
+        ch.execute(
+            "INSERT INTO thread_items(thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal, started_at_ms, completed_at_ms)
+             VALUES (?1, 'orig-turn-1', 'u1', 2, 1790000000000, '{\"type\":\"userMessage\",\"id\":\"u1\"}', 'userMessage', 2, 1790000000000, 1790000000000),
+                    (?1, 'orig-turn-2', 'u2', 7, 1790000020000, '{\"type\":\"userMessage\",\"id\":\"u2\"}', 'userMessage', 7, 1790000020000, 1790000020000)",
+            [orig_uuid],
+        )
+        .unwrap();
+        ch.execute(
+            "INSERT INTO thread_history_projection_state(thread_id, next_rollout_byte_offset, next_rollout_ordinal)
+             VALUES (?1, 1024, 11)",
+            [orig_uuid],
+        )
+        .unwrap();
+    }
+
+    // 4. Seed pre-existing Claude Code `.jsonl` under an older project dir alias with native `thinking`!
+    let cc_old_dir = home.join(".claude/projects/-old-alias-rwi");
+    fs::create_dir_all(&cc_old_dir).unwrap();
+    let cc_orig_jsonl = cc_old_dir.join(format!("{orig_uuid}.jsonl"));
+    let orig_cc_uuid = "99999999-8888-4777-8666-555555555555";
+    let orig_cc_content = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "parentUuid": Value::Null,
+            "isSidechain": false,
+            "cwd": &main_repo_str,
+            "sessionId": orig_uuid,
+            "uuid": "88888888-7777-4666-8555-444444444444",
+            "timestamp": "2026-10-01T10:00:00Z",
+            "type": "user",
+            "message": {"role": "user", "content": "Original native CC turn"}
+        }),
+        serde_json::json!({
+            "parentUuid": "88888888-7777-4666-8555-444444444444",
+            "isSidechain": false,
+            "cwd": &main_repo_str,
+            "sessionId": orig_uuid,
+            "uuid": orig_cc_uuid,
+            "timestamp": "2026-10-01T10:00:05Z",
+            "type": "assistant",
+            "message": {
+                "id": "msg_orig_cc",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Native thinking block preserved forever"},
+                    {"type": "text", "text": "Original native CC reply"}
+                ]
+            }
+        })
+    );
+    fs::write(&cc_orig_jsonl, &orig_cc_content).unwrap();
+    let cd_dir = home.join("Library/Application Support/Claude/claude-code-sessions/org-1/usr-1");
+    fs::create_dir_all(&cd_dir).unwrap();
+    // Seed a pre-existing Claude Desktop index whose filename (`local_<desktop_uuid>.json`)
+    // differs from `cliSessionId` (`orig_uuid`) — Nexus MUST update it in-place with zero duplicate!
+    let cd_existing_idx = cd_dir.join("local_8db1feef-170d-4718-ba5e-772eebf81e37.json");
+    fs::write(
+        &cd_existing_idx,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "sessionId": "local_8db1feef-170d-4718-ba5e-772eebf81e37",
+            "cliSessionId": orig_uuid,
+            "sessionMode": "code",
+            "title": "RWI Mac 端：本地服务进程与启动恢复",
+            "cwd": &main_repo_str,
+            "originCwd": &main_repo_str,
+            "createdAt": now_ms - 86_400_000,
+            "lastActivityAt": now_ms - 86_400_000,
+            "isArchived": false,
+            "importedFrom": "codex"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 5. Seed T3 Code `statev2.sqlite` (read-only!) linking migrated `t3_migrated_tid` ->
+    //    active `antigravity-acp` UUID `acp_uuid` + transient empty Codex peer `transient_cx_uuid`
+    let acp_uuid = "eee14a11-4278-4a1d-bb7c-176226e22ba9";
+    let transient_cx_uuid = "01a2361c-74ef-7811-9954-084ae4be2689";
+    let transient_cx_rollout = codex_home.join(format!(
+        "sessions/2026/12/02/rollout-2026-12-02T17-36-04-{transient_cx_uuid}.jsonl"
+    ));
+    fs::create_dir_all(transient_cx_rollout.parent().unwrap()).unwrap();
+    fs::write(
+        &transient_cx_rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-02T17:36:04Z",
+                "type": "session_meta",
+                "payload": {"id": transient_cx_uuid, "cwd": &main_repo_str}
+            })
+        ),
+    )
+    .unwrap();
+
+    let t3_db = home.join(".t3/userdata/statev2.sqlite");
+    fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
+    {
+        let t3 = Connection::open(&t3_db).unwrap();
+        t3.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_threads (
+                 thread_id TEXT PRIMARY KEY,
+                 title TEXT,
+                 updated_at TEXT,
+                 deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                 id TEXT PRIMARY KEY,
+                 thread_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 first_run_ordinal INTEGER,
+                 payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        t3.execute(
+            "INSERT INTO orchestration_v2_projection_threads(thread_id, title, updated_at, deleted_at)
+             VALUES (?1, 'Real World Interaction：Mac端', '2026-12-03T17:00:00Z', NULL)",
+            [&t3_migrated_tid],
+        )
+        .unwrap();
+        t3.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads(id, thread_id, provider, first_run_ordinal, payload_json)
+             VALUES ('pt-1', ?1, 'antigravity', 1, ?2),
+                    ('pt-2', ?1, 'magpie-codex', 21, ?3)",
+            rusqlite::params![
+                &t3_migrated_tid,
+                serde_json::json!({"nativeThreadRef": {"driver": "antigravity", "nativeId": acp_uuid}}).to_string(),
+                serde_json::json!({"nativeThreadRef": {"driver": "codex", "nativeId": transient_cx_uuid}}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // 6. Seed active T3 embedded `antigravity-acp` DB with a T3 Context handoff preamble + real turn 1
+    let acp_root = home.join(".t3/userdata/providers/antigravity/prof-test/antigravity-acp");
+    let acp_sum_db = acp_root.join("conversation_summaries.db");
+    init_antigravity_summaries_db(&acp_sum_db);
+    let acp_conv_db = acp_root.join(format!("conversations/{acp_uuid}.db"));
+    let wt_uri =
+        nexus_core::antigravity_native::encode_antigravity_file_uri(&wt_dir.to_string_lossy());
+    let handoff_wrapped = "<t3_code_instructions>\nT3 rules\n</t3_code_instructions>\n\n<user_request>\nContext handoff (manual_context):\nProvider context handoff. Thread: c1f46ab0.\nLong prior summary...\n\nUser message:\nLive T3 takeover continuation prompt 1\n</user_request>";
+    let acp_t1 = vec![
+        (
+            "user".to_string(),
+            handoff_wrapped.to_string(),
+            "2026-12-03T17:00:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Live T3 takeover reply 1".to_string(),
+            "2026-12-03T17:00:05Z".to_string(),
+        ),
+    ];
+    nexus_core::antigravity_native::write_antigravity_conv_db(
+        &acp_conv_db,
+        acp_uuid,
+        acp_uuid,
+        "proj-wt",
+        &wt_uri,
+        &acp_t1,
+        now_ms,
+        now_ms + 500,
+    )
+    .unwrap();
+    let acp_raw_sum = nexus_core::antigravity_native::encode_raw_summary_blob(
+        "Reviewing RWI Sessions fragment",
+        2,
+        now_ms,
+        now_ms + 500,
+        now_ms,
+        0,
+        acp_uuid,
+        &wt_uri,
+        &[],
+    );
+    nexus_core::antigravity_native::upsert_antigravity_summary_and_fts(
+        &acp_sum_db,
+        acp_uuid,
+        "Reviewing RWI Sessions fragment",
+        "Live T3 takeover reply 1",
+        &wt_uri,
+        &wt_dir.to_string_lossy(),
+        "proj-wt",
+        "Real World Interaction",
+        "",
+        "",
+        &acp_t1,
+        0,
+        now_ms,
+        now_ms + 500,
+        &acp_raw_sum,
+    )
+    .unwrap();
+    let acp_bytes_before = fs::read(&acp_conv_db).unwrap();
+    let t3_db_bytes_before = fs::read(&t3_db).unwrap();
+
+    // 7. Register strict 5-harness mesh (NO `t3code` write target!) & run discovery
+    store
+        .register_session_watch_mesh(
+            "mesh-t3-takeover",
+            &home,
+            None,
+            "",
+            &LIVE_FIVE_HARNESSES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            true,
+            now_ms,
+        )
+        .unwrap();
+    let disc = store
+        .run_session_mesh_discovery_pass(now_ms + 1_000, &probe)
+        .unwrap();
+    assert!(disc.new_sessions_discovered >= 1);
+
+    // ZERO duplicate sessions under `acp_uuid` or `transient_cx_uuid`!
+    assert!(store.session_metadata(acp_uuid).unwrap().is_none());
+    assert!(store.session_metadata(transient_cx_uuid).unwrap().is_none());
+    assert!(!ag_root
+        .join(format!("conversations/{acp_uuid}.db"))
+        .exists());
+
+    // Unified under exact migrated origin `orig_uuid` with authentic T3 thread title!
+    let meta = store
+        .session_metadata(orig_uuid)
+        .unwrap()
+        .expect("migrated origin canonical session must exist");
+    assert_eq!(meta.title, "Real World Interaction：Mac端");
+    assert_eq!(
+        store
+            .get_binding(orig_uuid, "antigravity-acp")
+            .unwrap()
+            .unwrap()
+            .sync_mode,
+        "read_only_source"
+    );
+    // Strict read-only invariant on `~/.t3/userdata/`!
+    assert_eq!(fs::read(&acp_conv_db).unwrap(), acp_bytes_before);
+    assert_eq!(fs::read(&t3_db).unwrap(), t3_db_bytes_before);
+
+    // Standalone Antigravity: all 5 original steps (including step_type=9 at idx=2!) INTACT + 2 new continuation steps!
+    {
+        let conn = Connection::open(&ag_orig_db).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 7, "5 original native steps + 2 T3 continuation steps");
+        let tool_type: i64 = conn
+            .query_row("SELECT step_type FROM steps WHERE idx = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            tool_type, 9,
+            "native non-14/15 tool step must remain untouched"
+        );
+        let (decoded_turns, _) =
+            nexus_core::antigravity_native::read_antigravity_conv_db_turns(&ag_orig_db, -1, now_ms)
+                .unwrap();
+        assert_eq!(decoded_turns.len(), 6);
+        assert_eq!(decoded_turns[0].text, "Original native AG turn 0");
+        assert_eq!(
+            decoded_turns[4].text,
+            "Live T3 takeover continuation prompt 1"
+        );
+        assert_eq!(decoded_turns[5].text, "Live T3 takeover reply 1");
+        let sconn = Connection::open(&ag_sum_db).unwrap();
+        let (stitle, scnt): (String, i64) = sconn
+            .query_row(
+                "SELECT title, step_count FROM conversation_summaries WHERE conversation_id = ?1",
+                [orig_uuid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stitle, "Real World Interaction：Mac端");
+        assert_eq!(scnt, 7);
+        // Verify `agyhub_summaries_proto.pb` ALSO updated `orig_uuid` to step_count=7 while keeping other entries!
+        let hub_bytes = fs::read(&agyhub_pb).unwrap();
+        let hub_fields = decode_pb_fields(&hub_bytes).unwrap();
+        assert_eq!(
+            hub_fields.len(),
+            2,
+            "must preserve unrelated hub entry + updated orig_uuid"
+        );
+        let mut saw_orig_7 = false;
+        let mut saw_other = false;
+        for (fn_num, val) in hub_fields {
+            if fn_num == 1 {
+                if let nexus_core::antigravity_native::PbValue::Bytes(eb) = val {
+                    let sub = decode_pb_fields(&eb).unwrap();
+                    let id = sub.iter().find_map(|(k, v)| {
+                        if *k == 1 {
+                            if let nexus_core::antigravity_native::PbValue::Bytes(b) = v {
+                                return String::from_utf8(b.clone()).ok();
+                            }
+                        }
+                        None
+                    });
+                    let summary_b = sub.iter().find_map(|(k, v)| {
+                        if *k == 2 {
+                            if let nexus_core::antigravity_native::PbValue::Bytes(b) = v {
+                                return Some(b.clone());
+                            }
+                        }
+                        None
+                    });
+                    if id.as_deref() == Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") {
+                        saw_other = true;
+                    } else if id.as_deref() == Some(orig_uuid) {
+                        let sf = decode_pb_fields(&summary_b.unwrap()).unwrap();
+                        let sc = sf.iter().find_map(|(k, v)| {
+                            if *k == 2 {
+                                if let nexus_core::antigravity_native::PbValue::Varint(n) = v {
+                                    return Some(*n);
+                                }
+                            }
+                            None
+                        });
+                        assert_eq!(
+                            sc,
+                            Some(7),
+                            "agyhub_summaries_proto.pb must reflect updated step_count=7"
+                        );
+                        saw_orig_7 = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_orig_7 && saw_other);
+    }
+
+    // Standalone Codex: 2 original turns UNTOUCHED + 1 continuation turn appended in `thread_history_1.sqlite`
+    // AND missing archived `.jsonl` was NOT created as a truncated stub!
+    assert!(
+        !missing_rollout.exists(),
+        "must not create truncated rollout file when original paginated rollout was compressed/removed"
+    );
+    {
+        let ch = Connection::open(&hist_db).unwrap();
+        let tcnt: i64 = ch
+            .query_row(
+                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?1",
+                [orig_uuid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tcnt, 3, "2 original native turns + 1 T3 continuation turn");
+        let orig_exists: i64 = ch
+            .query_row(
+                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?1 AND turn_id IN ('orig-turn-1', 'orig-turn-2')",
+                [orig_uuid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orig_exists, 2);
+    }
+
+    // Standalone Claude Code + Desktop: exact original bytes preserved + continuation chained onto `orig_cc_uuid`!
+    let cc_after_1 = fs::read_to_string(&cc_orig_jsonl).unwrap();
+    assert!(cc_after_1.starts_with(&orig_cc_content));
+    assert!(cc_after_1.contains("Native thinking block preserved forever"));
+    assert!(cc_after_1.contains("Live T3 takeover continuation prompt 1"));
+    assert!(cc_after_1.contains(&format!("\"parentUuid\":\"{orig_cc_uuid}\"")));
+    assert!(!cc_after_1.contains("Context handoff (manual_context)"));
+    assert!(
+        !cd_dir.join(format!("local_{orig_uuid}.json")).exists(),
+        "must update existing local_<desktop_uuid>.json in-place instead of creating duplicate local_<cli_sid>.json"
+    );
+    let cd_val: Value =
+        serde_json::from_str(&fs::read_to_string(&cd_existing_idx).unwrap()).unwrap();
+    assert_eq!(
+        cd_val.get("sessionId").and_then(Value::as_str),
+        Some("local_8db1feef-170d-4718-ba5e-772eebf81e37")
+    );
+    assert_eq!(
+        cd_val.get("title").and_then(Value::as_str),
+        Some("RWI Mac 端：本地服务进程与启动恢复")
+    );
+    assert_eq!(
+        cd_val.get("encodedProjectDir").and_then(Value::as_str),
+        Some("-old-alias-rwi")
+    );
+    assert!(
+        cd_val
+            .get("lastActivityAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            >= now_ms
+    );
+
+    // 8. Simulate live Turn 2 appended to `acp_uuid.db` -> watch tick appends cleanly with ZERO duplication!
+    let acp_t2 = vec![
+        acp_t1[0].clone(),
+        acp_t1[1].clone(),
+        (
+            "user".to_string(),
+            "Live T3 takeover turn 2".to_string(),
+            "2026-12-03T17:01:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Live T3 takeover reply 2".to_string(),
+            "2026-12-03T17:01:05Z".to_string(),
+        ),
+    ];
+    nexus_core::antigravity_native::write_antigravity_conv_db(
+        &acp_conv_db,
+        acp_uuid,
+        acp_uuid,
+        "proj-wt",
+        &wt_uri,
+        &acp_t2,
+        now_ms,
+        now_ms + 65_000,
+    )
+    .unwrap();
+    let tick = store
+        .run_watch_tick_with_discovery(true, false, now_ms + 70_000, &probe)
+        .unwrap();
+    assert!(tick.events_appended >= 2);
+
+    // Verify Turn 1 was NOT duplicated and Turn 2 was appended cleanly across Antigravity, Codex, Claude!
+    {
+        let conn = Connection::open(&ag_orig_db).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 9, "5 original + 4 continuation steps (no duplicates!)");
+    }
+    {
+        let ch = Connection::open(&hist_db).unwrap();
+        let tcnt: i64 = ch
+            .query_row(
+                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?1",
+                [orig_uuid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tcnt, 4,
+            "2 original + 2 continuation turns (no duplicates!)"
+        );
+    }
+    let cc_after_2 = fs::read_to_string(&cc_orig_jsonl).unwrap();
+    assert!(cc_after_2.starts_with(&orig_cc_content));
+    assert_eq!(
+        cc_after_2
+            .matches("Live T3 takeover continuation prompt 1")
+            .count(),
+        1
+    );
+    assert_eq!(cc_after_2.matches("Live T3 takeover reply 2").count(), 1);
+}

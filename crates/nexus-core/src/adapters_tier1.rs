@@ -150,7 +150,11 @@ fn decode_antigravity_workspace_uri(raw: &str) -> Option<String> {
     };
     for cand in candidates {
         if let Some(rest) = cand.strip_prefix("file://") {
-            let decoded = decode_percent_uri_path(rest);
+            let mut decoded = decode_percent_uri_path(rest);
+            let b = decoded.as_bytes();
+            if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                decoded.remove(0);
+            }
             if !decoded.is_empty() && decoded != "/" && decoded != "\\" {
                 return Some(decoded);
             }
@@ -2375,6 +2379,18 @@ impl EventStore {
         };
 
         let mut drafts = Vec::new();
+        if turns.is_empty() {
+            let head_seq = self.session_head_sequence(session_id)?;
+            return Ok(IngestReport {
+                session_id: session_id.into(),
+                harness_id: harness_id.into(),
+                native_locator: locator,
+                events_appended: 0,
+                new_byte_offset: new_cursor,
+                head_sequence: head_seq,
+                echo_suppressed: false,
+            });
+        }
         if after_idx < 0 {
             let mut meta_p = BTreeMap::new();
             meta_p.insert("source_harness".into(), Value::String(harness_id.into()));
@@ -2754,7 +2770,134 @@ impl EventStore {
             }
         }
 
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
+        // Non-destructive in-place continuation watermark: if `conversations/<uuid>.db` ALREADY
+        // existed with native steps before Nexus ever projected to it, record its immutable
+        // `base_max_idx` once in `coordinator_meta` and ALWAYS preserve steps `0..=base_max_idx`
+        // verbatim while appending only continuation turns at `base_max_idx + 1..`!
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct AntigravityPreserveBase {
+            base_max_idx: i64,
+            base_canonical_seq: u64,
+            traj_id: String,
+            title: String,
+            folder_uri: String,
+            project_id: String,
+            created_ms: i64,
+            transcript_base_len: u64,
+        }
+        let preserve_base: Option<AntigravityPreserveBase> = if let Some(ref ag_root) = ag_root_opt
+        {
+            let conv_db_path = ag_root
+                .join("conversations")
+                .join(format!("{native_conv_id}.db"));
+            let preserve_key = format!("preserve:ag:{}", conv_db_path.display());
+            match self.get_coordinator_meta_text(&preserve_key)? {
+                Some(raw) if raw == "none" => None,
+                Some(raw) => serde_json::from_str::<AntigravityPreserveBase>(&raw).ok(),
+                None => {
+                    let mut detected: Option<AntigravityPreserveBase> = None;
+                    if conv_db_path.is_file() {
+                        if let Ok(ro) = Connection::open_with_flags(
+                            &conv_db_path,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        ) {
+                            let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                            let max_idx: i64 = ro
+                                .query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |r| {
+                                    r.get(0)
+                                })
+                                .unwrap_or(-1);
+                            if max_idx >= 0 {
+                                let orig_traj_id: String = ro
+                                    .query_row(
+                                        "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+                                        [],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                                    .filter(|s: &String| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        crate::adapters::deterministic_uuid_v4(&format!(
+                                            "ag-traj:{native_conv_id}"
+                                        ))
+                                    });
+                                let (orig_title, orig_uri, orig_pid) = ag_summaries_db
+                                    .as_ref()
+                                    .and_then(|sdb| {
+                                        Connection::open_with_flags(
+                                            sdb,
+                                            OpenFlags::SQLITE_OPEN_READ_ONLY
+                                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                                        )
+                                        .ok()
+                                    })
+                                    .and_then(|sro| {
+                                        let _ = sro
+                                            .busy_timeout(std::time::Duration::from_millis(500));
+                                        sro.query_row::<(String, String, String), _, _>(
+                                            "SELECT COALESCE(title, ''), COALESCE(workspace_uris, ''), COALESCE(project_id, '')
+                                             FROM conversation_summaries WHERE conversation_id = ?1",
+                                            [native_conv_id],
+                                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                        )
+                                        .optional()
+                                        .ok()
+                                        .flatten()
+                                    })
+                                    .map(|(ot, ouris, opid)| {
+                                        let first_uri = serde_json::from_str::<Vec<String>>(&ouris)
+                                            .ok()
+                                            .and_then(|v| v.into_iter().next())
+                                            .unwrap_or_default();
+                                        (ot, first_uri, opid)
+                                    })
+                                    .unwrap_or_default();
+                                let t_base_len =
+                                    fs::metadata(&transcript_path).map(|m| m.len()).unwrap_or(0);
+                                let base_seq = self
+                                    .get_binding(session_id, "antigravity")?
+                                    .map(|b| b.projected_sequence)
+                                    .unwrap_or(0);
+                                detected = Some(AntigravityPreserveBase {
+                                    base_max_idx: max_idx,
+                                    base_canonical_seq: base_seq,
+                                    traj_id: orig_traj_id,
+                                    title: orig_title,
+                                    folder_uri: orig_uri,
+                                    project_id: orig_pid,
+                                    created_ms,
+                                    transcript_base_len: t_base_len,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ref b) = detected {
+                        if let Ok(encoded) = serde_json::to_string(b) {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, &encoded);
+                        }
+                    } else {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                    }
+                    detected
+                }
+            }
+        } else {
+            None
+        };
+
+        let render_events: Vec<crate::SessionEvent> = if let Some(ref base) = preserve_base {
+            events
+                .iter()
+                .filter(|e| e.sequence > base.base_canonical_seq)
+                .cloned()
+                .collect()
+        } else {
+            events
+        };
+
+        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
         let turn_tuples: Vec<(String, String, String)> = turns
             .iter()
             .map(|t| (t.role.clone(), t.text.clone(), t.timestamp.clone()))
@@ -2763,25 +2906,38 @@ impl EventStore {
             .last()
             .map(|t| t.text.chars().take(160).collect::<String>())
             .unwrap_or_default();
-        let last_user_idx = turns
+        let rel_last_user_idx = turns
             .iter()
             .enumerate()
             .rev()
             .find(|(_, t)| t.role == "user")
             .map(|(i, _)| i as i64)
             .unwrap_or(-1);
+        let last_user_idx = if let Some(ref base) = preserve_base {
+            if rel_last_user_idx >= 0 {
+                base.base_max_idx + 1 + rel_last_user_idx
+            } else {
+                base.base_max_idx
+            }
+        } else {
+            rel_last_user_idx
+        };
         let last_user_ms = turns
             .iter()
             .rev()
             .find(|t| t.role == "user")
             .and_then(|t| rfc3339_to_epoch_ms(&t.timestamp).ok())
             .unwrap_or(now_ms);
+        let step_idx_offset = preserve_base
+            .as_ref()
+            .map(|b| (b.base_max_idx + 1).max(0) as usize)
+            .unwrap_or(0);
 
         let mut lines = Vec::with_capacity(turns.len());
         for (idx, turn) in turns.into_iter().enumerate() {
             let rec = if turn.role == "user" {
                 json!({
-                    "step_index": idx,
+                    "step_index": step_idx_offset + idx,
                     "type": "USER_INPUT",
                     "created_at": turn.timestamp,
                     "source": "user",
@@ -2790,7 +2946,7 @@ impl EventStore {
                 })
             } else {
                 json!({
-                    "step_index": idx,
+                    "step_index": step_idx_offset + idx,
                     "type": "PLANNER_RESPONSE",
                     "created_at": turn.timestamp,
                     "source": "planner",
@@ -2801,18 +2957,50 @@ impl EventStore {
             lines.push(serde_json::to_string(&rec).unwrap());
         }
 
-        let mut payload_bytes = lines.join("\n").into_bytes();
-        payload_bytes.push(b'\n');
+        let mut payload_bytes = if let Some(ref base) = preserve_base {
+            if base.transcript_base_len > 0 && transcript_path.is_file() {
+                use std::io::Read;
+                let mut prefix = Vec::with_capacity(base.transcript_base_len as usize);
+                if let Ok(f) = fs::File::open(&transcript_path) {
+                    let _ = f.take(base.transcript_base_len).read_to_end(&mut prefix);
+                }
+                if !prefix.is_empty() && !prefix.ends_with(b"\n") {
+                    prefix.push(b'\n');
+                }
+                if !lines.is_empty() {
+                    prefix.extend_from_slice(lines.join("\n").as_bytes());
+                    prefix.push(b'\n');
+                }
+                prefix
+            } else {
+                let mut b = lines.join("\n").into_bytes();
+                if !b.is_empty() {
+                    b.push(b'\n');
+                }
+                b
+            }
+        } else {
+            let mut b = lines.join("\n").into_bytes();
+            b.push(b'\n');
+            b
+        };
+        if payload_bytes.is_empty() {
+            payload_bytes.push(b'\n');
+        }
         atomic_write_private(&transcript_path, &payload_bytes)?;
 
         // Resolve/register native Antigravity project under `<gemini_home>/config/projects/<uuid>.json`
-        let folder_uri = crate::antigravity_native::encode_antigravity_file_uri(&ws);
+        let folder_uri = preserve_base
+            .as_ref()
+            .filter(|b| !b.folder_uri.is_empty())
+            .map(|b| b.folder_uri.clone())
+            .unwrap_or_else(|| crate::antigravity_native::encode_antigravity_file_uri(&ws));
         let gemini_home_opt = ag_root_opt
             .as_ref()
             .and_then(|r| r.parent())
             .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(".gemini"))
             .map(Path::to_path_buf);
-        let (ag_proj_id, ag_proj_name) = if let Some(ref gh) = gemini_home_opt {
+        let (resolved_proj_id, ag_proj_name) = if let Some(ref gh) = gemini_home_opt {
             crate::antigravity_native::resolve_or_register_antigravity_project(
                 gh,
                 &ws,
@@ -2829,11 +3017,21 @@ impl EventStore {
                 String::new(),
             )
         };
+        let ag_proj_id = preserve_base
+            .as_ref()
+            .filter(|b| !b.project_id.is_empty())
+            .map(|b| b.project_id.clone())
+            .unwrap_or(resolved_proj_id);
+        let effective_title = preserve_base
+            .as_ref()
+            .filter(|b| !b.title.is_empty())
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| title.clone());
 
         let first_sec = sections.first();
         let meta_json = json!({
             "conversation_id": native_conv_id,
-            "title": title,
+            "title": effective_title,
             "workspace": ws,
             "project_id": if ag_proj_id.is_empty() { Value::Null } else { Value::String(ag_proj_id.clone()) },
             "section_id": first_sec.map(|(id, _)| id),
@@ -2848,34 +3046,50 @@ impl EventStore {
 
         // Write native Antigravity `conversations/<uuid>.db`, `annotations/<uuid>.pbtxt`,
         // AND `conversation_summaries.db` (with authentic non-NULL `raw_summary` protobuf BLOB + FTS5)!
+        let preserve_max_idx_opt = preserve_base.as_ref().map(|b| b.base_max_idx);
+        let total_step_count = preserve_max_idx_opt
+            .map(|m| (m + 1).max(0) as u64)
+            .unwrap_or(0)
+            + (turn_tuples.len() as u64);
         if let Some(ref ag_root) = ag_root_opt {
-            let traj_id =
-                crate::adapters::deterministic_uuid_v4(&format!("ag-traj:{native_conv_id}"));
+            let traj_id = preserve_base
+                .as_ref()
+                .filter(|b| !b.traj_id.is_empty())
+                .map(|b| b.traj_id.clone())
+                .unwrap_or_else(|| {
+                    crate::adapters::deterministic_uuid_v4(&format!("ag-traj:{native_conv_id}"))
+                });
+            let eff_created_ms = preserve_base
+                .as_ref()
+                .map(|b| b.created_ms)
+                .unwrap_or(created_ms);
             let conv_db_path = ag_root
                 .join("conversations")
                 .join(format!("{native_conv_id}.db"));
-            let traj_meta_blob = crate::antigravity_native::write_antigravity_conv_db(
-                &conv_db_path,
-                native_conv_id,
-                &traj_id,
-                &ag_proj_id,
-                &folder_uri,
-                &turn_tuples,
-                created_ms,
-                now_ms,
-            )?;
+            let traj_meta_blob =
+                crate::antigravity_native::write_antigravity_conv_db_with_preserve(
+                    &conv_db_path,
+                    native_conv_id,
+                    &traj_id,
+                    &ag_proj_id,
+                    &folder_uri,
+                    &turn_tuples,
+                    eff_created_ms,
+                    now_ms,
+                    preserve_max_idx_opt,
+                )?;
             let _ = crate::antigravity_native::write_antigravity_annotation(
                 ag_root,
                 native_conv_id,
-                &title,
+                &effective_title,
                 now_ms,
             );
 
             if let Some(ref db_path) = ag_summaries_db {
                 let raw_summary = crate::antigravity_native::encode_raw_summary_blob(
-                    &title,
-                    turn_tuples.len() as u64,
-                    created_ms,
+                    &effective_title,
+                    total_step_count,
+                    eff_created_ms,
                     now_ms,
                     last_user_ms,
                     last_user_idx,
@@ -2888,10 +3102,10 @@ impl EventStore {
                     .and_then(|m| m.parent_session_id.as_deref())
                     .unwrap_or("");
                 let group_id_str = first_sec.map(|(id, _)| id.as_str()).unwrap_or("");
-                let _ = crate::antigravity_native::upsert_antigravity_summary_and_fts(
+                let _ = crate::antigravity_native::upsert_antigravity_summary_and_fts_with_preserve(
                     db_path,
                     native_conv_id,
-                    &title,
+                    &effective_title,
                     &preview_text,
                     &folder_uri,
                     &ws,
@@ -2904,6 +3118,12 @@ impl EventStore {
                     last_user_ms,
                     now_ms,
                     &raw_summary,
+                    preserve_max_idx_opt,
+                );
+                let _ = crate::antigravity_native::upsert_agyhub_summaries_proto(
+                    ag_root,
+                    native_conv_id,
+                    &raw_summary,
                 );
             }
         }
@@ -2915,7 +3135,7 @@ impl EventStore {
             transcript_path.to_string_lossy().into_owned()
         };
         let ingest_cursor = if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
-            turn_tuples.len() as u64
+            total_step_count
         } else {
             payload_bytes.len() as u64
         };
@@ -4351,7 +4571,34 @@ impl EventStore {
                 let real_dirs = discover_claude_desktop_code_session_dirs_from_root(eh);
                 if !real_dirs.is_empty() {
                     for d in real_dirs {
-                        idxs.push(d.join(format!("local_{clean_sid}.json")));
+                        // Scan `d` for ANY pre-existing `local_*.json` whose `cliSessionId == clean_sid`
+                        // (Claude Desktop often assigns a different `local_<desktop_uuid>.json` name
+                        // than `cliSessionId`!) and update it IN-PLACE instead of creating a duplicate!
+                        let existing_match = fs::read_dir(&d)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| {
+                                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                if !fname.starts_with("local_") || !fname.ends_with(".json") {
+                                    return false;
+                                }
+                                fs::read_to_string(p)
+                                    .ok()
+                                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                                    .and_then(|v| {
+                                        v.get("cliSessionId")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s == clean_sid)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        idxs.push(
+                            existing_match
+                                .unwrap_or_else(|| d.join(format!("local_{clean_sid}.json"))),
+                        );
                     }
                 } else if matches!(
                     eh.file_name().and_then(|n| n.to_str()),
@@ -4399,37 +4646,87 @@ impl EventStore {
         let real_ws = fs::canonicalize(&ws)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ws.clone());
+        let effective_encoded_proj = transcript_path
+            .parent()
+            .filter(|dir| {
+                dir.parent()
+                    .and_then(|gp| gp.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("projects")
+            })
+            .and_then(|dir| dir.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| encoded_proj.clone());
 
         for idx_path in index_paths {
-            let idx_payload = json!({
-                "sessionId": format!("local_{clean_sid}"),
-                "cliSessionId": clean_sid,
-                "sessionMode": "code",
-                "title": title,
-                "titleSource": "nexus-memory",
-                "cwd": ws,
-                "originCwd": ws,
-                "gitAnchorsFolderRealpath": real_ws,
-                "folderPlace": {
-                    "cwd": ws,
-                    "realPath": real_ws
-                },
-                "encodedProjectDir": encoded_proj,
-                "model": "claude-sonnet-4-5",
-                "permissionMode": "default",
-                "completedTurns": completed_turns,
-                "createdAt": created_ms,
-                "lastActivityAt": now_ms,
-                "lastFocusedAt": now_ms,
-                "lastTurnEdgeAt": now_ms,
-                "indexedAt": now_ms,
-                "isArchived": false,
-                "importedFrom": "nexus-memory:v2",
-                "nexusProvenance": {
-                    "canonical_session_id": session_id,
-                    "lane": harness_id
+            let mut idx_payload = if idx_path.is_file() {
+                fs::read_to_string(&idx_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            if let Some(obj) = idx_payload.as_object_mut() {
+                let keep_existing_title = obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty() && !crate::adapters::is_valid_uuid(s.trim()))
+                    .unwrap_or(false);
+                obj.entry("sessionId".to_string())
+                    .or_insert_with(|| Value::String(format!("local_{clean_sid}")));
+                obj.insert(
+                    "cliSessionId".to_string(),
+                    Value::String(clean_sid.to_string()),
+                );
+                obj.entry("sessionMode".to_string())
+                    .or_insert_with(|| Value::String("code".into()));
+                if !keep_existing_title {
+                    obj.insert("title".to_string(), Value::String(title.clone()));
+                    obj.entry("titleSource".to_string())
+                        .or_insert_with(|| Value::String("nexus-memory".into()));
                 }
-            });
+                obj.entry("cwd".to_string())
+                    .or_insert_with(|| Value::String(ws.clone()));
+                obj.entry("originCwd".to_string())
+                    .or_insert_with(|| Value::String(ws.clone()));
+                obj.entry("gitAnchorsFolderRealpath".to_string())
+                    .or_insert_with(|| Value::String(real_ws.clone()));
+                obj.entry("folderPlace".to_string()).or_insert_with(|| {
+                    json!({
+                        "cwd": ws,
+                        "realPath": real_ws
+                    })
+                });
+                obj.insert(
+                    "encodedProjectDir".to_string(),
+                    Value::String(effective_encoded_proj.clone()),
+                );
+                obj.entry("model".to_string())
+                    .or_insert_with(|| Value::String("claude-sonnet-4-5".into()));
+                obj.entry("permissionMode".to_string())
+                    .or_insert_with(|| Value::String("default".into()));
+                obj.insert("completedTurns".to_string(), json!(completed_turns));
+                obj.entry("createdAt".to_string())
+                    .or_insert_with(|| json!(created_ms));
+                obj.insert("lastActivityAt".to_string(), json!(now_ms));
+                obj.insert("lastFocusedAt".to_string(), json!(now_ms));
+                obj.insert("lastTurnEdgeAt".to_string(), json!(now_ms));
+                obj.insert("indexedAt".to_string(), json!(now_ms));
+                obj.insert("isArchived".to_string(), json!(false));
+                obj.entry("importedFrom".to_string())
+                    .or_insert_with(|| Value::String("nexus-memory:v2".into()));
+                obj.insert(
+                    "nexusProvenance".to_string(),
+                    json!({
+                        "canonical_session_id": session_id,
+                        "lane": harness_id
+                    }),
+                );
+            }
             let mut idx_bytes = serde_json::to_vec_pretty(&idx_payload).unwrap();
             idx_bytes.push(b'\n');
             atomic_write_private(&idx_path, &idx_bytes)?;
