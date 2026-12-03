@@ -6,8 +6,13 @@ use nexus_core::adapter_sdk::{
 };
 use nexus_core::adapters::build_harness_hooks_config;
 use nexus_core::coordinator::{AcquireMode, OsProcessProbe};
+use nexus_core::file_ops::{
+    execute_batch, execute_single_op, wrap_single_outcome, BatchFileRequest, BatchMode,
+    BatchStatus, FileOpKind, FileOpRequest,
+};
 use nexus_core::ipc::{
     default_db_path, default_nexus_home, default_socket_path, send_ipc_unix, IpcRequest,
+    IpcResponse,
 };
 use nexus_core::mesh_sync::{ALL_TWENTY_TWO_CLIENTS, TIER1_EIGHT_CLIENTS};
 use nexus_core::onboarding::{
@@ -72,6 +77,10 @@ Subcommands:
   schema-check <harness> <sqlite_path>                      Run Pre-Flight Schema Guard on an external Harness SQLite DB
   deferred-list | deferred-flush                            Inspect or flush deferred desktop-GUI SQLite projections
   vfs-serve [--port <N>] [--token <tok>] [--db <path>]      Start zero-driver Mode A 127.0.0.1 WebDAV VFS server
+  file-op --workspace <dir> --op <create|update|upsert|delete|rename|mkdir> --path <p> [...]
+                                                            Single concurrent CAS file op (zero global lock)
+  file-batch --workspace <dir> [--mode <atomic|best_effort>] [--spec <file>|--stdin] [--dry-run] [--session-id <id>]
+                                                            Transactional multi-file create/update/upsert/delete/rename/mkdir batch
   vault [--os-keychain] [--vault <path>] <set|get|delete|list> [key] [val]
   mcp-exec <server_name> [--db <path>] [--vault <path>] [--os-keychain] [--scope <user|project>] [--project-id <id>]
   service-manifest <macos|linux|windows> <nexusd_bin>       Emit native background service manifest
@@ -731,6 +740,362 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;
+    }
+
+    if cmd == "file-op" {
+        let mut workspace: Option<PathBuf> = None;
+        let mut op_str: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut destination: Option<String> = None;
+        let mut content: Option<String> = None;
+        let mut content_file: Option<PathBuf> = None;
+        let mut content_base64: Option<String> = None;
+        let mut read_stdin = false;
+        let mut old_text: Option<String> = None;
+        let mut new_text: Option<String> = None;
+        let mut replace_all = false;
+        let mut expected_sha256: Option<String> = None;
+        let mut expected_dest_sha256: Option<String> = None;
+        let mut overwrite = false;
+        let mut create_parents = true;
+        let mut ignore_missing = false;
+        let mut dry_run = false;
+        let mut session_id: Option<String> = None;
+        let mut via_daemon = false;
+
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--workspace" | "--cwd" if idx + 1 < args.len() => {
+                    workspace = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--op" if idx + 1 < args.len() => {
+                    op_str = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--path" if idx + 1 < args.len() => {
+                    path = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--dest" | "--destination" if idx + 1 < args.len() => {
+                    destination = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--content" if idx + 1 < args.len() => {
+                    content = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--content-file" if idx + 1 < args.len() => {
+                    content_file = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--content-base64" if idx + 1 < args.len() => {
+                    content_base64 = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--stdin" => {
+                    read_stdin = true;
+                    idx += 1;
+                }
+                "--old-text" if idx + 1 < args.len() => {
+                    old_text = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--new-text" if idx + 1 < args.len() => {
+                    new_text = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--replace-all" => {
+                    replace_all = true;
+                    idx += 1;
+                }
+                "--expected-sha256" if idx + 1 < args.len() => {
+                    expected_sha256 = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--expected-dest-sha256" if idx + 1 < args.len() => {
+                    expected_dest_sha256 = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--overwrite" => {
+                    overwrite = true;
+                    idx += 1;
+                }
+                "--no-create-parents" => {
+                    create_parents = false;
+                    idx += 1;
+                }
+                "--ignore-missing" => {
+                    ignore_missing = true;
+                    idx += 1;
+                }
+                "--dry-run" => {
+                    dry_run = true;
+                    idx += 1;
+                }
+                "--session-id" if idx + 1 < args.len() => {
+                    session_id = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--via-daemon" => {
+                    via_daemon = true;
+                    idx += 1;
+                }
+                other => {
+                    eprintln!("file-op: unknown or incomplete flag: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+
+        let ws = workspace
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let Some(op_raw) = op_str else {
+            eprintln!("usage: nexus file-op --workspace <dir> --op <create|update|upsert|delete|rename|mkdir> --path <p> [...]");
+            return ExitCode::from(64);
+        };
+        let op = match op_raw.to_ascii_lowercase().as_str() {
+            "create" => FileOpKind::Create,
+            "update" => FileOpKind::Update,
+            "upsert" => FileOpKind::Upsert,
+            "delete" | "remove" => FileOpKind::Delete,
+            "rename" | "move" => FileOpKind::Rename,
+            "mkdir" => FileOpKind::Mkdir,
+            other => {
+                eprintln!("file-op: unsupported --op '{other}' (expected create|update|upsert|delete|rename|mkdir)");
+                return ExitCode::from(64);
+            }
+        };
+        let Some(path) = path else {
+            eprintln!("file-op: --path is required");
+            return ExitCode::from(64);
+        };
+        if let Some(cf) = content_file {
+            match std::fs::read_to_string(&cf) {
+                Ok(s) => content = Some(s),
+                Err(e) => {
+                    eprintln!(
+                        "file-op: failed reading --content-file {}: {e}",
+                        cf.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        } else if read_stdin {
+            use std::io::Read;
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("file-op: failed reading stdin: {e}");
+                return ExitCode::from(1);
+            }
+            content = Some(buf);
+        }
+
+        let op_req = FileOpRequest {
+            op,
+            path,
+            destination,
+            content,
+            content_base64,
+            old_text,
+            new_text,
+            replace_all,
+            expected_sha256,
+            expected_dest_sha256,
+            overwrite,
+            create_parents,
+            ignore_missing,
+        };
+
+        let report = if via_daemon {
+            match send_ipc_unix(
+                &socket_path,
+                &IpcRequest::FileOp {
+                    workspace_root: ws.to_string_lossy().to_string(),
+                    operation: op_req,
+                    dry_run,
+                    session_id,
+                },
+            ) {
+                Ok(IpcResponse::FileOpResult { report }) => report,
+                Ok(other) => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("nexus file-op IPC error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            let outcome = execute_single_op(&ws, &op_req, dry_run);
+            let rep = wrap_single_outcome(&ws, dry_run, outcome);
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let _ = send_ipc_unix(
+                    &socket_path,
+                    &IpcRequest::RecordFileOpsAudit {
+                        session_id: sid,
+                        actor_id: format!("cli:file_op:pid:{}", std::process::id()),
+                        report: rep.clone(),
+                    },
+                );
+            }
+            rep
+        };
+
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return match report.status {
+            BatchStatus::Committed | BatchStatus::DryRun => ExitCode::SUCCESS,
+            BatchStatus::PartialFailure => ExitCode::from(2),
+            BatchStatus::Failed | BatchStatus::Aborted | BatchStatus::RolledBack => {
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if cmd == "file-batch" {
+        let mut workspace: Option<PathBuf> = None;
+        let mut mode_override: Option<BatchMode> = None;
+        let mut spec_file: Option<PathBuf> = None;
+        let mut read_stdin = false;
+        let mut dry_run_flag = false;
+        let mut session_id: Option<String> = None;
+        let mut via_daemon = false;
+
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--workspace" | "--cwd" if idx + 1 < args.len() => {
+                    workspace = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--mode" if idx + 1 < args.len() => {
+                    mode_override = match args[idx + 1].to_ascii_lowercase().as_str() {
+                        "atomic" => Some(BatchMode::Atomic),
+                        "best_effort" | "best-effort" => Some(BatchMode::BestEffort),
+                        other => {
+                            eprintln!("file-batch: unsupported --mode '{other}' (expected atomic|best_effort)");
+                            return ExitCode::from(64);
+                        }
+                    };
+                    idx += 2;
+                }
+                "--spec" | "--file" if idx + 1 < args.len() => {
+                    spec_file = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                "--stdin" => {
+                    read_stdin = true;
+                    idx += 1;
+                }
+                "--dry-run" => {
+                    dry_run_flag = true;
+                    idx += 1;
+                }
+                "--session-id" if idx + 1 < args.len() => {
+                    session_id = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--via-daemon" => {
+                    via_daemon = true;
+                    idx += 1;
+                }
+                other => {
+                    eprintln!("file-batch: unknown or incomplete flag: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+
+        let ws = workspace
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let raw_json = if let Some(sf) = spec_file {
+            match std::fs::read_to_string(&sf) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("file-batch: failed reading --spec {}: {e}", sf.display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else if read_stdin {
+            use std::io::Read;
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("file-batch: failed reading stdin: {e}");
+                return ExitCode::from(1);
+            }
+            buf
+        } else {
+            eprintln!("usage: nexus file-batch --workspace <dir> [--mode <atomic|best_effort>] <--spec <json> | --stdin> [--dry-run] [--session-id <id>]");
+            return ExitCode::from(64);
+        };
+
+        let mut batch_req: BatchFileRequest = if let Ok(req) =
+            serde_json::from_str::<BatchFileRequest>(&raw_json)
+        {
+            req
+        } else if let Ok(ops) = serde_json::from_str::<Vec<FileOpRequest>>(&raw_json) {
+            BatchFileRequest {
+                mode: BatchMode::Atomic,
+                dry_run: false,
+                ops,
+            }
+        } else {
+            eprintln!("file-batch: invalid JSON spec (expected {{\"mode\", \"ops\": [...]}} or an array of FileOpRequest)");
+            return ExitCode::from(64);
+        };
+        if let Some(m) = mode_override {
+            batch_req.mode = m;
+        }
+        if dry_run_flag {
+            batch_req.dry_run = true;
+        }
+
+        let report = if via_daemon {
+            match send_ipc_unix(
+                &socket_path,
+                &IpcRequest::FileBatch {
+                    workspace_root: ws.to_string_lossy().to_string(),
+                    mode: batch_req.mode,
+                    ops: batch_req.ops,
+                    dry_run: batch_req.dry_run,
+                    session_id,
+                },
+            ) {
+                Ok(IpcResponse::FileBatchResult { report }) => report,
+                Ok(other) => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("nexus file-batch IPC error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            let rep = execute_batch(&ws, &batch_req);
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let _ = send_ipc_unix(
+                    &socket_path,
+                    &IpcRequest::RecordFileOpsAudit {
+                        session_id: sid,
+                        actor_id: format!("cli:file_batch:pid:{}", std::process::id()),
+                        report: rep.clone(),
+                    },
+                );
+            }
+            rep
+        };
+
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return match report.status {
+            BatchStatus::Committed | BatchStatus::DryRun => ExitCode::SUCCESS,
+            BatchStatus::PartialFailure => ExitCode::from(2),
+            BatchStatus::Failed | BatchStatus::Aborted | BatchStatus::RolledBack => {
+                ExitCode::from(1)
+            }
+        };
     }
 
     if cmd == "vfs-serve" {

@@ -336,6 +336,7 @@ pub mod adapters;
 pub mod adapters_tier1;
 pub mod adapters_tier2;
 pub mod coordinator;
+pub mod file_ops;
 pub mod fs_notify;
 pub mod ipc;
 pub mod mcp_broker;
