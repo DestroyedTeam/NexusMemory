@@ -1,5 +1,5 @@
 Name:           nexus-memory
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Local-first zero-AI live sync & deterministic migration engine for AI coding Harnesses
 

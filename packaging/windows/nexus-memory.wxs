@@ -3,7 +3,7 @@
   <Package
     Name="Nexus Memory"
     Manufacturer="DestroyedTeam"
-    Version="1.0.0.0"
+    Version="1.0.1.0"
     UpgradeCode="8E3B9A14-4C9E-4B11-94D8-7C64E29D1A10"
     Scope="perUser">
 
