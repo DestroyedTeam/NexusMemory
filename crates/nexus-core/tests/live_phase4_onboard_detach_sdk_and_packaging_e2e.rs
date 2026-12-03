@@ -147,8 +147,15 @@ fn zero_downtime_onboard_0600_snapshot_schema_degrade_and_lossless_detach_e2e() 
     )
     .unwrap();
 
-    // Seed an intentionally incompatible future T3 Code SQLite DB so Onboarding Pre-Flight Schema Guard
-    // MUST degrade `t3code` safely instead of crashing or touching it!
+    // Seed an intentionally incompatible future Codex `state_5.sqlite` so Onboarding Pre-Flight
+    // Schema Guard MUST degrade `codex` safely instead of crashing or touching it, AND also seed
+    // a T3 Code DB to prove `t3code` is strictly excluded from the 5-harness live sync set!
+    let bad_codex_db = home.join(".codex").join("state_5.sqlite");
+    {
+        let conn = Connection::open(&bad_codex_db).unwrap();
+        conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY);")
+            .unwrap();
+    }
     let t3_db = home.join(".t3").join("userdata").join("statev2.sqlite");
     fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
     {
@@ -191,8 +198,26 @@ fn zero_downtime_onboard_0600_snapshot_schema_degrade_and_lossless_detach_e2e() 
         .and_then(Value::as_array)
         .unwrap();
     assert!(
-        degraded.iter().any(|v| v.as_str() == Some("t3code")),
-        "incompatible T3 DB must be reported in degraded_harnesses: {dry_json}"
+        degraded.iter().any(|v| v.as_str() == Some("codex")),
+        "incompatible Codex DB must be reported in degraded_harnesses: {dry_json}"
+    );
+    let detected_ids: Vec<&str> = dry_json
+        .get("detected_harnesses")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("harness_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        detected_ids,
+        vec![
+            "claude-code",
+            "claude-desktop",
+            "codex",
+            "antigravity",
+            "gemini-cli"
+        ],
+        "onboard must strictly limit auto-detection to the 5 live harnesses (never t3code): {dry_json}"
     );
     assert!(
         !nexus_home.join("snapshots").exists(),

@@ -312,10 +312,15 @@ def discover_harnesses(
                     con = sqlite3.connect(f"file:{t3_db}?mode=ro", uri=True)
                     try:
                         for (pjson,) in con.execute(
-                            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
+                            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id NOT LIKE 'mesh-%'"
                         ):
                             try:
-                                lin = (_json.loads(pjson or "{}").get("lineage") or {})
+                                parsed_t3 = _json.loads(pjson or "{}")
+                                if not isinstance(parsed_t3, dict):
+                                    continue
+                                if parsed_t3.get("source") == "nexus-injected":
+                                    continue
+                                lin = parsed_t3.get("lineage") or {}
                             except Exception:
                                 lin = {}
                             if isinstance(lin, dict) and lin.get("parentThreadId"):
@@ -333,11 +338,17 @@ def discover_harnesses(
                     import sqlite3
                     con = sqlite3.connect(f"file:{ag_db}?mode=ro", uri=True)
                     try:
+                        cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+                        extra_guard = " AND conversation_id NOT LIKE 'mesh-%'"
+                        if "raw_summary" in cols:
+                            extra_guard += " AND raw_summary IS NOT NULL"
+                        if "killed" in cols:
+                            extra_guard += " AND COALESCE(killed, 0) = 0"
                         top_r = con.execute(
-                            "SELECT COUNT(*) FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = ''"
+                            f"SELECT COUNT(*) FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = ''{extra_guard}"
                         ).fetchone()
                         sub_r = con.execute(
-                            "SELECT COUNT(*) FROM conversation_summaries WHERE nesting_depth > 0 OR parent_conversation_id != ''"
+                            f"SELECT COUNT(*) FROM conversation_summaries WHERE (nesting_depth > 0 OR parent_conversation_id != ''){extra_guard}"
                         ).fetchone()
                         sess_count = int(top_r[0]) if top_r else 0
                         subagent_count = int(sub_r[0]) if sub_r else 0
@@ -346,7 +357,8 @@ def discover_harnesses(
                 except Exception:
                     sess_count = _count_files(sess_p, item["session_glob"]) if sess_p.is_dir() else 0
             else:
-                sess_count = _count_files(sess_p, item["session_glob"]) if sess_p.is_dir() else 0
+                conv_dbs = _count_files(root_p / "conversations", "*.db") if (root_p / "conversations").is_dir() else 0
+                sess_count = conv_dbs or (_count_files(sess_p, item["session_glob"]) if sess_p.is_dir() else 0)
         elif item["id"] == "opencode":
             oc_top_ids: set[str] = set()
             oc_sub_ids: set[str] = set()
@@ -577,6 +589,14 @@ def discover_harnesses(
                 except Exception:
                     pass
             sess_count = len(wb_ids)
+        elif item["id"] == "claude-desktop-standard":
+            sess_count = 0
+            for cdir in (sess_p, root_p / "claude-code-sessions"):
+                if cdir.is_dir():
+                    present = True
+                    for fp in cdir.rglob("local_*.json"):
+                        if fp.is_file() and "mesh-" not in fp.stem:
+                            sess_count += 1
         elif item["id"] == "claude-desktop-3p-code":
             sess_count = 0
             if sess_p.is_dir():

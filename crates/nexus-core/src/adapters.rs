@@ -59,6 +59,121 @@ pub struct ProjectionReport {
     pub merged_consecutive_turns: usize,
 }
 
+/// Runtime metadata read from `<codex_home>/config.toml` & `<codex_home>/auth.json`
+/// so projected Codex `0.173.0+` rollouts, `state_5.sqlite` rows, and `thread_history_1.sqlite`
+/// records match the user's real Codex CLI & ChatGPT/Codex App account & model configuration.
+#[derive(Debug, Clone)]
+pub struct CodexRuntimeProfile {
+    pub model_provider: String,
+    pub model: String,
+    pub creator_user_id: Option<String>,
+    pub creator_account_id: Option<String>,
+}
+
+fn base64url_decode_segment(input: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity((input.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(buf)
+}
+
+pub fn read_codex_runtime_profile(codex_home: Option<&Path>) -> CodexRuntimeProfile {
+    let mut profile = CodexRuntimeProfile {
+        model_provider: detect_codex_model_provider(codex_home),
+        model: "gpt-5.4".into(),
+        creator_user_id: None,
+        creator_account_id: None,
+    };
+    let Some(home) = codex_home else {
+        return profile;
+    };
+    if let Ok(raw) = fs::read_to_string(home.join("config.toml")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == "model" {
+                    let cleaned = v
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    if !cleaned.is_empty() {
+                        profile.model = cleaned.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw_auth) = fs::read_to_string(home.join("auth.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_auth) {
+            if let Some(toks) = val.get("tokens") {
+                if let Some(acc) = toks
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    profile.creator_account_id = Some(acc.to_string());
+                }
+                if let Some(id_tok) = toks.get("id_token").and_then(Value::as_str) {
+                    let mut parts = id_tok.split('.');
+                    let _hdr = parts.next();
+                    if let Some(payload_b64) = parts.next() {
+                        if let Some(decoded) = base64url_decode_segment(payload_b64) {
+                            if let Ok(claims) = serde_json::from_slice::<Value>(&decoded) {
+                                if let Some(auth_obj) = claims.get("https://api.openai.com/auth") {
+                                    if let Some(uid) = auth_obj
+                                        .get("chatgpt_user_id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        profile.creator_user_id = Some(uid.to_string());
+                                    }
+                                    if profile.creator_account_id.is_none() {
+                                        if let Some(aid) = auth_obj
+                                            .get("chatgpt_account_id")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
+                                            profile.creator_account_id = Some(aid.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    profile
+}
+
 /// Read top-level `model_provider = "..."` from `<codex_home>/config.toml` (defaults to `"openai"`).
 /// Ensures Codex `0.172+` `codex exec resume` NEVER fails with "Cannot change model provider on resume"
 /// when the user configures a custom 3P / local / gateway provider!
@@ -207,6 +322,74 @@ pub fn canonicalize_workspace_cwd(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+/// Strip a Windows extended-length verbatim drive prefix (`\\?\C:\...` -> `C:\...`),
+/// while preserving UNC paths (`\\?\UNC\...`) and non-Windows paths unchanged.
+/// Necessary because Windows `\\?\` paths treat `/` literally instead of as a separator,
+/// which breaks parsing Git `.git` `gitdir:` lines that mix `\\?\` with `/`.
+fn strip_windows_verbatim_drive_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    raw
+}
+
+/// If `cwd` is a T3 Code managed git worktree (e.g. `~/.t3/worktrees/<Repo>/<branch>`),
+/// resolve its `.git` pointer (`gitdir: <main_repo>/.git/worktrees/<name>`) back to `<main_repo>`
+/// so projected sessions land inside the user's real existing project in Codex / Claude / Antigravity
+/// instead of spawning spurious `t3-<hash>` projects!
+pub fn resolve_git_worktree_main_root(cwd: &str) -> String {
+    let canon = canonicalize_workspace_cwd(cwd);
+    if canon.is_empty() {
+        return canon;
+    }
+    let is_t3_worktree = canon.contains("/.t3/worktrees/") || canon.contains("\\.t3\\worktrees\\");
+    if !is_t3_worktree {
+        return canon;
+    }
+    let dot_git = Path::new(&canon).join(".git");
+    if dot_git.is_file() {
+        if let Ok(raw) = fs::read_to_string(&dot_git) {
+            for line in raw.lines() {
+                if let Some(rest) = line.trim().strip_prefix("gitdir:") {
+                    let stripped = strip_windows_verbatim_drive_prefix(rest.trim());
+                    let gitdir_norm = if cfg!(windows) {
+                        stripped.replace('/', "\\")
+                    } else {
+                        stripped.to_string()
+                    };
+                    let gp_raw = Path::new(&gitdir_norm);
+                    let gp = if gp_raw.is_absolute() {
+                        gp_raw.to_path_buf()
+                    } else {
+                        Path::new(strip_windows_verbatim_drive_prefix(&canon)).join(gp_raw)
+                    };
+                    // Typical layout: `<main_repo>/.git/worktrees/<wt_name>`
+                    if let Some(wt_dir) = gp.parent() {
+                        if wt_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
+                            if let Some(dot_git_dir) = wt_dir.parent() {
+                                if dot_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+                                {
+                                    if let Some(main_repo) = dot_git_dir.parent() {
+                                        if main_repo.is_dir() {
+                                            return canonicalize_workspace_cwd(
+                                                &main_repo.to_string_lossy(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    canon
+}
+
 /// Check whether `s` is a valid hyphenated 36-character UUID (`8-4-4-4-12` hex).
 pub fn is_valid_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -231,6 +414,84 @@ pub fn deterministic_uuid_v4(seed: &str) -> String {
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);
     b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Pure-Rust RFC-4122 UUIDv5 (SHA-1) under `uuid.NAMESPACE_URL` (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+/// Matches Python's `uuid.uuid5(uuid.NAMESPACE_URL, name)` bit-for-bit so Nexus Memory Live can
+/// deterministically reverse-link T3 Code migrated sessions back to their original standalone UUIDs!
+pub fn uuid5_namespace_url(name: &str) -> String {
+    const NS_URL: [u8; 16] = [
+        0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30,
+        0xc8,
+    ];
+    let mut msg = Vec::with_capacity(16 + name.len() + 72);
+    msg.extend_from_slice(&NS_URL);
+    msg.extend_from_slice(name.as_bytes());
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&h0.to_be_bytes());
+    b[4..8].copy_from_slice(&h1.to_be_bytes());
+    b[8..12].copy_from_slice(&h2.to_be_bytes());
+    b[12..16].copy_from_slice(&h3.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x50; // version 5
     b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -647,9 +908,23 @@ impl EventStore {
                     probe,
                 );
             }
-            "claude-desktop-3p-code" => {
+            "antigravity" | "antigravity-acp"
+                if path.extension().and_then(|e| e.to_str()) == Some("db") =>
+            {
+                return self.ingest_antigravity_conv_db(
+                    session_id,
+                    harness_id,
+                    native_session_id,
+                    path,
+                    lease_id,
+                    now_ms,
+                    probe,
+                );
+            }
+            "claude-desktop" | "claude-desktop-3p-code" => {
                 return self.ingest_claude_desktop_3p_code(
                     session_id,
+                    harness_id,
                     native_session_id,
                     path,
                     lease_id,
@@ -852,6 +1127,9 @@ impl EventStore {
             "antigravity" => {
                 self.project_to_antigravity(session_id, native_session_id, target_path, cwd, now_ms)
             }
+            "antigravity-acp" => Err(StoreError::State(
+                "antigravity-acp is a strict read-only ingest source; never write into ~/.t3/userdata/".into(),
+            )),
             "pi" => self.project_to_pi(session_id, native_session_id, target_path, cwd, now_ms),
             "gemini-cli" | "gemini" => self.project_to_gemini_cli(
                 session_id,
@@ -884,8 +1162,9 @@ impl EventStore {
                     cwd,
                     now_ms,
                 ),
-            "claude-desktop-3p-code" => self.project_to_claude_desktop_3p_code(
+            "claude-desktop" | "claude-desktop-3p-code" => self.project_to_claude_desktop_code(
                 session_id,
+                target_harness,
                 native_session_id,
                 target_path,
                 extra_home,
@@ -922,12 +1201,83 @@ impl EventStore {
             .session_title(session_id)?
             .unwrap_or_else(|| session_id.into());
 
+        // Non-destructive in-place continuation watermark for pre-existing native Claude Code
+        // `.jsonl` files (preserves 100% of original native `thinking`/`tool_use`/`api-request`
+        // bytes verbatim and appends only continuation turns chained onto `last_uuid`!).
+        #[derive(Serialize, Deserialize)]
+        struct ClaudeCodePreserveBase {
+            base_byte_len: u64,
+            last_uuid: Option<String>,
+            base_canonical_seq: u64,
+        }
+        let preserve_key = format!("preserve:cc:{}", target_path.display());
+        let preserve_base: Option<ClaudeCodePreserveBase> =
+            match self.get_coordinator_meta_text(&preserve_key)? {
+                Some(raw) if raw == "none" => None,
+                Some(raw) => serde_json::from_str::<ClaudeCodePreserveBase>(&raw).ok(),
+                None => {
+                    let mut detected: Option<ClaudeCodePreserveBase> = None;
+                    if target_path.is_file() {
+                        if let Ok(meta) = fs::metadata(target_path) {
+                            let file_len = meta.len();
+                            if file_len > 0 {
+                                let mut last_uuid: Option<String> = None;
+                                if let Ok(f) = File::open(target_path) {
+                                    use std::io::{BufRead, BufReader};
+                                    for ln in BufReader::new(f).lines().map_while(Result::ok) {
+                                        let t = ln.trim();
+                                        if t.is_empty() {
+                                            continue;
+                                        }
+                                        if let Ok(v) = serde_json::from_str::<Value>(t) {
+                                            if let Some(u) = v
+                                                .get("uuid")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                last_uuid = Some(u.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                let base_seq = self
+                                    .get_binding(session_id, "claude-code")?
+                                    .map(|b| b.projected_sequence)
+                                    .unwrap_or(0);
+                                detected = Some(ClaudeCodePreserveBase {
+                                    base_byte_len: file_len,
+                                    last_uuid,
+                                    base_canonical_seq: base_seq,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ref b) = detected {
+                        if let Ok(enc) = serde_json::to_string(b) {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                        }
+                    } else {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                    }
+                    detected
+                }
+            };
+        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
+            events
+                .iter()
+                .filter(|e| e.sequence > base.base_canonical_seq)
+                .cloned()
+                .collect()
+        } else {
+            events
+        };
+
         // Coalesce consecutive user/assistant messages for strict API role alternation,
         // AND preserve paired `tool_call` + `tool_result` (e.g. from Codex `function_call`/`function_call_output`)
         // as valid Anthropic `assistant(tool_use)` + `user(tool_result)` blocks!
         let mut call_ids = HashSet::new();
         let mut out_ids = HashSet::new();
-        for ev in &events {
+        for ev in &render_events {
             if ev.event_type == "message.appended" {
                 match ev.payload.get("role").and_then(Value::as_str) {
                     Some("tool_call") => {
@@ -950,14 +1300,19 @@ impl EventStore {
         }
         let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
 
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
+        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
         let mut lines: Vec<String> = Vec::new();
-        let mut parent_uuid: Option<String> = None;
+        let mut parent_uuid: Option<String> =
+            preserve_base.as_ref().and_then(|b| b.last_uuid.clone());
         let mut seq_idx = 0usize;
 
         for turn in turns {
             seq_idx += 1;
-            let rec_uuid = format!("{native_session_id}-turn-{seq_idx}");
+            let rec_uuid = if preserve_base.is_some() {
+                deterministic_uuid_v4(&format!("cc-cont-turn:{native_session_id}:{seq_idx}"))
+            } else {
+                deterministic_uuid_v4(&format!("cc-turn:{native_session_id}:{seq_idx}"))
+            };
             let record = if turn.role == "user" {
                 json!({
                     "parentUuid": parent_uuid,
@@ -965,7 +1320,7 @@ impl EventStore {
                     "userType": "external",
                     "cwd": cwd,
                     "sessionId": native_session_id,
-                    "version": "2.1.172",
+                    "version": "2.1.335",
                     "gitBranch": "",
                     "uuid": rec_uuid,
                     "timestamp": turn.timestamp,
@@ -982,7 +1337,7 @@ impl EventStore {
                     "userType": "external",
                     "cwd": cwd,
                     "sessionId": native_session_id,
-                    "version": "2.1.172",
+                    "version": "2.1.335",
                     "gitBranch": "",
                     "uuid": rec_uuid,
                     "timestamp": turn.timestamp,
@@ -1013,7 +1368,7 @@ impl EventStore {
             let mut tool_use_blocks: Vec<Value> = Vec::new();
             let mut tool_result_blocks: Vec<Value> = Vec::new();
             let mut tool_ts = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
-            for ev in &events {
+            for ev in &render_events {
                 if ev.event_type != "message.appended" {
                     continue;
                 }
@@ -1158,8 +1513,31 @@ impl EventStore {
             .unwrap(),
         );
 
-        let mut payload_bytes = lines.join("\n").into_bytes();
-        payload_bytes.push(b'\n');
+        let payload_bytes = if let Some(ref base) = preserve_base {
+            if base.base_byte_len > 0 && target_path.is_file() {
+                let mut combined = Vec::with_capacity((base.base_byte_len as usize) + 1024);
+                {
+                    let f = File::open(target_path)?;
+                    f.take(base.base_byte_len).read_to_end(&mut combined)?;
+                }
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                if !lines.is_empty() {
+                    combined.extend_from_slice(lines.join("\n").as_bytes());
+                    combined.push(b'\n');
+                }
+                combined
+            } else {
+                let mut b = lines.join("\n").into_bytes();
+                b.push(b'\n');
+                b
+            }
+        } else {
+            let mut b = lines.join("\n").into_bytes();
+            b.push(b'\n');
+            b
+        };
         self.maybe_record_initial_backup_once(target_path, now_ms);
         atomic_write_private(target_path, &payload_bytes)?;
         let digest = sha256_hex(&payload_bytes);
@@ -1224,10 +1602,145 @@ impl EventStore {
             .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
             .unwrap_or(now_ms);
 
+        // Non-destructive in-place continuation watermark for pre-existing native Codex sessions
+        // (`thread_history_1.sqlite` rows and/or `.jsonl` rollout on disk): preserves 100% of
+        // original native turns, ordinals, and rollout bytes verbatim and appends only new
+        // continuation turns at `ordinal >= base_next_ordinal`!
+        #[derive(Serialize, Deserialize)]
+        struct CodexPreserveBase {
+            base_max_ordinal: i64,
+            base_next_ordinal: i64,
+            base_next_byte_offset: i64,
+            base_file_len: u64,
+            rollout_existed: bool,
+            base_canonical_seq: u64,
+        }
+        let preserve_key = format!("preserve:codex:{native_thread_id}");
+        let preserve_base: Option<CodexPreserveBase> = match self
+            .get_coordinator_meta_text(&preserve_key)?
+        {
+            Some(raw) if raw == "none" => None,
+            Some(raw) => serde_json::from_str::<CodexPreserveBase>(&raw).ok(),
+            None => {
+                let mut detected: Option<CodexPreserveBase> = None;
+                let rollout_existed = target_rollout_path.is_file();
+                let base_file_len = if rollout_existed {
+                    fs::metadata(target_rollout_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut hist_max_ord: i64 = -1;
+                let mut hist_next_ord: i64 = 0;
+                let mut hist_next_byte: i64 = 0;
+                let mut has_hist_rows = false;
+                if let Some(chome) = codex_home {
+                    let hist_db = chome.join("thread_history_1.sqlite");
+                    if hist_db.is_file() {
+                        if let Ok(ro) = rusqlite::Connection::open_with_flags(
+                            &hist_db,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        ) {
+                            let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                            let turns_max: i64 = ro
+                                    .query_row(
+                                        "SELECT COALESCE(MAX(rollout_end_ordinal), -1) FROM thread_turns WHERE thread_id = ?1",
+                                        [native_thread_id],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or(-1);
+                            let items_max: i64 = ro
+                                    .query_row(
+                                        "SELECT COALESCE(MAX(rollout_ordinal), -1) FROM thread_items WHERE thread_id = ?1",
+                                        [native_thread_id],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or(-1);
+                            if turns_max >= 0 || items_max >= 0 {
+                                has_hist_rows = true;
+                                hist_max_ord = turns_max.max(items_max);
+                            }
+                            if let Ok(Some((nb, no))) = ro
+                                .query_row::<(i64, i64), _, _>(
+                                    "SELECT next_rollout_byte_offset, next_rollout_ordinal
+                                         FROM thread_history_projection_state WHERE thread_id = ?1",
+                                    [native_thread_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()
+                            {
+                                if no > 0 || nb > 0 {
+                                    has_hist_rows = true;
+                                    hist_next_byte = nb;
+                                    hist_next_ord = no;
+                                    hist_max_ord = hist_max_ord.max(no - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_hist_rows || (rollout_existed && base_file_len > 0) {
+                    let (eff_max_ord, eff_next_ord, eff_next_byte) = if has_hist_rows {
+                        let no = hist_next_ord.max(hist_max_ord + 1);
+                        let nb = if rollout_existed && base_file_len > 0 {
+                            hist_next_byte.max(base_file_len as i64)
+                        } else {
+                            hist_next_byte
+                        };
+                        (hist_max_ord, no, nb)
+                    } else {
+                        let line_cnt: i64 = File::open(target_rollout_path)
+                            .map(|f| {
+                                use std::io::{BufRead, BufReader};
+                                BufReader::new(f)
+                                    .lines()
+                                    .map_while(Result::ok)
+                                    .filter(|l| !l.trim().is_empty())
+                                    .count() as i64
+                            })
+                            .unwrap_or(0);
+                        ((line_cnt - 1).max(0), line_cnt.max(1), base_file_len as i64)
+                    };
+                    let base_seq = self
+                        .get_binding(session_id, "codex")?
+                        .map(|b| b.projected_sequence)
+                        .unwrap_or(0);
+                    detected = Some(CodexPreserveBase {
+                        base_max_ordinal: eff_max_ord,
+                        base_next_ordinal: eff_next_ord,
+                        base_next_byte_offset: eff_next_byte,
+                        base_file_len,
+                        rollout_existed,
+                        base_canonical_seq: base_seq,
+                    });
+                }
+                if let Some(ref b) = detected {
+                    if let Ok(enc) = serde_json::to_string(b) {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                    }
+                } else {
+                    let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                }
+                detected
+            }
+        };
+
+        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
+            events
+                .iter()
+                .filter(|e| e.sequence > base.base_canonical_seq)
+                .cloned()
+                .collect()
+        } else {
+            events
+        };
+
         // Pre-compute paired tool call IDs so we NEVER emit an unpaired function_call or function_call_output!
         let mut call_ids = HashSet::new();
         let mut out_ids = HashSet::new();
-        for ev in &events {
+        for ev in &render_events {
             if ev.event_type == "message.appended" {
                 match ev.payload.get("role").and_then(Value::as_str) {
                     Some("tool_call") => {
@@ -1250,50 +1763,329 @@ impl EventStore {
         }
         let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
 
-        let model_provider = detect_codex_model_provider(codex_home);
+        // If preserving an existing rollout file on disk, read its exact original `0..base_file_len`
+        // prefix now so we know whether a separator newline byte is needed before computing offsets!
+        let preserved_rollout_prefix: Option<Vec<u8>> = if let Some(ref base) = preserve_base {
+            if base.rollout_existed && base.base_file_len > 0 && target_rollout_path.is_file() {
+                let mut buf = Vec::with_capacity(base.base_file_len as usize + 1);
+                {
+                    let f = File::open(target_rollout_path)?;
+                    f.take(base.base_file_len).read_to_end(&mut buf)?;
+                }
+                if !buf.is_empty() && !buf.ends_with(b"\n") {
+                    buf.push(b'\n');
+                }
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let profile = read_codex_runtime_profile(codex_home);
+        let ordinal_offset: i64 = preserve_base
+            .as_ref()
+            .map(|b| b.base_next_ordinal)
+            .unwrap_or(0);
         let mut lines: Vec<String> = Vec::new();
-        lines.push(
-            serde_json::to_string(&json!({
+        let mut cur_byte_offset: u64 = if let Some(ref prefix) = preserved_rollout_prefix {
+            prefix.len() as u64
+        } else if let Some(ref base) = preserve_base {
+            base.base_next_byte_offset.max(0) as u64
+        } else {
+            0
+        };
+        let mut push_line = |obj: &Value| -> (i64, u64, u64) {
+            let ordinal = ordinal_offset + (lines.len() as i64);
+            let start_off = cur_byte_offset;
+            let mut val = obj.clone();
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ordinal".into(), json!(ordinal));
+            }
+            let s = serde_json::to_string(&val).unwrap();
+            cur_byte_offset += (s.len() as u64) + 1;
+            lines.push(s);
+            (ordinal, start_off, cur_byte_offset)
+        };
+
+        if preserve_base.is_none() {
+            let mut session_meta_payload = serde_json::Map::new();
+            if profile.creator_user_id.is_some() || profile.creator_account_id.is_some() {
+                session_meta_payload.insert("account_scoped".into(), json!(true));
+            }
+            if let Some(ref uid) = profile.creator_user_id {
+                session_meta_payload.insert("creator_user_id".into(), json!(uid));
+            }
+            if let Some(ref aid) = profile.creator_account_id {
+                session_meta_payload.insert("creator_account_id".into(), json!(aid));
+            }
+            session_meta_payload.insert("session_id".into(), json!(native_thread_id));
+            session_meta_payload.insert("id".into(), json!(native_thread_id));
+            session_meta_payload.insert("title".into(), json!(title));
+            session_meta_payload.insert("timestamp".into(), json!(now_iso));
+            session_meta_payload.insert("cwd".into(), json!(effective_cwd));
+            session_meta_payload.insert("runtime_workspace_roots".into(), json!([effective_cwd]));
+            session_meta_payload.insert("originator".into(), json!("codex_cli_rs"));
+            session_meta_payload.insert("cli_version".into(), json!("0.173.0"));
+            let has_history_db = codex_home
+                .map(|h| h.join("thread_history_1.sqlite").is_file())
+                .unwrap_or(false);
+            session_meta_payload.insert("source".into(), json!("cli"));
+            session_meta_payload.insert("thread_source".into(), json!("user"));
+            if has_history_db {
+                session_meta_payload.insert("history_mode".into(), json!("paginated"));
+            }
+            session_meta_payload.insert("model_provider".into(), json!(profile.model_provider));
+
+            let _ = push_line(&json!({
                 "timestamp": now_iso,
                 "type": "session_meta",
-                "payload": {
-                    "id": native_thread_id,
-                    "session_id": native_thread_id,
-                    "title": title,
-                    "timestamp": now_iso,
-                    "cwd": effective_cwd,
-                    "originator": "codex_cli_rs",
-                    "cli_version": "0.172.0",
-                    "source": "cli",
-                    "model_provider": model_provider
-                }
-            }))
-            .unwrap(),
-        );
+                "payload": Value::Object(session_meta_payload)
+            }));
+        }
 
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
-        for turn in turns {
-            let ctype = if turn.role == "user" {
-                "input_text"
+        // Group coalesced user/assistant exchanges into real Codex 0.173+ turns so BOTH
+        // `codex app-server thread/read(includeTurns=true)` AND `thread_history_1.sqlite`
+        // reconstruct every turn and item immediately with zero `turns=[]` failures!
+        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
+        let mut history_turns: Vec<CodexHistoryTurnRecord> = Vec::new();
+        let mut t_idx: usize = 0;
+        let mut i: usize = 0;
+        let id_ns = if preserve_base.is_some() {
+            "codex-cont"
+        } else {
+            "codex"
+        };
+        while i < turns.len() {
+            let user_turn = &turns[i];
+            let assistant_turn = if i + 1 < turns.len() && turns[i + 1].role == "assistant" {
+                let a = &turns[i + 1];
+                i += 2;
+                Some(a)
             } else {
-                "output_text"
+                i += 1;
+                None
             };
-            lines.push(
-                serde_json::to_string(&json!({
-                    "timestamp": turn.timestamp,
+
+            let turn_id =
+                deterministic_uuid_v4(&format!("{id_ns}-turn:{native_thread_id}:{t_idx}"));
+            let user_item_id =
+                deterministic_uuid_v4(&format!("{id_ns}-uitem:{native_thread_id}:{t_idx}"));
+            let agent_item_id = format!(
+                "msg_{}",
+                &sha256_hex(format!("{id_ns}-aitem:{native_thread_id}:{t_idx}").as_bytes())[..24]
+            );
+            let start_ms = rfc3339_to_epoch_ms(&user_turn.timestamp).unwrap_or(created_ms);
+            let end_ms = assistant_turn
+                .and_then(|a| rfc3339_to_epoch_ms(&a.timestamp).ok())
+                .unwrap_or(start_ms)
+                .max(start_ms);
+            let start_sec = start_ms / 1_000;
+            let end_sec = end_ms / 1_000;
+            let dur_ms = (end_ms - start_ms).max(0);
+            let end_ts = assistant_turn
+                .map(|a| a.timestamp.as_str())
+                .unwrap_or(user_turn.timestamp.as_str());
+
+            let (start_ord, start_byte, _) = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_started",
+                    "turn_attribution": {
+                        "turn_id": turn_id,
+                        "turn_trigger": "user",
+                        "parent_turn_id": Value::Null,
+                        "initiating_agent_path": Value::Null,
+                        "root_turn_id": turn_id
+                    },
+                    "turn_id": turn_id,
+                    "root_turn_id": turn_id,
+                    "started_at": start_sec,
+                    "collaboration_mode_kind": "default"
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": turn_id,
+                    "root_turn_id": turn_id,
+                    "cwd": effective_cwd,
+                    "approval_policy": "on-request",
+                    "sandbox_policy": {"type": "danger-full-access"},
+                    "model": profile.model,
+                    "collaboration_mode": {
+                        "mode": "default",
+                        "settings": {
+                            "model": profile.model,
+                            "reasoning_effort": "medium",
+                            "developer_instructions": Value::Null
+                        }
+                    }
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": user_turn.text}]
+                }
+            }));
+
+            let _ = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": user_turn.text,
+                    "images": [],
+                    "local_images": [],
+                    "text_elements": []
+                }
+            }));
+
+            let (user_item_ord, _, _) = push_line(&json!({
+                "timestamp": user_turn.timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": native_thread_id,
+                    "turn_id": turn_id,
+                    "item": {
+                        "type": "UserMessage",
+                        "id": user_item_id,
+                        "content": [{"type": "text", "text": user_turn.text}]
+                    },
+                    "started_at_ms": start_ms,
+                    "completed_at_ms": start_ms
+                }
+            }));
+
+            let mut items = vec![CodexHistoryItemRecord {
+                item_id: user_item_id.clone(),
+                rollout_ordinal: user_item_ord,
+                created_at_ms: start_ms,
+                started_at_ms: start_ms,
+                completed_at_ms: start_ms,
+                item_type: "userMessage".into(),
+                item_json: serde_json::to_string(&json!({
+                    "type": "userMessage",
+                    "id": user_item_id,
+                    "clientId": Value::Null,
+                    "content": [{
+                        "type": "text",
+                        "text": user_turn.text,
+                        "text_elements": []
+                    }]
+                }))
+                .unwrap(),
+            }];
+
+            let mut final_agent_id: Option<String> = None;
+            let mut last_agent_msg: Option<String> = None;
+            if let Some(a_turn) = assistant_turn {
+                let _ = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "message": a_turn.text,
+                        "phase": "final_answer"
+                    }
+                }));
+                let (agent_item_ord, _, _) = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "thread_id": native_thread_id,
+                        "turn_id": turn_id,
+                        "item": {
+                            "type": "AgentMessage",
+                            "id": agent_item_id,
+                            "content": [{"type": "Text", "text": a_turn.text}],
+                            "phase": "final_answer"
+                        },
+                        "started_at_ms": end_ms,
+                        "completed_at_ms": end_ms
+                    }
+                }));
+                let _ = push_line(&json!({
+                    "timestamp": a_turn.timestamp,
                     "type": "response_item",
                     "payload": {
                         "type": "message",
-                        "role": turn.role,
-                        "content": [{"type": ctype, "text": turn.text}]
+                        "status": "completed",
+                        "id": agent_item_id,
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": a_turn.text,
+                            "annotations": [],
+                            "logprobs": []
+                        }],
+                        "phase": "final_answer"
                     }
-                }))
-                .unwrap(),
-            );
+                }));
+                items.push(CodexHistoryItemRecord {
+                    item_id: agent_item_id.clone(),
+                    rollout_ordinal: agent_item_ord,
+                    created_at_ms: end_ms,
+                    started_at_ms: end_ms,
+                    completed_at_ms: end_ms,
+                    item_type: "agentMessage".into(),
+                    item_json: serde_json::to_string(&json!({
+                        "type": "agentMessage",
+                        "id": agent_item_id,
+                        "text": a_turn.text,
+                        "phase": "final_answer",
+                        "memoryCitation": Value::Null,
+                        "delivery": Value::Null
+                    }))
+                    .unwrap(),
+                });
+                final_agent_id = Some(agent_item_id);
+                last_agent_msg = Some(a_turn.text.clone());
+            }
+
+            let (end_ord, _, end_byte) = push_line(&json!({
+                "timestamp": end_ts,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "root_turn_id": turn_id,
+                    "turn_id": turn_id,
+                    "last_agent_message": last_agent_msg,
+                    "started_at": start_sec,
+                    "completed_at": end_sec,
+                    "duration_ms": dur_ms
+                }
+            }));
+
+            history_turns.push(CodexHistoryTurnRecord {
+                turn_id,
+                rollout_ordinal: start_ord,
+                rollout_byte_offset: start_byte as i64,
+                rollout_end_ordinal: end_ord,
+                rollout_end_byte_offset: end_byte as i64,
+                started_at: start_sec,
+                completed_at: end_sec,
+                duration_ms: dur_ms,
+                first_user_item_id: user_item_id,
+                final_agent_item_id: final_agent_id,
+                items,
+            });
+            t_idx += 1;
         }
 
-        // Also preserve paired tool calls/outputs
-        for ev in &events {
+        // Also preserve paired tool calls/outputs with sequential ordinals
+        for ev in &render_events {
             if ev.event_type != "message.appended" {
                 continue;
             }
@@ -1317,41 +2109,62 @@ impl EventStore {
                     .get("arguments_json")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                lines.push(
-                    serde_json::to_string(&json!({
-                        "timestamp": ev.recorded_at,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "name": name,
-                            "call_id": cid,
-                            "arguments": args
-                        }
-                    }))
-                    .unwrap(),
-                );
+                let _ = push_line(&json!({
+                    "timestamp": ev.recorded_at,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": name,
+                        "call_id": cid,
+                        "arguments": args
+                    }
+                }));
             } else if role == "tool_result" {
                 let out_txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
-                lines.push(
-                    serde_json::to_string(&json!({
-                        "timestamp": ev.recorded_at,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call_output",
-                            "call_id": cid,
-                            "output": out_txt
-                        }
-                    }))
-                    .unwrap(),
-                );
+                let _ = push_line(&json!({
+                    "timestamp": ev.recorded_at,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": out_txt
+                    }
+                }));
             }
         }
 
-        let mut payload_bytes = lines.join("\n").into_bytes();
-        payload_bytes.push(b'\n');
-        self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
-        atomic_write_private(target_rollout_path, &payload_bytes)?;
-        let digest = sha256_hex(&payload_bytes);
+        let next_rollout_ordinal = ordinal_offset + (lines.len() as i64);
+        let mut delta_bytes = lines.join("\n").into_bytes();
+        if !delta_bytes.is_empty() {
+            delta_bytes.push(b'\n');
+        }
+        let (written_len, digest, next_rollout_byte_offset) =
+            if let Some(mut combined) = preserved_rollout_prefix {
+                // Existing native rollout `.jsonl` on disk: preserve exact `0..base_file_len`
+                // bytes verbatim and atomically append continuation lines!
+                combined.extend_from_slice(&delta_bytes);
+                self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
+                atomic_write_private(target_rollout_path, &combined)?;
+                let len = combined.len();
+                let d = sha256_hex(&combined);
+                (len, d, len as i64)
+            } else if preserve_base.is_some() {
+                // Pre-existing paginated Codex thread whose original `.jsonl` was compressed/removed
+                // (all native turns live in `thread_history_1.sqlite`): DO NOT create a truncated
+                // `.jsonl` file that would mismatch `next_rollout_byte_offset`! Update SQLite only.
+                let len = delta_bytes.len();
+                let d = sha256_hex(&delta_bytes);
+                (len, d, cur_byte_offset as i64)
+            } else {
+                if delta_bytes.is_empty() {
+                    delta_bytes.push(b'\n');
+                }
+                self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
+                atomic_write_private(target_rollout_path, &delta_bytes)?;
+                let len = delta_bytes.len();
+                let d = sha256_hex(&delta_bytes);
+                (len, d, len as i64)
+            };
         let locator = target_rollout_path.to_string_lossy().into_owned();
 
         // Losslessly merge `session_index.jsonl` if `codex_home` is given
@@ -1394,7 +2207,7 @@ impl EventStore {
             if state5.is_file() {
                 let canon_rollout = fs::canonicalize(target_rollout_path)
                     .unwrap_or_else(|_| target_rollout_path.to_path_buf());
-                upsert_codex_state_5_thread(
+                upsert_codex_state_5_thread_inner(
                     &state5,
                     native_thread_id,
                     &canon_rollout,
@@ -1403,6 +2216,22 @@ impl EventStore {
                     &first_user_msg,
                     created_ms,
                     now_ms,
+                    preserve_base.is_some(),
+                )?;
+            }
+
+            // Also sync Codex 0.173+ `thread_history_1.sqlite` (`thread_turns`, `thread_items`,
+            // `thread_history_projection_state`) so paginated `thread/read(includeTurns=true)`
+            // loads instantaneously with all user & agent messages!
+            let hist_db = chome.join("thread_history_1.sqlite");
+            if hist_db.is_file() {
+                upsert_codex_thread_history(
+                    &hist_db,
+                    native_thread_id,
+                    &history_turns,
+                    next_rollout_byte_offset,
+                    next_rollout_ordinal,
+                    preserve_base.as_ref().map(|b| b.base_max_ordinal),
                 )?;
             }
         }
@@ -1412,7 +2241,7 @@ impl EventStore {
             "codex",
             native_thread_id,
             &locator,
-            payload_bytes.len() as u64,
+            written_len as u64,
             head_seq,
             &digest,
             now_ms,
@@ -1423,7 +2252,7 @@ impl EventStore {
             target_harness: "codex".into(),
             native_locator: locator,
             projected_sequence: head_seq,
-            written_bytes: payload_bytes.len(),
+            written_bytes: written_len,
             content_sha256: digest,
             merged_consecutive_turns: merged_count,
         })
@@ -1480,14 +2309,44 @@ impl EventStore {
     }
 
     pub fn session_title(&self, session_id: &str) -> Result<Option<String>, StoreError> {
-        self.conn
+        let stored: Option<String> = self
+            .conn
             .query_row(
                 "SELECT title FROM sessions WHERE session_id = ?1",
                 [session_id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(StoreError::from)
+            .optional()?;
+        let needs_fallback = match stored.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(t) => t == session_id || is_valid_uuid(t),
+        };
+        if !needs_fallback {
+            return Ok(stored);
+        }
+        // Derive a readable single-line title from the first user message when the session
+        // has no explicit custom title (avoids showing raw UUIDs in Codex/Antigravity/Claude sidebars).
+        let events = self.list_session(session_id)?;
+        if let Some(first_user) = events.iter().find_map(|ev| {
+            if ev.event_type == "message.appended"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("user")
+            {
+                ev.payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        }) {
+            let single_line: String = first_user.split_whitespace().collect::<Vec<_>>().join(" ");
+            let truncated: String = single_line.chars().take(72).collect();
+            if !truncated.is_empty() {
+                return Ok(Some(truncated));
+            }
+        }
+        Ok(stored)
     }
 }
 
@@ -1749,7 +2608,7 @@ fn is_synthetic_codex_user_context(text: &str) -> bool {
             && t.ends_with("</permissions instructions>"))
         || (t.starts_with("<collaboration_mode>") && t.ends_with("</collaboration_mode>"))
         || (t.starts_with("<INSTRUCTIONS>") && t.ends_with("</INSTRUCTIONS>"))
-        || (t.starts_with("# AGENTS.md instructions for ") && t.ends_with("</INSTRUCTIONS>"))
+        || t.starts_with("# AGENTS.md instructions")
 }
 
 pub(crate) fn parse_codex_lines(
@@ -1939,6 +2798,31 @@ pub fn upsert_codex_state_5_thread(
     created_at_ms: i64,
     updated_at_ms: i64,
 ) -> Result<bool, StoreError> {
+    upsert_codex_state_5_thread_inner(
+        state5_path,
+        thread_id,
+        rollout_path,
+        cwd,
+        title,
+        first_user_message,
+        created_at_ms,
+        updated_at_ms,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_codex_state_5_thread_inner(
+    state5_path: &Path,
+    thread_id: &str,
+    rollout_path: &Path,
+    cwd: &str,
+    title: &str,
+    first_user_message: &str,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    preserve_existing: bool,
+) -> Result<bool, StoreError> {
     if !state5_path.is_file() {
         return Ok(false);
     }
@@ -1997,9 +2881,41 @@ pub fn upsert_codex_state_5_thread(
     } else {
         1i64
     };
-    let sandbox_policy = "{\"type\":\"read-only\"}";
+    let sandbox_policy = "{\"type\":\"danger-full-access\"}";
+    let profile = read_codex_runtime_profile(state5_path.parent());
 
-    // Build dynamic column list so we match both Codex 0.154 and Codex 0.172+ schemas cleanly
+    // Match an existing `project_roots` entry by canonicalized workspace path if present
+    let matched_project_id: Option<String> = {
+        let has_pr: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_pr {
+            let canon_target = canonicalize_workspace_cwd(cwd);
+            let mut found = None;
+            if let Ok(mut stmt) = tx.prepare("SELECT project_id, path FROM project_roots") {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
+                    for (pid, ppath) in rows.flatten() {
+                        if ppath == cwd || canonicalize_workspace_cwd(&ppath) == canon_target {
+                            found = Some(pid);
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        }
+    };
+
+    // Build dynamic column list so we match Codex 0.154 through Codex 0.173+ schemas cleanly
     let mut insert_cols: Vec<&str> = vec![
         "id",
         "rollout_path",
@@ -2012,24 +2928,38 @@ pub fn upsert_codex_state_5_thread(
         "sandbox_policy",
         "approval_mode",
     ];
-    let mut updates: Vec<&str> = vec![
-        "rollout_path = excluded.rollout_path",
-        "updated_at = MAX(threads.updated_at, excluded.updated_at)",
-        "cwd = excluded.cwd",
-        "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
-    ];
+    let mut updates: Vec<&str> = if preserve_existing {
+        vec![
+            "rollout_path = CASE WHEN threads.rollout_path != '' THEN threads.rollout_path ELSE excluded.rollout_path END",
+            "updated_at = MAX(threads.updated_at, excluded.updated_at)",
+            "cwd = CASE WHEN threads.cwd != '' THEN threads.cwd ELSE excluded.cwd END",
+            "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
+        ]
+    } else {
+        vec![
+            "rollout_path = excluded.rollout_path",
+            "updated_at = MAX(threads.updated_at, excluded.updated_at)",
+            "cwd = excluded.cwd",
+            "title = CASE WHEN threads.title = '' THEN excluded.title ELSE threads.title END",
+        ]
+    };
     if cols.contains("has_user_event") {
         insert_cols.push("has_user_event");
         updates.push("has_user_event = MAX(threads.has_user_event, excluded.has_user_event)");
     }
     if cols.contains("cli_version") {
         insert_cols.push("cli_version");
+        updates.push("cli_version = excluded.cli_version");
     }
     if cols.contains("first_user_message") {
         insert_cols.push("first_user_message");
         updates.push(
             "first_user_message = CASE WHEN threads.first_user_message = '' THEN excluded.first_user_message ELSE threads.first_user_message END",
         );
+    }
+    if cols.contains("model") {
+        insert_cols.push("model");
+        updates.push("model = COALESCE(threads.model, excluded.model)");
     }
     if cols.contains("created_at_ms") {
         insert_cols.push("created_at_ms");
@@ -2039,6 +2969,9 @@ pub fn upsert_codex_state_5_thread(
         updates.push(
             "updated_at_ms = MAX(COALESCE(threads.updated_at_ms, 0), excluded.updated_at_ms)",
         );
+    }
+    if cols.contains("thread_source") {
+        insert_cols.push("thread_source");
     }
     if cols.contains("preview") {
         insert_cols.push("preview");
@@ -2054,16 +2987,41 @@ pub fn upsert_codex_state_5_thread(
         insert_cols.push("recency_at_ms");
         updates.push("recency_at_ms = MAX(threads.recency_at_ms, excluded.recency_at_ms)");
     }
+    if cols.contains("history_mode") {
+        insert_cols.push("history_mode");
+        updates.push("history_mode = 'paginated'");
+    }
+    if cols.contains("name") {
+        insert_cols.push("name");
+        updates.push("name = COALESCE(threads.name, excluded.name)");
+    }
+    if cols.contains("project_id") && matched_project_id.is_some() {
+        insert_cols.push("project_id");
+        updates.push("project_id = COALESCE(threads.project_id, excluded.project_id)");
+    }
     if cols.contains("originator") {
         insert_cols.push("originator");
+    }
+    if cols.contains("creator_user_id") && profile.creator_user_id.is_some() {
+        insert_cols.push("creator_user_id");
+        updates
+            .push("creator_user_id = COALESCE(threads.creator_user_id, excluded.creator_user_id)");
+    }
+    if cols.contains("creator_account_id") && profile.creator_account_id.is_some() {
+        insert_cols.push("creator_account_id");
+        updates.push(
+            "creator_account_id = COALESCE(threads.creator_account_id, excluded.creator_account_id)",
+        );
     }
 
     let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(insert_cols.len());
     let mut numbered_placeholders: Vec<String> = Vec::with_capacity(insert_cols.len());
-    let cli_ver = "0.172.0";
+    let cli_ver = "0.173.0";
     let src_cli = "cli";
-    let prov_owned = detect_codex_model_provider(state5_path.parent());
-    let prov = prov_owned.as_str();
+    let thread_src = "user";
+    let hist_mode = "paginated";
+    let prov = profile.model_provider.as_str();
+    let model_str = profile.model.as_str();
     let approval = "on-request";
     let orig = "codex_cli_rs";
 
@@ -2082,12 +3040,19 @@ pub fn upsert_codex_state_5_thread(
             "has_user_event" => &has_user,
             "cli_version" => &cli_ver,
             "first_user_message" => &first_user_message,
+            "model" => &model_str,
             "created_at_ms" => &created_at_ms,
             "updated_at_ms" => &updated_at_ms,
+            "thread_source" => &thread_src,
             "preview" => &preview,
             "recency_at" => &updated_sec,
             "recency_at_ms" => &updated_at_ms,
+            "history_mode" => &hist_mode,
+            "name" => &title,
+            "project_id" => &matched_project_id,
             "originator" => &orig,
+            "creator_user_id" => &profile.creator_user_id,
+            "creator_account_id" => &profile.creator_account_id,
             _ => &title,
         };
         vals.push(val);
@@ -2105,6 +3070,148 @@ pub fn upsert_codex_state_5_thread(
     Ok(true)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CodexHistoryItemRecord {
+    pub item_id: String,
+    pub rollout_ordinal: i64,
+    pub created_at_ms: i64,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+    pub item_type: String,
+    pub item_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexHistoryTurnRecord {
+    pub turn_id: String,
+    pub rollout_ordinal: i64,
+    pub rollout_byte_offset: i64,
+    pub rollout_end_ordinal: i64,
+    pub rollout_end_byte_offset: i64,
+    pub started_at: i64,
+    pub completed_at: i64,
+    pub duration_ms: i64,
+    pub first_user_item_id: String,
+    pub final_agent_item_id: Option<String>,
+    pub items: Vec<CodexHistoryItemRecord>,
+}
+
+/// Safely upsert paginated turn/item history into an existing Codex `0.173+`
+/// `thread_history_1.sqlite` (`thread_turns`, `thread_items`, `thread_history_projection_state`)
+/// inside a bounded `busy_timeout` WAL transaction.
+pub(crate) fn upsert_codex_thread_history(
+    hist_db_path: &Path,
+    thread_id: &str,
+    turns: &[CodexHistoryTurnRecord],
+    next_rollout_byte_offset: i64,
+    next_rollout_ordinal: i64,
+    preserve_base_max_ordinal: Option<i64>,
+) -> Result<bool, StoreError> {
+    if !hist_db_path.is_file() {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        hist_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(1_000))?;
+
+    let has_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('thread_turns', 'thread_items', 'thread_history_projection_state')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_tables < 3 {
+        return Ok(false);
+    }
+
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            return Err(StoreError::Conflict(format!(
+                "codex thread_history_1.sqlite busy: {}",
+                hist_db_path.display()
+            )));
+        }
+        Err(e) => return Err(StoreError::Sql(e)),
+    };
+
+    if let Some(base_max_ord) = preserve_base_max_ordinal {
+        tx.execute(
+            "DELETE FROM thread_items WHERE thread_id = ?1 AND rollout_ordinal > ?2",
+            params![thread_id, base_max_ord],
+        )?;
+        tx.execute(
+            "DELETE FROM thread_turns WHERE thread_id = ?1 AND rollout_ordinal > ?2",
+            params![thread_id, base_max_ord],
+        )?;
+    } else {
+        tx.execute("DELETE FROM thread_items WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [thread_id])?;
+    }
+
+    for turn in turns {
+        tx.execute(
+            "INSERT INTO thread_turns (
+                thread_id, turn_id, rollout_ordinal, status, error_json,
+                started_at, completed_at, duration_ms,
+                first_user_item_id, final_agent_item_id,
+                rollout_byte_offset, rollout_end_ordinal, rollout_end_byte_offset, root_turn_id
+             ) VALUES (?1, ?2, ?3, 'completed', NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?2)",
+            params![
+                thread_id,
+                turn.turn_id,
+                turn.rollout_ordinal,
+                turn.started_at,
+                turn.completed_at,
+                turn.duration_ms,
+                turn.first_user_item_id,
+                turn.final_agent_item_id,
+                turn.rollout_byte_offset,
+                turn.rollout_end_ordinal,
+                turn.rollout_end_byte_offset
+            ],
+        )?;
+        for item in &turn.items {
+            tx.execute(
+                "INSERT INTO thread_items (
+                    thread_id, turn_id, item_id, rollout_ordinal, created_at_ms,
+                    item_json, item_type, updated_at_ordinal, started_at_ms, completed_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?8, ?9)",
+                params![
+                    thread_id,
+                    turn.turn_id,
+                    item.item_id,
+                    item.rollout_ordinal,
+                    item.created_at_ms,
+                    item.item_json,
+                    item.item_type,
+                    item.started_at_ms,
+                    item.completed_at_ms
+                ],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO thread_history_projection_state (
+            thread_id, next_rollout_byte_offset, next_rollout_ordinal
+         ) VALUES (?1, ?2, ?3)",
+        params![thread_id, next_rollout_byte_offset, next_rollout_ordinal],
+    )?;
+
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(true)
+}
+
 /// Read only trailing bytes from a file starting at `offset` (utility for fast tailers).
 pub fn read_tail_from_offset(path: &Path, offset: u64) -> Result<Vec<u8>, std::io::Error> {
     let mut f = File::open(path)?;
@@ -2114,4 +3221,25 @@ pub fn read_tail_from_offset(path: &Path, offset: u64) -> Result<Vec<u8>, std::i
     let mut buf = Vec::with_capacity((len - pos) as usize);
     f.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod worktree_path_tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_drive_prefix_preserves_unc_and_unix() {
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\runner\MainRepo/.git/worktrees/w1"),
+            r"C:\Users\runner\MainRepo/.git/worktrees/w1"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\repo"),
+            r"\\?\UNC\server\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix("/Users/dev/MainRepo/.git/worktrees/w1"),
+            "/Users/dev/MainRepo/.git/worktrees/w1"
+        );
+    }
 }

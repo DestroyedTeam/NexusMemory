@@ -231,23 +231,63 @@ def _verify_codex(root: Path, troot: Path, ws: Path, env: dict[str, str], manife
     r = subprocess.run(["codex", "migrate-rollouts", "--apply", "--json"], env=env, cwd=str(ws), capture_output=True, text=True, timeout=25)
     db = troot / "state_5.sqlite"
     hdb = troot / "thread_history_1.sqlite"
-    if r.returncode != 0 or not db.is_file() or not hdb.is_file():
+    if r.returncode != 0 or not db.is_file():
         return False, f"rc={r.returncode} db={db.is_file()} hdb={hdb.is_file()} err={r.stderr[:120]}"
-    con = sqlite3.connect(str(db))
+    if hdb.is_file():
+        con = sqlite3.connect(str(db))
+        try:
+            rows = con.execute("SELECT title, first_user_message FROM threads").fetchall()
+        finally:
+            con.close()
+        hcon = sqlite3.connect(str(hdb))
+        try:
+            turns = hcon.execute("SELECT count(*) FROM thread_turns").fetchone()[0]
+            items = hcon.execute("SELECT count(*) FROM thread_items").fetchone()[0]
+        finally:
+            hcon.close()
+        title = rows[0][0] if rows else ""
+        fum = rows[0][1] if rows else ""
+        ok = bool(rows) and bool((title or "").strip()) and bool((fum or "").strip()) and turns >= 2 and items >= 4
+        return ok, f"codex-live threads={len(rows)} title={title[:20]!r} turns={turns} items={items}"
+    # Native Codex 0.173+ paginated rollout: `migrate-rollouts` reports `already_paginated`, so verify via real `codex app-server`!
+    outcomes = json.loads(r.stdout).get("outcomes") or []
+    if not outcomes or outcomes[0].get("status") != "already_paginated":
+        return False, f"unexpected outcomes without hdb: {outcomes}"
+    tid = str(manifest["target_sessions"][0]["session_id"])
+    proc = subprocess.Popen(
+        ["codex", "app-server"],
+        env=env,
+        cwd=str(ws),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        rows = con.execute("SELECT title, first_user_message FROM threads").fetchall()
+        assert proc.stdin is not None and proc.stdout is not None
+        def _rpc(mid: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("EOF from codex app-server")
+                obj = json.loads(line)
+                if obj.get("id") == mid:
+                    return obj
+        _rpc(1, "initialize", {"clientInfo": {"name": "nexus-relay-verify", "version": "1.0"}})
+        rr = _rpc(2, "thread/read", {"threadId": tid, "includeTurns": True})
+        th = (rr.get("result") or {}).get("thread") or {}
+        turns_list = th.get("turns") or []
+        item_cnt = sum(len(t.get("items") or []) for t in turns_list)
+        ok = len(turns_list) >= 2 and item_cnt >= 4
+        return ok, f"codex-app-server historyMode={th.get('historyMode')} turns={len(turns_list)} items={item_cnt}"
     finally:
-        con.close()
-    hcon = sqlite3.connect(str(hdb))
-    try:
-        turns = hcon.execute("SELECT count(*) FROM thread_turns").fetchone()[0]
-        items = hcon.execute("SELECT count(*) FROM thread_items").fetchone()[0]
-    finally:
-        hcon.close()
-    title = rows[0][0] if rows else ""
-    fum = rows[0][1] if rows else ""
-    ok = bool(rows) and bool((title or "").strip()) and bool((fum or "").strip()) and turns >= 2 and items >= 4
-    return ok, f"codex-live threads={len(rows)} title={title[:20]!r} turns={turns} items={items}"
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def _verify_claude(root: Path, troot: Path, ws: Path, env: dict[str, str], manifest: dict[str, Any], tx: dict[str, Any]) -> tuple[bool, str]:

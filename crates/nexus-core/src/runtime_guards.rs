@@ -131,10 +131,24 @@ impl GuiProcessProbe for OsGuiProcessProbe {
                         if out.status.success() {
                             let text = String::from_utf8_lossy(&out.stdout);
                             for line in text.lines() {
-                                let base = Path::new(line.trim())
+                                let trimmed = line.trim();
+                                // Never misclassify embedded CLI/ACP helper binaries (e.g.
+                                // `~/.t3/tools/antigravity-acp/.../antigravity` or `node_modules`)
+                                // as a running desktop GUI app.
+                                if trimmed.contains("/.t3/tools/")
+                                    || trimmed.contains("antigravity-acp")
+                                    || trimmed.contains("/node_modules/")
+                                {
+                                    continue;
+                                }
+                                #[cfg(target_os = "macos")]
+                                if !trimmed.contains(".app/Contents/MacOS/") {
+                                    continue;
+                                }
+                                let base = Path::new(trimmed)
                                     .file_name()
                                     .and_then(|n| n.to_str())
-                                    .unwrap_or(line.trim());
+                                    .unwrap_or(trimmed);
                                 if !base.is_empty() {
                                     names.insert(base.to_ascii_lowercase());
                                 }

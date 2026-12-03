@@ -64,6 +64,32 @@ HARNESS_SKILL_ROOTS: dict[str, dict[str, Any]] = {
 }
 
 
+def detect_external_mcp_hub(home: str | Path | None = None) -> dict[str, Any]:
+    """Detect if an external resource manager (e.g. Magpie Hub) already governs MCP/Skills."""
+    hroot = Path(home).expanduser() if home is not None else Path.home()
+    evidence: list[str] = []
+    if (hroot / ".magpie").is_dir():
+        evidence.append(str(hroot / ".magpie"))
+    for cfg in (
+        hroot / ".claude.json",
+        hroot / ".codex" / "config.toml",
+        hroot / ".gemini" / "settings.json",
+    ):
+        if not cfg.is_file():
+            continue
+        try:
+            txt = cfg.read_text(encoding="utf-8", errors="replace")
+            if "/mcp/magpie/hub/" in txt.lower():
+                evidence.append(str(cfg))
+        except OSError:
+            continue
+    return {
+        "detected": bool(evidence),
+        "hub": "magpie" if evidence else None,
+        "evidence": evidence,
+    }
+
+
 def _parse_frontmatter(md_text: str) -> dict[str, Any]:
     """Parse minimal YAML frontmatter from `SKILL.md` without external PyYAML dependency."""
     if not md_text.startswith("---"):
@@ -488,9 +514,32 @@ def stage_resources_to_bundle(
         )
 
     # 2. Stage secret-stripped MCP server config (JSON for Claude/Cursor/OpenCode, plus Codex TOML snippet!)
+    # Guard: NEVER broadcast per-agent Magpie Hub URLs (`/mcp/magpie/hub/<agent>`), relative-path commands
+    # across harnesses, or invalid empty-transport records!
     mcp_json: dict[str, Any] = {"mcpServers": {}}
     codex_toml_lines: list[str] = ["# Nexus Memory sanitized Codex MCP snippet (fill credentials via env vars)"]
+    skipped_hub_managed: list[dict[str, Any]] = []
     for srv in resources.mcp_servers:
+        if not srv.command and not srv.url:
+            continue
+        if srv.url and "/mcp/magpie/hub/" in srv.url.lower():
+            skipped_hub_managed.append(
+                {
+                    "name": srv.name,
+                    "source_harness": srv.source_harness,
+                    "reason": "magpie_hub_managed_per_agent_url",
+                }
+            )
+            continue
+        if srv.command and (srv.command.startswith("./") or srv.command.startswith("../")) and srv.source_harness != target_harness:
+            skipped_hub_managed.append(
+                {
+                    "name": srv.name,
+                    "source_harness": srv.source_harness,
+                    "reason": "relative_command_not_portable",
+                }
+            )
+            continue
         entry: dict[str, Any] = {}
         if srv.command:
             entry["command"] = srv.command
@@ -537,6 +586,7 @@ def stage_resources_to_bundle(
             "summary": resources.summary_counts(),
             "staged_skills": staged_skills,
             "skipped_skills": skipped_skills,
+            "skipped_hub_managed_mcp": skipped_hub_managed,
             "mcp_servers": [m.to_dict() for m in resources.mcp_servers],
             "plugins_disabled_until_confirmed": [p.to_dict() for p in resources.plugins],
             "memories": [m.to_dict() for m in resources.memories],

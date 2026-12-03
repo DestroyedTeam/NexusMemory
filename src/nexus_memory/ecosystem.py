@@ -211,17 +211,23 @@ def _load_antigravity_summaries_db(ag_root: Path) -> dict[str, dict[str, Any]]:
             cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
             if "conversation_id" not in cols:
                 return {}
-            for r in con.execute(
-                """
-                SELECT conversation_id, title, workspace_uris, project_id, agent_name,
-                       parent_conversation_id, nesting_depth, last_modified_time, group_id, step_count
-                FROM conversation_summaries
-                """
-            ):
+            where_clauses = ["conversation_id NOT LIKE 'mesh-%'"]
+            if "raw_summary" in cols:
+                where_clauses.append("raw_summary IS NOT NULL")
+            if "killed" in cols:
+                where_clauses.append("COALESCE(killed, 0) = 0")
+            sql = (
+                "SELECT conversation_id, title, workspace_uris, project_id, agent_name, "
+                "parent_conversation_id, nesting_depth, last_modified_time, group_id, step_count "
+                f"FROM conversation_summaries WHERE {' AND '.join(where_clauses)}"
+            )
+            for r in con.execute(sql):
                 cid = str(r["conversation_id"] or "")
-                if not cid:
+                if not cid or cid.startswith("mesh-"):
                     continue
                 ws = _decode_workspace_uri(r["workspace_uris"])
+                if ws and ("/.t3/scratch/" in ws or "\\.t3\\scratch\\" in ws or "--t3-scratch-" in ws):
+                    continue
                 pid = str(r["project_id"] or "").strip()
                 if pid == "outside-of-project":
                     pid = ""
@@ -418,24 +424,47 @@ def parse_antigravity_brain_dir(
         return [parse_antigravity_transcript(root)]
 
     summaries = _load_antigravity_summaries_db(ag_root)
+    convs_dir = ag_root / "conversations"
     candidates: list[tuple[Path, dict[str, Any] | None]] = []
     children_by_parent: dict[str, list[tuple[Path, dict[str, Any] | None]]] = {}
+    seen_cids: set[str] = set()
 
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
-        tfile = child / ".system_generated" / "logs" / "transcript.jsonl"
-        if not tfile.is_file():
-            tfile = child / "transcript.jsonl"
-        if not tfile.is_file():
-            continue
-        s = summaries.get(child.name)
-        parent_id = (s or {}).get("parent_session_id")
-        depth = int((s or {}).get("nesting_depth") or (1 if parent_id else 0))
-        if depth > 0 and parent_id:
-            children_by_parent.setdefault(parent_id, []).append((child, s))
-        else:
-            candidates.append((child, s))
+    # 1. Native Antigravity 2.x `conversations/<uuid>.db` (indexed by `conversation_summaries.db`)
+    if convs_dir.is_dir():
+        for conv_db in convs_dir.glob("*.db"):
+            cid = conv_db.stem
+            if not cid or cid.startswith("mesh-"):
+                continue
+            s = summaries.get(cid)
+            if summaries and s is None:
+                continue
+            seen_cids.add(cid)
+            parent_id = (s or {}).get("parent_session_id")
+            depth = int((s or {}).get("nesting_depth") or (1 if parent_id else 0))
+            if depth > 0 or parent_id:
+                if parent_id:
+                    children_by_parent.setdefault(parent_id, []).append((conv_db, s))
+            else:
+                candidates.append((conv_db, s))
+
+    # 2. Fallback: `brain/<uuid>/.system_generated/logs/transcript.jsonl`
+    if root.is_dir():
+        for child in root.iterdir():
+            if not child.is_dir() or child.name.startswith("mesh-") or child.name in seen_cids:
+                continue
+            tfile = child / ".system_generated" / "logs" / "transcript.jsonl"
+            if not tfile.is_file():
+                tfile = child / "transcript.jsonl"
+            if not tfile.is_file():
+                continue
+            s = summaries.get(child.name)
+            parent_id = (s or {}).get("parent_session_id")
+            depth = int((s or {}).get("nesting_depth") or (1 if parent_id else 0))
+            if depth > 0 or parent_id:
+                if parent_id:
+                    children_by_parent.setdefault(parent_id, []).append((child, s))
+            else:
+                candidates.append((child, s))
 
     pf = (project_filter or "").strip().lower()
     sf = (section_filter or "").strip().lower()
@@ -492,7 +521,50 @@ def parse_antigravity_brain_dir(
     def _parse_one(idx_item: tuple[int, tuple[Path, dict[str, Any] | None]]) -> tuple[int, ConversationGraph | None]:
         idx, (cpath, csum) = idx_item
         try:
-            g = parse_antigravity_transcript(cpath, summary=csum)
+            if cpath.is_file() and cpath.suffix == ".db":
+                from .antigravity_native import read_antigravity_conv_db_turns
+
+                turns, db_meta = read_antigravity_conv_db_turns(cpath)
+                if not turns:
+                    return idx, None
+                raw_items = [
+                    {
+                        "node_id": f"agdb-{t['idx']}",
+                        "role": t["role"],
+                        "text": t["text"],
+                        "timestamp": t["timestamp"],
+                        "content": t["text"],
+                        "raw_record": t,
+                    }
+                    for t in turns
+                ]
+                nodes, roots, active = _chain_linear(raw_items)
+                sd = csum or {}
+                cid = cpath.stem
+                ws = sd.get("workspace") or db_meta.get("workspace")
+                title = sd.get("title") or (nodes[0].text[:80].strip() if nodes else cid)
+                g = ConversationGraph(
+                    source_format="antigravity_transcript",
+                    source_id=cid,
+                    title=title,
+                    workspace=ws,
+                    nodes=nodes,
+                    root_ids=roots,
+                    active_node_id=active,
+                    metadata={
+                        "project_id": sd.get("project_id") or db_meta.get("project_id"),
+                        "project_name": sd.get("project_name") or (Path(ws).name if ws else None),
+                        "parent_session_id": sd.get("parent_session_id"),
+                        "nesting_depth": int(sd.get("nesting_depth") or 0),
+                        "section_id": sd.get("section_id"),
+                        "source_file": cpath.name,
+                    },
+                    raw_source={"conv_db": cpath.name},
+                    links=_collect_links(nodes),
+                    app_mode="ide-extension",
+                )
+            else:
+                g = parse_antigravity_transcript(cpath, summary=csum)
             direct_kids = children_by_parent.get(cpath.name, [])
             if direct_kids:
                 g.metadata["child_subagent_count"] = len(direct_kids)
@@ -1855,9 +1927,54 @@ def build_dsh_v4_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
 # ── 7. Gemini CLI, Cline/Roo, Goose, Aider, Continue, Zed (Read + Write!) ───
 
 
+def resolve_gemini_project_slug(gemini_home: Path | None, ws_cwd: str) -> str:
+    """Resolve authentic per-project Gemini CLI slug (reusing `projects.json`, NEVER returning `'default'`)."""
+    try:
+        effective_ws = str(Path(ws_cwd).expanduser().resolve()) if ws_cwd else ""
+    except OSError:
+        effective_ws = ws_cwd or ""
+    existing_map: dict[str, str] = {}
+    if gemini_home is not None:
+        pj = gemini_home / "projects.json"
+        if pj.is_file():
+            try:
+                raw = json.loads(pj.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict) and isinstance(raw.get("projects"), dict):
+                    existing_map = {str(k): str(v) for k, v in raw["projects"].items() if isinstance(v, str)}
+            except (OSError, json.JSONDecodeError):
+                pass
+    for k, slug in existing_map.items():
+        if not slug.strip() or slug.lower() == "default":
+            continue
+        try:
+            k_res = str(Path(k).expanduser().resolve())
+        except OSError:
+            k_res = k
+        if k == effective_ws or (effective_ws and k_res == effective_ws):
+            return slug
+
+    base_name = Path(effective_ws).name if effective_ws else "workspace"
+    slug = re.sub(r"[^a-z0-9]+", "-", base_name.lower()).strip("-")
+    if not slug or slug == "default":
+        slug = f"ws-{hashlib.sha256(effective_ws.encode('utf-8')).hexdigest()[:8]}" if effective_ws else "workspace"
+    taken = any(
+        s == slug and k != effective_ws
+        for k, s in existing_map.items()
+    )
+    if taken and effective_ws:
+        slug = f"{slug}-{hashlib.sha256(effective_ws.encode('utf-8')).hexdigest()[:6]}"
+    return sanitize_single_segment(slug, fallback="workspace")
+
+
 def parse_gemini_cli_session(path: str | Path) -> ConversationGraph:
     p = Path(path).expanduser()
-    data = json.loads(p.read_text(encoding="utf-8-sig"))
+    if p.suffix.lower() == ".jsonl":
+        lines = [json.loads(ln) for ln in p.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+        header = lines[0] if lines and isinstance(lines[0], dict) else {}
+        data: dict[str, Any] = dict(header)
+        data["messages"] = [ln for ln in lines[1:] if isinstance(ln, dict)]
+    else:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
     sid = str(data.get("sessionId") or data.get("id") or p.stem)
     raw_items: list[dict[str, Any]] = []
     for i, m in enumerate(data.get("messages", [])):
@@ -1868,7 +1985,15 @@ def parse_gemini_cli_session(path: str | Path) -> ConversationGraph:
         content = m.get("content", m.get("parts", ""))
         raw_items.append({"node_id": str(m.get("id") or f"gem-{i}"), "role": role, "text": content_text(content), "timestamp": m.get("timestamp"), "content": content, "raw_record": m})
     nodes, roots, active = _chain_linear(raw_items)
-    return ConversationGraph(source_format="gemini_cli_session", source_id=sid, title=str(data.get("title") or (nodes[0].text[:80].strip() if nodes else sid)), workspace=data.get("projectPath") or data.get("cwd"), nodes=nodes, root_ids=roots, active_node_id=active, metadata={"project_hash": data.get("projectHash"), "source_file": p.name}, raw_source=data, links=_collect_links(nodes), app_mode="cli")
+    ws = data.get("projectPath") or data.get("cwd")
+    if not ws and p.parent.name == "chats":
+        pr_file = p.parent.parent / ".project_root"
+        if pr_file.is_file():
+            try:
+                ws = pr_file.read_text(encoding="utf-8", errors="replace").strip() or None
+            except OSError:
+                pass
+    return ConversationGraph(source_format="gemini_cli_session", source_id=sid, title=str(data.get("title") or (nodes[0].text[:80].strip() if nodes else sid)), workspace=ws, nodes=nodes, root_ids=roots, active_node_id=active, metadata={"project_hash": data.get("projectHash"), "source_file": p.name}, raw_source=data, links=_collect_links(nodes), app_mode="cli")
 
 
 def build_gemini_cli_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1877,8 +2002,7 @@ def build_gemini_cli_sessions(graph: ConversationGraph, *, cwd: str | Path) -> t
     losses: list[dict[str, Any]] = []
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
-    raw_slug = re.sub(r"[^a-z0-9_-]", "", (Path(resolved_cwd).name or "workspace").lower())
-    slug = sanitize_single_segment(raw_slug or "workspace", fallback="workspace")
+    slug = resolve_gemini_project_slug(None, resolved_cwd)
     project_hash = hashlib.sha256(resolved_cwd.encode("utf-8")).hexdigest()
     now_dt = datetime.now(UTC)
     now_iso = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -1894,7 +2018,7 @@ def build_gemini_cli_sessions(graph: ConversationGraph, *, cwd: str | Path) -> t
         for idx, turn in enumerate(turns):
             msgs.append({"id": str(uuid.uuid4()), "timestamp": turn["timestamp"] if isinstance(turn["timestamp"], str) else now_iso, "type": "user" if turn["role"] == "user" else "gemini", "content": "\n\n".join(turn["texts"])})
             source_node_ids.extend(turn["source_node_ids"])
-        payload = {"sessionId": sid, "projectHash": project_hash, "startTime": now_iso, "lastUpdated": now_iso, "title": title, "messages": msgs}
+        payload = {"sessionId": sid, "projectHash": project_hash, "projectPath": resolved_cwd, "startTime": now_iso, "lastUpdated": now_iso, "title": title, "messages": msgs}
         sessions.append({
             "session_id": sid,
             "branch_index": branch_index,
@@ -2826,6 +2950,7 @@ def load_any_source(
                 section_filter=section_filter,
                 project_filter=project_filter,
                 limit=limit,
+                include_subagents=include_subagents,
                 on_progress=on_progress,
             )
             if p.is_dir()
@@ -2836,7 +2961,7 @@ def load_any_source(
     if fmt == "claude-code":
         cc_limit = limit if not (project_filter or section_filter) else None
         return (
-            parse_claude_code_dir(p, limit=cc_limit, on_progress=on_progress)
+            parse_claude_code_dir(p, limit=cc_limit, include_subagents=include_subagents, on_progress=on_progress)
             if p.is_dir()
             else [parse_claude_code_session(p)]
         ), {}
@@ -2868,7 +2993,7 @@ def load_any_source(
     if fmt == "workbuddy":
         return (parse_workbuddy_home(p, limit=limit) if p.is_dir() else [parse_workbuddy_session(p)]), {}
     if fmt in {"t3code", "t3-code"}:
-        return parse_t3code_source(p, limit=limit, include_subagents=True if p.is_file() else (include_subagents or True)), {}
+        return parse_t3code_source(p, limit=limit, include_subagents=include_subagents), {}
     if fmt == "kiro":
         return parse_kiro_home(p, limit=limit), {}
     if fmt == "amp":
@@ -2902,7 +3027,13 @@ def load_any_source(
         return parse_cline_home(p, limit=limit), {}
     if fmt in {"gemini", "gemini-cli"}:
         if p.is_dir():
-            return _parse_dir_files(p, ("tmp",), ("session-*.json",), parse_gemini_cli_session, exclude_names={"projects.json", "settings.json"}, limit=limit), {}
+            raw_gem = _parse_dir_files(p, ("tmp",), ("session-*.json", "session-*.jsonl"), parse_gemini_cli_session, exclude_names={"projects.json", "settings.json"}, limit=limit)
+            return [
+                g
+                for g in raw_gem
+                if not g.source_id.startswith("mesh-")
+                and not (g.raw_source and "/tmp/default/" in str(g.metadata.get("source_file") or ""))
+            ], {}
         return [parse_gemini_cli_session(p)], {}
     if fmt == "goose":
         return parse_goose_home(p, limit=limit), {}
@@ -2939,7 +3070,7 @@ def load_any_source(
         if (p / "workbuddy.db").is_file() or (p / "edge-sync-mapping-v4.db").is_file():
             return parse_workbuddy_home(p, limit=limit), {}
         if (p / "userdata" / "statev2.sqlite").is_file():
-            return parse_t3code_source(p, limit=limit), {}
+            return parse_t3code_source(p, limit=limit, include_subagents=include_subagents), {}
         if (p / "local-agent-mode-sessions").is_dir() or (p / "claude-code-sessions").is_dir():
             by_lane = parse_claude_desktop_3p_root(p, claude_dir=claude_dir, limit=limit, include_subagents=include_subagents)
             return [*by_lane["chat"], *by_lane["cowork"], *by_lane["code"]], {}
@@ -2956,7 +3087,7 @@ def load_any_source(
         if (p / "agent" / "sessions").is_dir():
             return _parse_dir_files(p, ("agent/sessions",), ("*.jsonl",), parse_pi_session, limit=limit), {}
         if (p / "state_5.sqlite").is_file() or (p / "session_index.jsonl").is_file() or (p / "archived_sessions").is_dir():
-            return parse_codex_home(p, section_filter=section_filter, project_filter=project_filter, limit=limit), {}
+            return parse_codex_home(p, section_filter=section_filter, project_filter=project_filter, limit=limit, include_subagents=include_subagents), {}
         if (p / "cascade").is_dir():
             return parse_windsurf_home(p, limit=limit), {}
         if (p / "trajectories").is_dir():

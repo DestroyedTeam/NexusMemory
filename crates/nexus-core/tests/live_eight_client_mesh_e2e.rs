@@ -135,7 +135,7 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
     // Start real `nexusd` with 35 ms auto-watch + eager sibling projection
     let _daemon = spawn_nexusd(&db, &sock, 35, true);
 
-    // 1. One-shot `nexus bootstrap` registers ALL 8 Tier-1 clients!
+    // 1. One-shot `nexus bootstrap` with explicit 8-client override!
     let boot = run_nexus_cli(
         &sock,
         &nexus_home,
@@ -147,6 +147,8 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
             &proj.to_string_lossy(),
             "--project-id",
             "demo-app",
+            "--harnesses",
+            "claude-code,codex,antigravity,gemini-cli,opencode,pi,workbuddy,t3code",
         ],
     );
     assert!(boot.get("mesh").is_some());

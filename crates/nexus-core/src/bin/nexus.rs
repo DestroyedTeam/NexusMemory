@@ -14,7 +14,7 @@ use nexus_core::ipc::{
     default_db_path, default_nexus_home, default_socket_path, send_ipc_unix, IpcRequest,
     IpcResponse,
 };
-use nexus_core::mesh_sync::{ALL_TWENTY_TWO_CLIENTS, TIER1_EIGHT_CLIENTS};
+use nexus_core::mesh_sync::{ALL_TWENTY_TWO_CLIENTS, LIVE_FIVE_HARNESSES};
 use nexus_core::onboarding::{
     execute_lossless_detach, execute_zero_downtime_onboard, list_pristine_snapshots, DetachOptions,
     OnboardOptions,
@@ -1234,7 +1234,7 @@ fn main() -> ExitCode {
         let mut home_root: Option<String> = None;
         let mut project_root: Option<String> = None;
         let mut project_id: Option<String> = None;
-        let mut harnesses: Vec<String> = TIER1_EIGHT_CLIENTS
+        let mut harnesses: Vec<String> = LIVE_FIVE_HARNESSES
             .iter()
             .map(|s| (*s).to_string())
             .collect();

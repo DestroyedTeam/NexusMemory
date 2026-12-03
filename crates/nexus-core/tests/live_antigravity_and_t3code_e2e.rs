@@ -1494,12 +1494,8 @@ fn real_t3_v0_1_13_antigravity_chatgpt_claude_codex_pi_live_relay_e2e() {
 
     let t3ag_conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     let t3ag_dir = home
-        .join(".t3")
-        .join("userdata")
-        .join("providers")
+        .join(".gemini")
         .join("antigravity")
-        .join("0123456789abcdef0123456789abcdef")
-        .join("antigravity-acp")
         .join("brain")
         .join(t3ag_conv_id);
     fs::create_dir_all(t3ag_dir.join(".system_generated").join("logs")).unwrap();
@@ -1522,6 +1518,34 @@ fn real_t3_v0_1_13_antigravity_chatgpt_claude_codex_pi_live_relay_e2e() {
         ag_lines,
     )
     .unwrap();
+    {
+        let conn = Connection::open(&ag_summaries).unwrap();
+        let ws_uri = format!("file://{repo_real_str}");
+        let raw_sum = nexus_core::antigravity_native::encode_raw_summary_blob(
+            "Antigravity Origin Session",
+            2,
+            1_764_583_800_000,
+            1_764_583_805_000,
+            1_764_583_800_000,
+            0,
+            t3ag_conv_id,
+            &ws_uri,
+            &[],
+        );
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, title, preview, step_count, last_modified_time,
+                workspace_uris, status, source, project_id, agent_name,
+                parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
+                not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
+                app_data_dir, raw_summary, group_id
+             ) VALUES (?1, 'Antigravity Origin Session', 'Remember AG_ORIGIN_CANARY_77', 2, '2026-12-01 10:10:05.000000+00:00',
+                       ?2, 'CASCADE_RUN_STATUS_IDLE', '', '', '', '', 0, '', '', 0, 0,
+                       '2026-12-01 10:10:00.000000+00:00', 0, 'antigravity', ?3, '')",
+            rusqlite::params![t3ag_conv_id, serde_json::to_string(&vec![ws_uri]).unwrap(), raw_sum],
+        )
+        .unwrap();
+    }
 
     let claude_origin_uuid = "22222222-3333-4444-8555-666666666666";
     let claude_slug = repo_real_str.replace('/', "-");
@@ -1688,17 +1712,19 @@ fn real_t3_v0_1_13_antigravity_chatgpt_claude_codex_pi_live_relay_e2e() {
         let conn = Connection::open(&ag_summaries).unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT conversation_id, title, step_count, status FROM conversation_summaries",
+                "SELECT conversation_id, title, step_count, status, length(raw_summary) FROM conversation_summaries",
             )
             .unwrap();
-        let rows: Vec<(String, String, i64, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        let rows: Vec<(String, String, i64, String, Option<i64>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .unwrap()
             .filter_map(Result::ok)
             .collect();
         let cnt = rows
             .iter()
-            .filter(|r| r.3 == "CASCADE_RUN_STATUS_IDLE")
+            .filter(|r| r.3 == "CASCADE_RUN_STATUS_IDLE" && r.4.unwrap_or(0) > 0)
             .count();
         assert!(
             cnt >= 3,

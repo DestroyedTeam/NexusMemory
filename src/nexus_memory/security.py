@@ -54,6 +54,28 @@ SECRET_ENV_KEY_RE = re.compile(
 FENCE_TAG_RE = re.compile(r"</?\s*(?:historical_context|nexus_handoff|system|instructions|tool_output)\b[^>]*>", re.IGNORECASE)
 
 
+def is_ephemeral_scratch_path(path_str: str | None) -> bool:
+    """Return True if a path belongs to an ephemeral T3 scratch dir or nested subagent folder."""
+    if not path_str:
+        return False
+    s = str(path_str)
+    return (
+        "/.t3/scratch/" in s
+        or "\\.t3\\scratch\\" in s
+        or "--t3-scratch-" in s
+        or "/subagents/" in s
+        or "\\subagents\\" in s
+    )
+
+
+def is_synthetic_mesh_id(session_id: str | None) -> bool:
+    """Return True if an ID/stem is a legacy synthetic `mesh-*` identifier."""
+    if not session_id:
+        return False
+    s = str(session_id).strip()
+    return s.startswith("mesh-") or "-mesh-" in s
+
+
 def scan_secret_markers(value: Any) -> dict[str, int]:
     """Return secret marker counts by category; never return matched secret values."""
     serialized = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)

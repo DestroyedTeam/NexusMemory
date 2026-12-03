@@ -21,6 +21,8 @@ Write capabilities:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -35,8 +37,66 @@ from pathlib import Path
 from typing import Any
 
 from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
+from .security import atomic_write_bytes, is_ephemeral_scratch_path, is_synthetic_mesh_id
 
-CODEX_TARGET_CLI_VERSION = "0.172.0"
+CODEX_TARGET_CLI_VERSION = "0.173.0"
+
+
+def read_codex_runtime_profile(codex_home: str | Path | None) -> dict[str, Any]:
+    """Read non-secret runtime metadata (`model_provider`, `model`, `creator_user_id`, `creator_account_id`)
+    from `<codex_home>/config.toml` and `<codex_home>/auth.json` (never returns tokens)."""
+    profile: dict[str, Any] = {
+        "model_provider": "openai",
+        "model": "gpt-5.4",
+        "creator_user_id": None,
+        "creator_account_id": None,
+    }
+    if not codex_home:
+        return profile
+    home = Path(codex_home).expanduser()
+    cfg = home / "config.toml"
+    if cfg.is_file():
+        try:
+            for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                t = line.strip()
+                if not t or t.startswith("#"):
+                    continue
+                if t.startswith("["):
+                    break
+                if "=" in t:
+                    k, v = t.split("=", 1)
+                    k = k.strip()
+                    val = v.split("#", 1)[0].strip().strip('"').strip("'")
+                    if k in {"model_provider", "model"} and val:
+                        profile[k] = val
+        except OSError:
+            pass
+    auth = home / "auth.json"
+    if auth.is_file():
+        try:
+            data = json.loads(auth.read_text(encoding="utf-8-sig"))
+            toks = data.get("tokens") if isinstance(data, dict) else None
+            if isinstance(toks, dict):
+                acc = toks.get("account_id")
+                if isinstance(acc, str) and acc.strip():
+                    profile["creator_account_id"] = acc.strip()
+                id_tok = toks.get("id_token")
+                if isinstance(id_tok, str) and id_tok.count(".") >= 2:
+                    b64 = id_tok.split(".")[1]
+                    b64 += "=" * (-len(b64) % 4)
+                    claims = json.loads(base64.urlsafe_b64decode(b64))
+                    auth_c = claims.get("https://api.openai.com/auth") if isinstance(claims, dict) else None
+                    if isinstance(auth_c, dict):
+                        uid = auth_c.get("chatgpt_user_id")
+                        if isinstance(uid, str) and uid.strip():
+                            profile["creator_user_id"] = uid.strip()
+                        if not profile["creator_account_id"]:
+                            aid = auth_c.get("chatgpt_account_id")
+                            if isinstance(aid, str) and aid.strip():
+                                profile["creator_account_id"] = aid.strip()
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return profile
 
 
 def _iter_rollout_lines(path: Path) -> Iterator[tuple[int, str]]:
@@ -390,6 +450,7 @@ def parse_codex_home(
     section_filter: str | None = None,
     project_filter: str | None = None,
     limit: int | None = None,
+    include_subagents: bool = False,
     on_progress: Callable[[str, int, int, str], None] | None = None,
 ) -> list[ConversationGraph]:
     """Read Codex sessions with full `state_5.sqlite` Projects, Project Roots, Sections & Spawn Edges.
@@ -530,6 +591,16 @@ def parse_codex_home(
         dbh = root / "thread_history_1.sqlite"
         matched_items: list[tuple[str, dict[str, Any]]] = []
         for tid, db_row in meta_by_id.items():
+            if is_synthetic_mesh_id(tid):
+                continue
+            if is_ephemeral_scratch_path(_string(db_row.get("cwd"))):
+                continue
+            if not include_subagents and (
+                _string(db_row.get("agent_role"))
+                or _string(db_row.get("attached_thread_parent_id"))
+                or (tid in parent_by_child and not section_filter and not _string(db_row.get("thread_section_id")))
+            ):
+                continue
             sec_id = _string(db_row.get("thread_section_id"))
             sec_name = (sections_by_id.get(sec_id or "") or {}).get("name") or ""
             pid, pname = resolve_project(db_row, _string(db_row.get("cwd")))
@@ -580,6 +651,27 @@ def parse_codex_home(
                     on_progress("parse", idx, max(total_m, 1), str((g.title if g else item[0]) or ""))
         return graphs
 
+    def _rollout_is_subagent_or_scratch(fp: Path) -> bool:
+        try:
+            for idx, ln in _iter_rollout_lines(fp):
+                if idx > 3:
+                    break
+                s = ln.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                    p = obj.get("payload") or {}
+                    if isinstance(p, dict):
+                        if is_ephemeral_scratch_path(_string(p.get("cwd"))):
+                            return True
+                        if not include_subagents and _string(p.get("agent_role")):
+                            return True
+                    return False
+        except (OSError, ValueError, json.JSONDecodeError):
+            return False
+        return False
+
     # General scan across sessions/ and archived_sessions/ (parallelized for large rollout sets)
     candidates: list[tuple[Path, bool]] = []
     for subdir, is_arch in (("sessions", False), ("archived_sessions", True)):
@@ -587,11 +679,19 @@ def parse_codex_home(
         if not base.is_dir():
             continue
         files = sorted(
-            [p for p in base.rglob("*") if p.is_file() and (p.name.endswith(".jsonl") or p.name.endswith(".jsonl.zst"))],
+            [
+                p
+                for p in base.rglob("*")
+                if p.is_file()
+                and (p.name.endswith(".jsonl") or p.name.endswith(".jsonl.zst"))
+                and not is_synthetic_mesh_id(p.stem)
+            ],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
         for fp in files:
+            if _rollout_is_subagent_or_scratch(fp):
+                continue
             candidates.append((fp, is_arch))
     if limit:
         candidates = candidates[:limit]
@@ -604,7 +704,16 @@ def parse_codex_home(
             g = parse_rollout(fp, archived=is_arch)
         except (OSError, ValueError):
             return None
-        return enrich_graph(g, meta_by_id.get(g.source_id, {}))
+        if is_synthetic_mesh_id(g.source_id) or is_ephemeral_scratch_path(g.workspace):
+            return None
+        db_row = meta_by_id.get(g.source_id, {})
+        if not include_subagents and (
+            _string(db_row.get("agent_role"))
+            or _string(db_row.get("attached_thread_parent_id"))
+            or (g.source_id in parent_by_child and not _string(db_row.get("thread_section_id")))
+        ):
+            return None
+        return enrich_graph(g, db_row)
 
     if total_c >= 4:
         workers = min(8, os.cpu_count() or 4, total_c)
@@ -788,16 +897,20 @@ def build_codex_rollouts(
         meta_payload: dict[str, Any] = {
             "id": thread_id,
             "session_id": thread_id,
+            "title": title,
             "timestamp": now_iso,
             "cwd": resolved_cwd,
+            "runtime_workspace_roots": [resolved_cwd],
             "originator": "codex_cli_rs",
             "cli_version": cli_version,
             "source": "cli",
+            "thread_source": "user",
             "model_provider": model_provider,
         }
         records: list[dict[str, Any]] = [
             {
                 "timestamp": now_iso,
+                "ordinal": 0,
                 "type": "session_meta",
                 "payload": meta_payload,
             }
@@ -805,30 +918,68 @@ def build_codex_rollouts(
         source_node_ids: list[str] = []
         dropped_unpaired_tools = 0
         active_turn_id: str | None = None
+        active_turn_started_sec: int = int(now_dt.timestamp())
+        active_turn_started_ms: int = int(now_dt.timestamp() * 1000)
         last_agent_message: str | None = None
         last_ts = now_iso
+        model_name = str(graph.metadata.get("model") or "gpt-5.4")
 
-        def _parse_epoch_sec(ts_str: str) -> int:
+        def _append_rec(rec: dict[str, Any]) -> None:
+            rec["ordinal"] = len(records)
+            records.append(rec)
+
+        def _parse_epoch_ms(ts_str: str) -> int:
             try:
-                return int(datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp())
+                return int(datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp() * 1000)
             except ValueError:
-                return int(now_dt.timestamp())
+                return int(now_dt.timestamp() * 1000)
 
         def _open_turn(ts_str: str) -> str:
-            nonlocal active_turn_id, last_agent_message
+            nonlocal active_turn_id, last_agent_message, active_turn_started_sec, active_turn_started_ms
             tid_turn = str(uuid.uuid4())
             active_turn_id = tid_turn
             last_agent_message = None
-            records.append(
+            active_turn_started_ms = _parse_epoch_ms(ts_str)
+            active_turn_started_sec = active_turn_started_ms // 1000
+            _append_rec(
                 {
                     "timestamp": ts_str,
                     "type": "event_msg",
                     "payload": {
                         "type": "task_started",
+                        "turn_attribution": {
+                            "turn_id": tid_turn,
+                            "turn_trigger": "user",
+                            "parent_turn_id": None,
+                            "initiating_agent_path": None,
+                            "root_turn_id": tid_turn,
+                        },
                         "turn_id": tid_turn,
                         "root_turn_id": tid_turn,
-                        "started_at": _parse_epoch_sec(ts_str),
+                        "started_at": active_turn_started_sec,
                         "collaboration_mode_kind": "default",
+                    },
+                }
+            )
+            _append_rec(
+                {
+                    "timestamp": ts_str,
+                    "type": "turn_context",
+                    "payload": {
+                        "turn_id": tid_turn,
+                        "root_turn_id": tid_turn,
+                        "cwd": resolved_cwd,
+                        "approval_policy": "on-request",
+                        "sandbox_policy": {"type": "danger-full-access"},
+                        "model": model_name,
+                        "collaboration_mode": {
+                            "mode": "default",
+                            "settings": {
+                                "model": model_name,
+                                "reasoning_effort": "medium",
+                                "developer_instructions": None,
+                            },
+                        },
                     },
                 }
             )
@@ -838,7 +989,8 @@ def build_codex_rollouts(
             nonlocal active_turn_id, last_agent_message
             if active_turn_id is None:
                 return
-            records.append(
+            end_ms = max(active_turn_started_ms, _parse_epoch_ms(ts_str))
+            _append_rec(
                 {
                     "timestamp": ts_str,
                     "type": "event_msg",
@@ -847,6 +999,9 @@ def build_codex_rollouts(
                         "turn_id": active_turn_id,
                         "root_turn_id": active_turn_id,
                         "last_agent_message": last_agent_message,
+                        "started_at": active_turn_started_sec,
+                        "completed_at": end_ms // 1000,
+                        "duration_ms": max(0, end_ms - active_turn_started_ms),
                     },
                 }
             )
@@ -856,10 +1011,12 @@ def build_codex_rollouts(
         for node in path:
             ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
             last_ts = ts
+            ts_ms = _parse_epoch_ms(ts)
             if node.role == "user" and node.text.strip():
                 _close_turn(ts)
                 turn_id = _open_turn(ts)
-                records.append(
+                u_item_id = str(uuid.uuid4())
+                _append_rec(
                     {
                         "timestamp": ts,
                         "type": "response_item",
@@ -870,7 +1027,20 @@ def build_codex_rollouts(
                         },
                     }
                 )
-                records.append(
+                _append_rec(
+                    {
+                        "timestamp": ts,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "user_message",
+                            "message": node.text,
+                            "images": [],
+                            "local_images": [],
+                            "text_elements": [],
+                        },
+                    }
+                )
+                _append_rec(
                     {
                         "timestamp": ts,
                         "type": "event_msg",
@@ -880,9 +1050,11 @@ def build_codex_rollouts(
                             "turn_id": turn_id,
                             "item": {
                                 "type": "UserMessage",
-                                "id": str(uuid.uuid4()),
+                                "id": u_item_id,
                                 "content": [{"type": "text", "text": node.text, "text_elements": []}],
                             },
+                            "started_at_ms": ts_ms,
+                            "completed_at_ms": ts_ms,
                         },
                     }
                 )
@@ -892,7 +1064,19 @@ def build_codex_rollouts(
                     if active_turn_id is None:
                         _open_turn(ts)
                     assert active_turn_id is not None
-                    records.append(
+                    a_item_id = f"msg_{uuid.uuid4().hex[:24]}"
+                    _append_rec(
+                        {
+                            "timestamp": ts,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "agent_message",
+                                "message": node.text,
+                                "phase": "final_answer",
+                            },
+                        }
+                    )
+                    _append_rec(
                         {
                             "timestamp": ts,
                             "type": "event_msg",
@@ -902,21 +1086,26 @@ def build_codex_rollouts(
                                 "turn_id": active_turn_id,
                                 "item": {
                                     "type": "AgentMessage",
-                                    "id": f"msg_{uuid.uuid4().hex[:16]}",
+                                    "id": a_item_id,
                                     "content": [{"type": "Text", "text": node.text}],
                                     "phase": "final_answer",
                                 },
+                                "started_at_ms": ts_ms,
+                                "completed_at_ms": ts_ms,
                             },
                         }
                     )
-                    records.append(
+                    _append_rec(
                         {
                             "timestamp": ts,
                             "type": "response_item",
                             "payload": {
                                 "type": "message",
+                                "status": "completed",
+                                "id": a_item_id,
                                 "role": "assistant",
-                                "content": [{"type": "output_text", "text": node.text}],
+                                "content": [{"type": "output_text", "text": node.text, "annotations": [], "logprobs": []}],
+                                "phase": "final_answer",
                             },
                         }
                     )
@@ -929,7 +1118,7 @@ def build_codex_rollouts(
                             if cid and cid in paired_call_ids:
                                 raw_args = blk.get("input", blk.get("arguments", {}))
                                 args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
-                                records.append(
+                                _append_rec(
                                     {
                                         "timestamp": ts,
                                         "type": "response_item",
@@ -950,7 +1139,7 @@ def build_codex_rollouts(
                 if cid and cid in paired_call_ids:
                     raw_args = node.content.get("arguments", node.content.get("input", {}))
                     args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
-                    records.append(
+                    _append_rec(
                         {
                             "timestamp": ts,
                             "type": "response_item",
@@ -972,7 +1161,7 @@ def build_codex_rollouts(
                     if cid and cid in paired_call_ids:
                         out_val = node.content.get("output", node.content.get("content", node.text))
                         out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                        records.append(
+                        _append_rec(
                             {
                                 "timestamp": ts,
                                 "type": "response_item",
@@ -992,7 +1181,7 @@ def build_codex_rollouts(
                             if cid and cid in paired_call_ids:
                                 out_val = blk.get("content", blk.get("output", node.text))
                                 out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                                records.append(
+                                _append_rec(
                                     {
                                         "timestamp": ts,
                                         "type": "response_item",
@@ -1054,6 +1243,284 @@ def build_codex_rollouts(
             }
         )
     return sessions, losses
+
+
+def merge_codex_state5_and_history_batch(
+    codex_home: str | Path,
+    rollout_paths: list[Path],
+) -> dict[str, Any]:
+    """Synchronize applied Codex 0.173+ rollouts into `state_5.sqlite` (`history_mode='paginated'`,
+    `creator_user_id`/`creator_account_id`, `project_roots` match) AND `thread_history_1.sqlite`
+    (`thread_turns`, `thread_items`, `thread_history_projection_state`)."""
+    home = Path(codex_home).expanduser()
+    state5 = home / "state_5.sqlite"
+    hist1 = home / "thread_history_1.sqlite"
+    profile = read_codex_runtime_profile(home)
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+
+    parsed_entries: list[dict[str, Any]] = []
+    for rp in rollout_paths:
+        if not rp.is_file():
+            continue
+        raw_lines = [ln for ln in rp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+        objs: list[dict[str, Any]] = []
+        for ln in raw_lines:
+            try:
+                v = json.loads(ln)
+                if isinstance(v, dict):
+                    objs.append(v)
+            except json.JSONDecodeError:
+                continue
+        if not objs:
+            continue
+        # Enrich session_meta with target account/provider profile when present and normalize ordinals
+        if objs[0].get("type") == "session_meta" and isinstance(objs[0].get("payload"), dict):
+            sm = objs[0]["payload"]
+            if profile["creator_user_id"] or profile["creator_account_id"]:
+                sm["account_scoped"] = True
+            if profile["creator_user_id"]:
+                sm["creator_user_id"] = profile["creator_user_id"]
+            if profile["creator_account_id"]:
+                sm["creator_account_id"] = profile["creator_account_id"]
+            sm["model_provider"] = profile["model_provider"]
+            sm["cli_version"] = CODEX_TARGET_CLI_VERSION
+            sm.setdefault("thread_source", "user")
+            if hist1.is_file():
+                sm["history_mode"] = "paginated"
+
+        out_lines: list[str] = []
+        byte_offsets: list[tuple[int, int]] = []
+        cur_off = 0
+        for idx, obj in enumerate(objs):
+            obj["ordinal"] = idx
+            line_str = json.dumps(obj, ensure_ascii=False)
+            line_len = len(line_str.encode("utf-8")) + 1
+            byte_offsets.append((cur_off, cur_off + line_len))
+            cur_off += line_len
+            out_lines.append(line_str)
+        atomic_write_bytes(rp, ("\n".join(out_lines) + "\n").encode("utf-8"), mode=0o600)
+
+        sm0 = objs[0].get("payload") if objs[0].get("type") == "session_meta" else {}
+        tid = str((sm0 or {}).get("id") or (sm0 or {}).get("session_id") or "")
+        if not tid:
+            continue
+        cwd = str((sm0 or {}).get("cwd") or "")
+        title = str((sm0 or {}).get("title") or tid)
+        first_user = ""
+        turns: list[dict[str, Any]] = []
+        cur_turn: dict[str, Any] | None = None
+        for idx, obj in enumerate(objs):
+            if obj.get("type") != "event_msg" or not isinstance(obj.get("payload"), dict):
+                continue
+            p = obj["payload"]
+            pt = p.get("type")
+            start_b, end_b = byte_offsets[idx]
+            if pt == "task_started":
+                turn_id = str(p.get("turn_id") or uuid.uuid4())
+                started_at = int(p.get("started_at") or (now_ms // 1000))
+                cur_turn = {
+                    "turn_id": turn_id,
+                    "rollout_ordinal": idx,
+                    "rollout_byte_offset": start_b,
+                    "rollout_end_ordinal": idx,
+                    "rollout_end_byte_offset": end_b,
+                    "started_at": started_at,
+                    "completed_at": started_at,
+                    "duration_ms": 0,
+                    "first_user_item_id": "",
+                    "final_agent_item_id": None,
+                    "items": [],
+                }
+            elif pt == "item_completed" and cur_turn is not None and isinstance(p.get("item"), dict):
+                it = p["item"]
+                itype = it.get("type")
+                it_id = str(it.get("id") or uuid.uuid4())
+                s_ms = int(p.get("started_at_ms") or now_ms)
+                c_ms = int(p.get("completed_at_ms") or s_ms)
+                if itype == "UserMessage":
+                    text_val = "".join(str(c.get("text") or "") for c in (it.get("content") or []) if isinstance(c, dict))
+                    if not first_user and text_val:
+                        first_user = text_val
+                    if not cur_turn["first_user_item_id"]:
+                        cur_turn["first_user_item_id"] = it_id
+                    cur_turn["items"].append({
+                        "item_id": it_id,
+                        "rollout_ordinal": idx,
+                        "created_at_ms": s_ms,
+                        "started_at_ms": s_ms,
+                        "completed_at_ms": c_ms,
+                        "item_type": "userMessage",
+                        "item_json": json.dumps({
+                            "type": "userMessage",
+                            "id": it_id,
+                            "clientId": None,
+                            "content": [{"type": "text", "text": text_val, "text_elements": []}],
+                        }, ensure_ascii=False),
+                    })
+                elif itype == "AgentMessage":
+                    text_val = "".join(str(c.get("text") or "") for c in (it.get("content") or []) if isinstance(c, dict))
+                    cur_turn["final_agent_item_id"] = it_id
+                    cur_turn["items"].append({
+                        "item_id": it_id,
+                        "rollout_ordinal": idx,
+                        "created_at_ms": s_ms,
+                        "started_at_ms": s_ms,
+                        "completed_at_ms": c_ms,
+                        "item_type": "agentMessage",
+                        "item_json": json.dumps({
+                            "type": "agentMessage",
+                            "id": it_id,
+                            "text": text_val,
+                            "phase": "final_answer",
+                            "memoryCitation": None,
+                            "delivery": None,
+                        }, ensure_ascii=False),
+                    })
+            elif pt == "task_complete" and cur_turn is not None:
+                cur_turn["rollout_end_ordinal"] = idx
+                cur_turn["rollout_end_byte_offset"] = end_b
+                cur_turn["completed_at"] = int(p.get("completed_at") or cur_turn["started_at"])
+                cur_turn["duration_ms"] = int(p.get("duration_ms") or 0)
+                turns.append(cur_turn)
+                cur_turn = None
+        if cur_turn is not None:
+            turns.append(cur_turn)
+
+        parsed_entries.append({
+            "thread_id": tid,
+            "rollout_path": str(rp.resolve()),
+            "cwd": cwd,
+            "title": title,
+            "first_user": first_user,
+            "turns": turns,
+            "next_byte_offset": cur_off,
+            "next_ordinal": len(objs),
+        })
+
+    state5_count = 0
+    if state5.is_file() and parsed_entries:
+        conn = sqlite3.connect(str(state5), timeout=5.0)
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if {"id", "rollout_path", "cwd"} <= cols:
+                proj_map: list[tuple[str, str]] = []
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'").fetchone():
+                    for pid, ppath in conn.execute("SELECT project_id, path FROM project_roots"):
+                        if ppath:
+                            proj_map.append((str(pid), str(ppath)))
+                conn.execute("BEGIN IMMEDIATE")
+                for ent in parsed_entries:
+                    matched_pid = None
+                    try:
+                        ent_canon = str(Path(ent["cwd"]).resolve()) if ent["cwd"] else ""
+                    except OSError:
+                        ent_canon = ent["cwd"]
+                    for pid, ppath in proj_map:
+                        try:
+                            p_canon = str(Path(ppath).resolve())
+                        except OSError:
+                            p_canon = ppath
+                        if ppath == ent["cwd"] or (ent_canon and p_canon == ent_canon):
+                            matched_pid = pid
+                            break
+                    sec = now_ms // 1000
+                    col_vals: dict[str, Any] = {
+                        "id": ent["thread_id"],
+                        "rollout_path": ent["rollout_path"],
+                        "created_at": sec,
+                        "updated_at": sec,
+                        "source": "cli",
+                        "model_provider": profile["model_provider"],
+                        "cwd": ent["cwd"],
+                        "title": ent["title"],
+                        "sandbox_policy": '{"type":"danger-full-access"}',
+                        "approval_mode": "on-request",
+                        "has_user_event": 1 if ent["first_user"] else 0,
+                        "cli_version": CODEX_TARGET_CLI_VERSION,
+                        "first_user_message": ent["first_user"],
+                        "model": profile["model"],
+                        "created_at_ms": now_ms,
+                        "updated_at_ms": now_ms,
+                        "thread_source": "user",
+                        "preview": ent["first_user"][:160],
+                        "recency_at": sec,
+                        "recency_at_ms": now_ms,
+                        "history_mode": "paginated",
+                        "name": ent["title"],
+                        "originator": "codex_cli_rs",
+                    }
+                    if matched_pid:
+                        col_vals["project_id"] = matched_pid
+                    if profile["creator_user_id"]:
+                        col_vals["creator_user_id"] = profile["creator_user_id"]
+                    if profile["creator_account_id"]:
+                        col_vals["creator_account_id"] = profile["creator_account_id"]
+                    active_cols = [c for c in col_vals if c in cols]
+                    ph = ",".join("?" * len(active_cols))
+                    upd = ",".join(f"{c}=excluded.{c}" for c in active_cols if c != "id")
+                    conn.execute(
+                        f"INSERT INTO threads ({','.join(active_cols)}) VALUES ({ph}) ON CONFLICT(id) DO UPDATE SET {upd}",
+                        [col_vals[c] for c in active_cols],
+                    )
+                    state5_count += 1
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
+
+    hist_count = 0
+    if hist1.is_file() and parsed_entries:
+        conn = sqlite3.connect(str(hist1), timeout=5.0)
+        try:
+            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"thread_turns", "thread_items", "thread_history_projection_state"} <= tbls:
+                conn.execute("BEGIN IMMEDIATE")
+                for ent in parsed_entries:
+                    tid = ent["thread_id"]
+                    conn.execute("DELETE FROM thread_items WHERE thread_id = ?", (tid,))
+                    conn.execute("DELETE FROM thread_turns WHERE thread_id = ?", (tid,))
+                    for t in ent["turns"]:
+                        conn.execute(
+                            """INSERT INTO thread_turns (
+                                thread_id, turn_id, rollout_ordinal, status, error_json,
+                                started_at, completed_at, duration_ms,
+                                first_user_item_id, final_agent_item_id,
+                                rollout_byte_offset, rollout_end_ordinal, rollout_end_byte_offset, root_turn_id
+                            ) VALUES (?, ?, ?, 'completed', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                tid, t["turn_id"], t["rollout_ordinal"], t["started_at"], t["completed_at"],
+                                t["duration_ms"], t["first_user_item_id"], t["final_agent_item_id"],
+                                t["rollout_byte_offset"], t["rollout_end_ordinal"], t["rollout_end_byte_offset"],
+                                t["turn_id"],
+                            ),
+                        )
+                        for it in t["items"]:
+                            conn.execute(
+                                """INSERT INTO thread_items (
+                                    thread_id, turn_id, item_id, rollout_ordinal, created_at_ms,
+                                    item_json, item_type, updated_at_ordinal, started_at_ms, completed_at_ms
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (
+                                    tid, t["turn_id"], it["item_id"], it["rollout_ordinal"],
+                                    it["created_at_ms"], it["item_json"], it["item_type"],
+                                    it["rollout_ordinal"], it["started_at_ms"], it["completed_at_ms"],
+                                ),
+                            )
+                    conn.execute(
+                        """INSERT OR REPLACE INTO thread_history_projection_state (
+                            thread_id, next_rollout_byte_offset, next_rollout_ordinal
+                        ) VALUES (?, ?, ?)""",
+                        (tid, ent["next_byte_offset"], ent["next_ordinal"]),
+                    )
+                    hist_count += 1
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
+
+    return {"state5_upserted": state5_count, "history_upserted": hist_count}
 
 
 def _message_payload(record_type: Any, payload: dict[str, Any]) -> tuple[str | None, Any, str]:
