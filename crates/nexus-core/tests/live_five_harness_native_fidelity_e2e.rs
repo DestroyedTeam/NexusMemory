@@ -561,6 +561,7 @@ fn five_harness_native_fidelity_codex_0173_antigravity_claude_desktop_and_gemini
     assert!(
         gem_binding
             .native_locator
+            .replace('\\', "/")
             .contains("/tmp/repo-alpha/chats/"),
         "expected per-project slug 'repo-alpha', got {}",
         gem_binding.native_locator
@@ -571,7 +572,8 @@ fn five_harness_native_fidelity_codex_0173_antigravity_claude_desktop_and_gemini
             .unwrap();
     assert_eq!(
         pj_val
-            .pointer(&format!("/projects/{}", repo_a_str.replace('/', "~1")))
+            .get("projects")
+            .and_then(|p| p.get(&repo_a_str))
             .and_then(Value::as_str),
         Some("repo-alpha")
     );
@@ -616,6 +618,7 @@ fn five_harness_native_fidelity_codex_0173_antigravity_claude_desktop_and_gemini
     .unwrap();
     assert!(gem_b_path
         .to_string_lossy()
+        .replace('\\', "/")
         .contains("/tmp/repo-beta/chats/"));
     store
         .project_to_gemini_cli(
