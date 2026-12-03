@@ -14,6 +14,10 @@ use crate::coordinator::{
     QuarantinedConflict, SessionLease, TicketPollOutcome, DEFAULT_LEASE_TTL_MS,
     DEFAULT_WAIT_TIMEOUT_MS,
 };
+use crate::file_ops::{
+    execute_batch, execute_single_op, record_file_ops_audit_event, wrap_single_outcome,
+    BatchFileReport, BatchFileRequest, BatchMode, FileOpRequest,
+};
 use crate::mesh_sync::SessionWatchMesh;
 use crate::resources::{
     McpRegistryEntry, McpSyncReport, PluginRegistryEntry, ResourceScanReport, ResourceWatchRoot,
@@ -284,6 +288,29 @@ pub enum IpcRequest {
         #[serde(default)]
         record_only: bool,
     },
+    FileOp {
+        workspace_root: String,
+        operation: FileOpRequest,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    FileBatch {
+        workspace_root: String,
+        #[serde(default)]
+        mode: BatchMode,
+        ops: Vec<FileOpRequest>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    RecordFileOpsAudit {
+        session_id: String,
+        actor_id: String,
+        report: BatchFileReport,
+    },
 }
 
 fn default_true() -> bool {
@@ -457,6 +484,15 @@ pub enum IpcResponse {
         head_sequence: u64,
         previous_sequence: Option<u64>,
         delta_context: Option<String>,
+    },
+    FileOpResult {
+        report: BatchFileReport,
+    },
+    FileBatchResult {
+        report: BatchFileReport,
+    },
+    FileOpsAuditRecorded {
+        tx_id: String,
     },
     Error {
         code: String,
@@ -1118,6 +1154,46 @@ pub fn dispatch_ipc_request(
             ),
             Err(e) => (err_resp(e), false),
         },
+        IpcRequest::FileOp {
+            workspace_root,
+            operation,
+            dry_run,
+            session_id,
+        } => {
+            let ws = Path::new(&workspace_root);
+            let outcome = execute_single_op(ws, &operation, dry_run);
+            let report = wrap_single_outcome(ws, dry_run, outcome);
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = record_file_ops_audit_event(store, sid, "ipc:file_op", &report);
+            }
+            (IpcResponse::FileOpResult { report }, false)
+        }
+        IpcRequest::FileBatch {
+            workspace_root,
+            mode,
+            ops,
+            dry_run,
+            session_id,
+        } => {
+            let ws = Path::new(&workspace_root);
+            let req = BatchFileRequest { mode, dry_run, ops };
+            let report = execute_batch(ws, &req);
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = record_file_ops_audit_event(store, sid, "ipc:file_batch", &report);
+            }
+            (IpcResponse::FileBatchResult { report }, false)
+        }
+        IpcRequest::RecordFileOpsAudit {
+            session_id,
+            actor_id,
+            report,
+        } => {
+            let tx_id = report.tx_id.clone();
+            match record_file_ops_audit_event(store, &session_id, &actor_id, &report) {
+                Ok(()) => (IpcResponse::FileOpsAuditRecorded { tx_id }, false),
+                Err(e) => (err_resp(e), false),
+            }
+        }
     }
 }
 

@@ -218,11 +218,10 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
       - name: Package Nexus Memory & Nexus Memory Migrate Agent Skills
         run: |
-          mkdir -p /tmp/skill-stage/nexus-memory/lib /tmp/skill-stage/nexus-memory/schemas release-assets
-          cp -R skills/nexus-memory-migrate/* /tmp/skill-stage/nexus-memory/
-          cp -R src/nexus_memory /tmp/skill-stage/nexus-memory/lib/nexus_memory
+          mkdir -p /tmp/skill-stage/nexus-memory/schemas release-assets
+          cp -R skills/nexus-memory/* /tmp/skill-stage/nexus-memory/
           cp schemas/nexus.adapter.v1.schema.json /tmp/skill-stage/nexus-memory/schemas/
-          chmod +x /tmp/skill-stage/nexus-memory/scripts/run_nexus.sh
+          chmod +x /tmp/skill-stage/nexus-memory/scripts/nexus_cli.sh
           (cd /tmp/skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-skill.zip" nexus-memory)
 
           mkdir -p /tmp/migrate-skill-stage/nexus-memory-migrate/lib
