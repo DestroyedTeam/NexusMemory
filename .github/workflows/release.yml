@@ -1,4 +1,4 @@
-name: Release — Nexus Memory System (macOS .app/.dmg + Windows .exe/.msi + Linux .deb/.rpm/.tar.gz + Agent Skill)
+name: Release — Nexus Memory & Nexus Memory Migrate (Unified macOS + Windows + Linux + Skills)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. v1.0.0)"
+        description: "Unified release tag name (e.g. v1.0.1)"
         required: true
         type: string
       ref:
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Rust v2 release binaries & native macOS Nexus Memory.app + .dmg
+      - name: Build native macOS Nexus Memory.app (+ .dmg) & Nexus Memory Migrate.app
         env:
           NEXUS_MACOS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
         run: |
@@ -67,10 +67,16 @@ jobs:
           codesign --verify --deep --strict "dist/Nexus Memory.app"
           "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
           "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --nexus --version
+
+          python packaging/migrate/macos/build_macos_app.py
+          codesign --verify --deep --strict "dist/Nexus Memory Migrate.app"
+          "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --self-test
+
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory.app" "release-assets/Nexus-Memory-macOS-arm64.zip"
           cp dist/Nexus-Memory-macOS-*.dmg release-assets/
-          (cd release-assets && shasum -a 256 Nexus-Memory-macOS-* > SHA256SUMS-macos.txt)
+          ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory Migrate.app" "release-assets/Nexus-Memory-Migrate-macOS-arm64.zip"
+          (cd release-assets && shasum -a 256 Nexus-Memory-* > SHA256SUMS-macos.txt)
       - name: Optional Apple notarization (when credentials configured)
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -86,7 +92,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: system-macos-bundle
+          name: release-macos-bundle
           path: release-assets/*
 
   build-windows:
@@ -100,25 +106,58 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Windows Rust v2 + NexusMemory.exe + optional WiX MSI
+      - name: Build Windows NexusMemory.exe (+ Rust suite) & NexusMemoryMigrate.exe
         shell: pwsh
         run: |
           .\packaging\windows\build_windows.ps1
+
+          python -m PyInstaller --clean --noconfirm packaging\migrate\windows\nexus_memory_migrate.spec
+          python -c @"
+          import json, subprocess, tempfile, time, urllib.request
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              t = Path(td)
+              st_out = t / 'selftest.json'
+              subprocess.run(['dist/NexusMemoryMigrate.exe', '--self-test', '--out-file', str(st_out)], timeout=30, check=True)
+              assert json.loads(st_out.read_text(encoding='utf-8'))['self_test'] == 'ok'
+              mat_out = t / 'matrix.json'
+              subprocess.run(['dist/NexusMemoryMigrate.exe', '--out-file', str(mat_out), '--cli', 'matrix', '--from', 'codex-cli', '--to', 'antigravity'], timeout=30, check=True)
+              assert json.loads(mat_out.read_text(encoding='utf-8'))['overall_mode'] == 'native_projection_plus_lossless_sidecar'
+              ready_f = t / 'ready.json'
+              p = subprocess.Popen(['dist/NexusMemoryMigrate.exe', '--server-only', '--ready-file', str(ready_f)])
+              try:
+                  deadline = time.time() + 20
+                  while time.time() < deadline and not ready_f.is_file():
+                      time.sleep(0.2)
+                  assert ready_f.is_file(), 'Windows Migrate server failed to emit ready.json'
+                  info = json.loads(ready_f.read_text(encoding='utf-8'))
+                  assert info['ready'] is True
+                  with urllib.request.urlopen(info['url'] + 'api/health', timeout=10) as r:
+                      assert r.status == 200
+                  print('WINDOWS_MIGRATE_RELEASE_SMOKE_OK')
+              finally:
+                  p.terminate()
+                  p.wait(timeout=5)
+          "@
+
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item "dist\NexusMemory.exe" "release-assets\NexusMemory-Windows-x64.exe"
           Copy-Item "dist\NexusMemory-Windows-x64.zip" "release-assets\NexusMemory-Windows-x64.zip"
           if (Test-Path "dist\NexusMemory-Windows-x64.msi") {
             Copy-Item "dist\NexusMemory-Windows-x64.msi" "release-assets\NexusMemory-Windows-x64.msi"
           }
+          Copy-Item "dist\NexusMemoryMigrate.exe" "release-assets\NexusMemoryMigrate-Windows-x64.exe"
+          Compress-Archive -Path "dist\NexusMemoryMigrate.exe" -DestinationPath "release-assets\NexusMemoryMigrate-Windows-x64.zip" -Force
+
           $lines = @()
-          Get-ChildItem release-assets\NexusMemory-* | ForEach-Object {
+          Get-ChildItem release-assets\NexusMemory* | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             $lines += "$h  $($_.Name)"
           }
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-assets\SHA256SUMS-windows.txt"), ($lines -join "`n") + "`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: system-windows-bundle
+          name: release-windows-bundle
           path: release-assets/*
 
   build-linux:
@@ -132,21 +171,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Linux Rust v2 + .deb + portable .tar.gz + optional .rpm
+      - name: Build Linux Nexus Memory (.deb/.rpm/.tar.gz) & Nexus Memory Migrate (.deb)
         run: |
           cargo build --release --manifest-path crates/nexus-core/Cargo.toml
           python packaging/linux/build_deb.py
           python packaging/linux/build_tarball_and_rpm.py
+          python packaging/migrate/linux/build_deb.py
+
           mkdir -p release-assets
-          DEB=$(ls dist/nexus-memory_*.deb)
+          DEB=$(ls dist/nexus-memory_*_amd64.deb)
           TAR=$(ls dist/nexus-memory-*.tar.gz)
+          MIG_DEB=$(ls dist/nexus-memory-migrate_*_all.deb)
+
           dpkg-deb --info "$DEB"
-          sudo dpkg -i "$DEB"
+          dpkg-deb --info "$MIG_DEB"
+          sudo dpkg -i "$DEB" "$MIG_DEB"
           nexus --version
           nexusd --version
           nexus-memory --version
           nexus-memory-desktop --self-test
-          cp "$DEB" "$TAR" release-assets/
+          nexus-memory-migrate --version
+          nexus-memory-migrate-desktop --self-test
+
+          cp "$DEB" "$TAR" "$MIG_DEB" release-assets/
           if command -v rpmbuild >/dev/null 2>&1; then
             mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
             mkdir -p /tmp/rpmbuild/SOURCES/{bin,systemd,sdk}
@@ -159,17 +206,17 @@ jobs:
           (cd release-assets && sha256sum nexus-memory* > SHA256SUMS-linux.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: system-linux-bundle
+          name: release-linux-bundle
           path: release-assets/*
 
-  build-skill:
+  build-skills:
     needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - name: Package self-contained Cross-Harness Agent Skill + Adapter SDK Schema
+      - name: Package Nexus Memory & Nexus Memory Migrate Agent Skills
         run: |
           mkdir -p /tmp/skill-stage/nexus-memory/lib /tmp/skill-stage/nexus-memory/schemas release-assets
           cp -R skills/nexus-memory-migrate/* /tmp/skill-stage/nexus-memory/
@@ -177,36 +224,60 @@ jobs:
           cp schemas/nexus.adapter.v1.schema.json /tmp/skill-stage/nexus-memory/schemas/
           chmod +x /tmp/skill-stage/nexus-memory/scripts/run_nexus.sh
           (cd /tmp/skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-skill.zip" nexus-memory)
-          sha256sum release-assets/nexus-memory-skill.zip | sed 's|release-assets/||' > release-assets/SHA256SUMS-skill.txt
+
+          mkdir -p /tmp/migrate-skill-stage/nexus-memory-migrate/lib
+          cp -R skills/nexus-memory-migrate/* /tmp/migrate-skill-stage/nexus-memory-migrate/
+          cp -R src/nexus_memory /tmp/migrate-skill-stage/nexus-memory-migrate/lib/nexus_memory
+          chmod +x /tmp/migrate-skill-stage/nexus-memory-migrate/scripts/run_nexus.sh
+          (cd /tmp/migrate-skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-migrate-skill.zip" nexus-memory-migrate)
+
+          (cd release-assets && sha256sum nexus-memory-skill.zip nexus-memory-migrate-skill.zip > SHA256SUMS-skill.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: system-skill-bundle
+          name: release-skill-bundle
           path: release-assets/*
 
   publish:
-    needs: [build-macos, build-windows, build-linux, build-skill]
+    needs: [build-macos, build-windows, build-linux, build-skills]
     runs-on: ubuntu-latest
     if: inputs.tag_name != '' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/system-v')
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: system-*-bundle
+          pattern: release-*-bundle
           path: artifacts
           merge-multiple: true
       - name: Merge SHA256SUMS
         run: |
-          cat artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
+          LC_ALL=C sort -k2 artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
           rm -f artifacts/SHA256SUMS-*.txt
           ls -la artifacts
-      - name: Publish GitHub Release
+          cat artifacts/SHA256SUMS.txt
+      - name: Publish Unified GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          name: "Nexus Memory System ${{ inputs.tag_name || github.ref_name }}"
+          name: "Nexus Memory & Nexus Memory Migrate ${{ inputs.tag_name || github.ref_name }}"
           make_latest: "true"
           generate_release_notes: true
+          body: |
+            This unified release ships **both** coexisting suites side-by-side (distinct App names, Bundle IDs, CLI commands, and Debian packages):
+
+            ### 1. Nexus Memory (Live Real-Time Sync Platform)
+            - **macOS (Apple Silicon):** `Nexus-Memory-macOS-arm64.dmg` / `Nexus-Memory-macOS-arm64.zip`
+            - **Windows (x64):** `NexusMemory-Windows-x64.exe` / `NexusMemory-Windows-x64.zip`
+            - **Linux (x86_64):** `nexus-memory_*_amd64.deb` / `nexus-memory-*.rpm` / `nexus-memory-*-linux-x86_64.tar.gz`
+            - **Agent Skill + Adapter SDK:** `nexus-memory-skill.zip`
+
+            ### 2. Nexus Memory Migrate (Standalone Offline Migration Tool)
+            - **macOS (Apple Silicon):** `Nexus-Memory-Migrate-macOS-arm64.zip`
+            - **Windows (x64):** `NexusMemoryMigrate-Windows-x64.exe` / `NexusMemoryMigrate-Windows-x64.zip`
+            - **Linux (Debian/Ubuntu universal):** `nexus-memory-migrate_*_all.deb`
+            - **Agent Skill:** `nexus-memory-migrate-skill.zip`
+
+            Verify all downloads against `SHA256SUMS.txt`.
           files: |
-            artifacts/Nexus-Memory-macOS-*
-            artifacts/NexusMemory-Windows-x64.*
+            artifacts/Nexus-Memory-*
+            artifacts/NexusMemory*
             artifacts/nexus-memory*
             artifacts/SHA256SUMS.txt

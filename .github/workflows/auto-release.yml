@@ -5,16 +5,6 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      target:
-        description: "Product(s) to version and release"
-        required: true
-        default: "auto"
-        type: choice
-        options:
-          - auto
-          - system
-          - migrate
-          - both
       bump:
         description: "SemVer bump override"
         required: true
@@ -25,6 +15,11 @@ on:
           - patch
           - minor
           - major
+      force:
+        description: "Force a unified release even if no product files changed"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -42,12 +37,9 @@ jobs:
       (!startsWith(github.event.head_commit.message, 'chore(release):') &&
        !contains(github.event.head_commit.message, '[skip release]'))
     outputs:
-      release_system: ${{ steps.plan.outputs.release_system }}
-      system_tag: ${{ steps.plan.outputs.system_tag }}
-      system_ref: ${{ steps.tag.outputs.system_ref }}
-      release_migrate: ${{ steps.plan.outputs.release_migrate }}
-      migrate_tag: ${{ steps.plan.outputs.migrate_tag }}
-      migrate_ref: ${{ steps.tag.outputs.migrate_ref }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,34 +49,35 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Plan & apply deterministic SemVer version bump
+      - name: Plan & apply unified SemVer version bump across all 7 manifests
         id: plan
         env:
-          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'auto' }}
           BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.bump || 'auto' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
         run: |
+          FORCE_FLAG=""
+          if [ "$FORCE" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
           python scripts/auto_version.py \
-            --target "$TARGET" \
             --bump "$BUMP" \
+            $FORCE_FLAG \
             --apply \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Commit version bump (if needed) and push release tag(s)
+      - name: Commit unified version bump (if needed) and push release tag
         id: tag
         env:
-          RELEASE_SYSTEM: ${{ steps.plan.outputs.release_system }}
-          SYSTEM_TAG: ${{ steps.plan.outputs.system_tag }}
-          RELEASE_MIGRATE: ${{ steps.plan.outputs.release_migrate }}
-          MIGRATE_TAG: ${{ steps.plan.outputs.migrate_tag }}
+          SHOULD_RELEASE: ${{ steps.plan.outputs.should_release }}
+          TAG: ${{ steps.plan.outputs.tag }}
           FILES_CHANGED: ${{ steps.plan.outputs.files_changed }}
           COMMIT_MESSAGE: ${{ steps.plan.outputs.commit_message }}
         run: |
           set -euo pipefail
 
-          if [ "$RELEASE_SYSTEM" != "true" ] && [ "$RELEASE_MIGRATE" != "true" ]; then
-            echo "No product release required for this commit."
-            echo "system_ref=" >> "$GITHUB_OUTPUT"
-            echo "migrate_ref=" >> "$GITHUB_OUTPUT"
+          if [ "$SHOULD_RELEASE" != "true" ]; then
+            echo "No unified release required for this commit."
+            echo "ref=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -107,40 +100,17 @@ jobs:
           fi
 
           RELEASE_SHA="$(git rev-parse HEAD)"
-          echo "Tagging release commit: $RELEASE_SHA"
+          echo "Tagging unified release commit: $RELEASE_SHA ($TAG)"
+          git tag -a "$TAG" -m "Nexus Memory & Nexus Memory Migrate $TAG" "$RELEASE_SHA"
+          git push origin "refs/tags/$TAG"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
 
-          if [ "$RELEASE_SYSTEM" = "true" ]; then
-            git tag -a "$SYSTEM_TAG" -m "Nexus Memory System $SYSTEM_TAG" "$RELEASE_SHA"
-            git push origin "refs/tags/$SYSTEM_TAG"
-            echo "system_ref=refs/tags/$SYSTEM_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "system_ref=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ "$RELEASE_MIGRATE" = "true" ]; then
-            git tag -a "$MIGRATE_TAG" -m "Nexus Memory Migrate $MIGRATE_TAG" "$RELEASE_SHA"
-            git push origin "refs/tags/$MIGRATE_TAG"
-            echo "migrate_ref=refs/tags/$MIGRATE_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "migrate_ref=" >> "$GITHUB_OUTPUT"
-          fi
-
-  release-system:
-    name: Build & Publish Nexus Memory System
+  release-unified:
+    name: Build & Publish Nexus Memory + Migrate
     needs: prepare
-    if: needs.prepare.outputs.release_system == 'true'
+    if: needs.prepare.outputs.should_release == 'true'
     uses: ./.github/workflows/release.yml
     with:
-      tag_name: ${{ needs.prepare.outputs.system_tag }}
-      ref: ${{ needs.prepare.outputs.system_ref }}
-    secrets: inherit
-
-  release-migrate:
-    name: Build & Publish Nexus Memory Migrate
-    needs: prepare
-    if: needs.prepare.outputs.release_migrate == 'true'
-    uses: ./.github/workflows/release-migrate.yml
-    with:
-      tag_name: ${{ needs.prepare.outputs.migrate_tag }}
-      ref: ${{ needs.prepare.outputs.migrate_ref }}
+      tag_name: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.ref }}
     secrets: inherit
