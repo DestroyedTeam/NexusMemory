@@ -1247,9 +1247,8 @@ pub fn dispatch_ipc_request(
             let ws = Path::new(&workspace_root);
             let outcome = execute_single_op(ws, &operation, dry_run);
             let report = wrap_single_outcome(ws, dry_run, outcome);
-            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = record_file_ops_audit_event(store, sid, "ipc:file_op", &report);
-            }
+            let sid = session_id.as_deref().unwrap_or("");
+            let _ = record_file_ops_audit_event(store, sid, "ipc:file_op", &report);
             (IpcResponse::FileOpResult { report }, false)
         }
         IpcRequest::FileBatch {
@@ -1262,9 +1261,8 @@ pub fn dispatch_ipc_request(
             let ws = Path::new(&workspace_root);
             let req = BatchFileRequest { mode, dry_run, ops };
             let report = execute_batch(ws, &req);
-            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = record_file_ops_audit_event(store, sid, "ipc:file_batch", &report);
-            }
+            let sid = session_id.as_deref().unwrap_or("");
+            let _ = record_file_ops_audit_event(store, sid, "ipc:file_batch", &report);
             (IpcResponse::FileBatchResult { report }, false)
         }
         IpcRequest::RecordFileOpsAudit {

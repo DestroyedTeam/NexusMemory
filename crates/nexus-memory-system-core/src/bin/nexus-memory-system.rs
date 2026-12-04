@@ -942,16 +942,17 @@ fn main() -> ExitCode {
         } else {
             let outcome = execute_single_op(&ws, &op_req, dry_run);
             let rep = wrap_single_outcome(&ws, dry_run, outcome);
-            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-                let _ = send_ipc_unix(
-                    &socket_path,
-                    &IpcRequest::RecordFileOpsAudit {
-                        session_id: sid,
-                        actor_id: format!("cli:file_op:pid:{}", std::process::id()),
-                        report: rep.clone(),
-                    },
-                );
-            }
+            let sid = session_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+            let _ = send_ipc_unix(
+                &socket_path,
+                &IpcRequest::RecordFileOpsAudit {
+                    session_id: sid,
+                    actor_id: format!("cli:file_op:pid:{}", std::process::id()),
+                    report: rep.clone(),
+                },
+            );
             rep
         };
 
@@ -1086,16 +1087,17 @@ fn main() -> ExitCode {
             }
         } else {
             let rep = execute_batch(&ws, &batch_req);
-            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-                let _ = send_ipc_unix(
-                    &socket_path,
-                    &IpcRequest::RecordFileOpsAudit {
-                        session_id: sid,
-                        actor_id: format!("cli:file_batch:pid:{}", std::process::id()),
-                        report: rep.clone(),
-                    },
-                );
-            }
+            let sid = session_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+            let _ = send_ipc_unix(
+                &socket_path,
+                &IpcRequest::RecordFileOpsAudit {
+                    session_id: sid,
+                    actor_id: format!("cli:file_batch:pid:{}", std::process::id()),
+                    report: rep.clone(),
+                },
+            );
             rep
         };
 

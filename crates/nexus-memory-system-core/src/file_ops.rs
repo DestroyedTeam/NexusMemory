@@ -2496,6 +2496,82 @@ where
     )
 }
 
+pub const RECENT_FILE_OPS_META_KEY: &str = "recent_file_ops_log";
+const MAX_RECENT_FILE_OPS_ENTRIES: usize = 50;
+
+/// Append a compact, zero-secret file-operation summary to the global `coordinator_meta`
+/// ring buffer (`recent_file_ops_log`) so live Control Center Overview always previews file writes.
+pub fn record_global_file_ops_ring(
+    store: &mut EventStore,
+    session_id: Option<&str>,
+    actor_id: &str,
+    report: &BatchFileReport,
+) -> Result<(), StoreError> {
+    let mut entries: Vec<Value> = store
+        .get_coordinator_meta_text(RECENT_FILE_OPS_META_KEY)?
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default();
+    let ops_summary: Vec<Value> = report
+        .results
+        .iter()
+        .take(32)
+        .map(|r| {
+            json!({
+                "index": r.index,
+                "op": r.op,
+                "path": r.path,
+                "destination": r.destination,
+                "status": r.status,
+                "error_code": r.error_code,
+                "before_sha256": r.before_sha256,
+                "after_sha256": r.after_sha256,
+                "bytes_written": r.bytes_written,
+            })
+        })
+        .collect();
+    let entry = json!({
+        "tx_id": report.tx_id,
+        "session_id": session_id.filter(|s| !s.trim().is_empty()),
+        "actor_id": actor_id,
+        "workspace_root": report.workspace_root,
+        "mode": report.mode.as_str(),
+        "status": report.status,
+        "dry_run": report.dry_run,
+        "rolled_back": report.rolled_back,
+        "total_ops": report.total_ops,
+        "succeeded_count": report.succeeded_count,
+        "skipped_count": report.skipped_count,
+        "failed_count": report.failed_count,
+        "succeeded_paths": report.succeeded_paths,
+        "failed_paths": report.failed_paths,
+        "ops": ops_summary,
+        "recorded_at_ms": now_epoch_ms(),
+        "recorded_at": now_rfc3339_utc(),
+    });
+    entries.insert(0, entry);
+    if entries.len() > MAX_RECENT_FILE_OPS_ENTRIES {
+        entries.truncate(MAX_RECENT_FILE_OPS_ENTRIES);
+    }
+    let encoded = serde_json::to_string(&entries)
+        .map_err(|e| StoreError::State(format!("serialize recent_file_ops_log: {e}")))?;
+    store.set_coordinator_meta_text(RECENT_FILE_OPS_META_KEY, &encoded)?;
+    Ok(())
+}
+
+/// Read the latest `limit` compact file-operation audit entries from `coordinator_meta`.
+pub fn list_recent_file_ops(store: &EventStore, limit: usize) -> Vec<Value> {
+    let mut entries: Vec<Value> = store
+        .get_coordinator_meta_text(RECENT_FILE_OPS_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default();
+    if entries.len() > limit {
+        entries.truncate(limit);
+    }
+    entries
+}
+
 /// Record a compact, zero-secret audit event in canonical `EventStore` for a completed single or
 /// batch file operation (stores metadata, paths, hashes, and status — NEVER raw file contents).
 pub fn record_file_ops_audit_event(
@@ -2504,6 +2580,15 @@ pub fn record_file_ops_audit_event(
     actor_id: &str,
     report: &BatchFileReport,
 ) -> Result<(), StoreError> {
+    let _ = record_global_file_ops_ring(
+        store,
+        (!session_id.trim().is_empty()).then_some(session_id),
+        actor_id,
+        report,
+    );
+    if session_id.trim().is_empty() {
+        return Ok(());
+    }
     let mut payload = BTreeMap::new();
     payload.insert("role".into(), Value::String("tool".into()));
     payload.insert("kind".into(), Value::String("file_ops.executed".into()));

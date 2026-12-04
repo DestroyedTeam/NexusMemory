@@ -1000,3 +1000,271 @@ fn mesh_session_provenance_separates_origins_from_projected_mirrors_and_redacts_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resource_scan_e2e() {
+    let root = tmp_dir("cc-ux");
+    let fake_home = root.join("home");
+    let data_dir = root.join("nms-data");
+    let ws = root.join("workspace");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Seed realistic harness resources:
+    // 1. A real physical skill + a Magpie library symlinked skill (two-hop symlink!)
+    let ext_skill_src = root
+        .join("external-plugin")
+        .join("skills")
+        .join("uios-demo");
+    fs::create_dir_all(&ext_skill_src).unwrap();
+    fs::write(
+        ext_skill_src.join("SKILL.md"),
+        "---\nname: uios-demo\ndescription: Demo UIOS skill\n---\n# UIOS Demo\n",
+    )
+    .unwrap();
+    let magpie_skills = fake_home.join(".config/magpie/library/skills");
+    fs::create_dir_all(&magpie_skills).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ext_skill_src, magpie_skills.join("uios-demo")).unwrap();
+        let claude_skills = fake_home.join(".claude/skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+        std::os::unix::fs::symlink(
+            magpie_skills.join("uios-demo"),
+            claude_skills.join("uios-demo"),
+        )
+        .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let claude_skill = fake_home.join(".claude/skills/uios-demo");
+        fs::create_dir_all(&claude_skill).unwrap();
+        fs::write(
+            claude_skill.join("SKILL.md"),
+            "---\nname: uios-demo\ndescription: Demo UIOS skill\n---\n# UIOS Demo\n",
+        )
+        .unwrap();
+    }
+
+    // 2. Claude Code `installed_plugins.json` v2 registry
+    let claude_plugins = fake_home.join(".claude/plugins");
+    fs::create_dir_all(&claude_plugins).unwrap();
+    fs::write(
+        claude_plugins.join("installed_plugins.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "plugins": {
+                "ui-quality-os@personal": [
+                    {
+                        "scope": "user",
+                        "installPath": "/tmp/fake-plugin/ui-quality-os",
+                        "version": "0.15.0"
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. Claude `.claude.json` MCP server + `CLAUDE.md` rule
+    let claude_json_path = fake_home.join(".claude.json");
+    let claude_json_orig = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "demo-docs": {
+                "command": "npx",
+                "args": ["-y", "@demo/docs-mcp"]
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(&claude_json_path, &claude_json_orig).unwrap();
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::write(
+        fake_home.join(".claude/CLAUDE.md"),
+        "# Global Rule\nAlways run tests before shipping.\n",
+    )
+    .unwrap();
+
+    // Seed DB with one session + one sessionless file-op audit entry!
+    let db = data_dir.join("canonical.sqlite");
+    {
+        let mut store = EventStore::open(&db).unwrap();
+        store
+            .append_next(msg_draft(
+                "sess-ux-1",
+                "ev-ux-1",
+                "user",
+                "Preview live file operations and bilingual UI",
+                Some("UX Verification Session"),
+            ))
+            .unwrap();
+        let op_req: nexus_memory_system_core::file_ops::FileOpRequest =
+            serde_json::from_value(json!({
+                "op": "create",
+                "path": "notes/hello.txt",
+                "content": "SUPER_SECRET_RAW_FILE_BODY_NEVER_EXPOSED",
+                "create_parents": true
+            }))
+            .unwrap();
+        let outcome = nexus_memory_system_core::file_ops::execute_single_op(&ws, &op_req, false);
+        let rep = nexus_memory_system_core::file_ops::wrap_single_outcome(&ws, false, outcome);
+        assert_eq!(
+            rep.status,
+            nexus_memory_system_core::file_ops::BatchStatus::Committed
+        );
+        nexus_memory_system_core::file_ops::record_file_ops_audit_event(
+            &mut store,
+            "",
+            "cli:file_op:test",
+            &rep,
+        )
+        .unwrap();
+    }
+
+    // Serve dashboard for 6 requests:
+    // 1. GET / (HTML check)
+    // 2. GET /api/version (initial sig)
+    // 3. GET /api/status (app_info + live_activity.file_ops + recent_turns)
+    // 4. POST /api/resources/scan (discovers skill, mcp, rule, plugin read-only)
+    // 5. GET /api/version (version_sig changed after scan!)
+    // 6. POST /api/watch-tick (runs cleanly without touching host daemon)
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "tok-ux-control-center";
+    let db_clone = db.clone();
+    let token_clone = token.to_string();
+    let srv = thread::spawn(move || {
+        let _ = serve_dashboard_on_listener(&db_clone, listener, &token_clone, Some(6));
+    });
+
+    // 1. GET /
+    let (h1, html) = send_raw_http(
+        port,
+        &format!(
+            "GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h1.contains("200 OK"), "GET / head: {h1}");
+    assert!(html.contains("Nexus Memory System Control Center"));
+    assert!(html.contains("data-lang-set=\"zh\""));
+    assert!(html.contains("data-lang-set=\"en\""));
+    assert!(html.contains("id=\"refresh-mode\""));
+    assert!(html.contains("id=\"panel-about\""));
+    assert!(html.contains("__nmsOpenAbout"));
+    assert!(html.contains("id=\"btn-scan-resources\""));
+    assert!(html.contains("id=\"btn-converge\""));
+    assert!(html.contains("id=\"btn-cross-gc-preview\""));
+
+    // 2. GET /api/version
+    let (h2, b2) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h2.contains("200 OK"));
+    let v1: Value = serde_json::from_str(&b2).unwrap();
+    let sig1 = v1["version_sig"].as_str().unwrap().to_string();
+    assert!(!sig1.is_empty());
+
+    // 3. GET /api/status
+    let (h3, b3) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h3.contains("200 OK"));
+    assert!(
+        !b3.contains("SUPER_SECRET_RAW_FILE_BODY_NEVER_EXPOSED"),
+        "live_activity must NEVER leak raw file contents!"
+    );
+    let st: Value = serde_json::from_str(&b3).unwrap();
+    assert_eq!(st["app_info"]["bundle_id"], "io.nexusmemory.system.desktop");
+    assert_eq!(st["app_info"]["crate_name"], "nexus-memory-system-core");
+    let fops = st["live_activity"]["file_ops"].as_array().unwrap();
+    assert_eq!(
+        fops.len(),
+        1,
+        "sessionless file-op must appear in live_activity.file_ops"
+    );
+    assert_eq!(fops[0]["succeeded_paths"][0], "notes/hello.txt");
+    assert!(
+        !st["live_activity"]["recent_turns"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "recent_turns should include seeded session event"
+    );
+
+    // 4. POST /api/resources/scan
+    let scan_body = serde_json::to_string(&json!({
+        "home_root": fake_home.to_string_lossy()
+    }))
+    .unwrap();
+    let (h4, b4) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/resources/scan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            scan_body.len(),
+            scan_body
+        ),
+    );
+    assert!(h4.contains("200 OK"), "scan failed: {h4}\n{b4}");
+    let scan_json: Value = serde_json::from_str(&b4).unwrap();
+    assert!(
+        scan_json["report"]["skills_registered"].as_u64().unwrap() >= 1,
+        "expected symlinked/physical skill discovered, got: {scan_json}"
+    );
+    assert!(
+        scan_json["report"]["mcp_servers_registered"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "expected MCP server discovered, got: {scan_json}"
+    );
+    assert!(
+        scan_json["report"]["rules_registered"].as_u64().unwrap() >= 1,
+        "expected rule discovered, got: {scan_json}"
+    );
+    assert!(
+        scan_json["report"]["plugins_registered"].as_u64().unwrap() >= 1,
+        "expected installed_plugins.json v2 plugin discovered, got: {scan_json}"
+    );
+    // Verify scan was strictly read-only (did not mutate external `.claude.json`)
+    assert_eq!(
+        fs::read_to_string(&claude_json_path).unwrap(),
+        claude_json_orig
+    );
+
+    // 5. GET /api/version — signature must change because resource counts increased!
+    let (h5, b5) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h5.contains("200 OK"));
+    let v2: Value = serde_json::from_str(&b5).unwrap();
+    assert_ne!(
+        v2["version_sig"].as_str().unwrap(),
+        sig1,
+        "version_sig must change after resource scan!"
+    );
+
+    // 6. POST /api/watch-tick
+    let (h6, b6) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/watch-tick HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    );
+    assert!(h6.contains("200 OK"), "watch-tick failed: {h6}\n{b6}");
+    let wt: Value = serde_json::from_str(&b6).unwrap();
+    assert_eq!(wt["via"], "direct");
+
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}

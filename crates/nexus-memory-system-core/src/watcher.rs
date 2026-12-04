@@ -432,54 +432,61 @@ impl EventStore {
 
             let mut aggregate_mtime = 0i64;
             let mut aggregate_size = 0i64;
+            // Always inspect resource paths for read-only inventory discovery so the Control Center
+            // Resources plane stays populated even when write propagation (`auto_sync_*`) is disabled
+            // (e.g. Magpie-managed environments). Write propagation remains strictly gated below.
             for harness in &rw.harnesses {
-                if rw.auto_sync_skills {
-                    if let Some((u_rel, p_rel)) = harness_skill_rel_paths(harness) {
-                        let sdir = base.join(if is_project { p_rel } else { u_rel });
-                        let (dm, ds) = dir_stat_signature(&sdir);
-                        aggregate_mtime = aggregate_mtime.max(dm);
-                        aggregate_size = aggregate_size.saturating_add(ds);
+                if let Some((u_rel, p_rel)) = harness_skill_rel_paths(harness) {
+                    let sdir = base.join(if is_project { p_rel } else { u_rel });
+                    let (dm, ds) = dir_stat_signature(&sdir);
+                    aggregate_mtime = aggregate_mtime.max(dm);
+                    aggregate_size = aggregate_size.saturating_add(ds);
+                }
+                if let Some((u_rel, p_rel)) = harness_mcp_config_rel_paths(harness) {
+                    let mpath = base.join(if is_project { p_rel } else { u_rel });
+                    if let Some((fm, fs)) = file_mtime_and_size(&mpath) {
+                        aggregate_mtime = aggregate_mtime.max(fm);
+                        aggregate_size = aggregate_size.saturating_add(fs);
                     }
                 }
-                if rw.auto_sync_mcp {
-                    if let Some((u_rel, p_rel)) = harness_mcp_config_rel_paths(harness) {
-                        let mpath = base.join(if is_project { p_rel } else { u_rel });
-                        if let Some((fm, fs)) = file_mtime_and_size(&mpath) {
+                if let Some((u_rel, p_rel)) = harness_rules_rel_paths(harness) {
+                    let rpath = base.join(if is_project { p_rel } else { u_rel });
+                    if let Some((rm, rs)) = file_mtime_and_size(&rpath) {
+                        aggregate_mtime = aggregate_mtime.max(rm);
+                        aggregate_size = aggregate_size.saturating_add(rs);
+                    }
+                }
+                if !is_project && harness == "antigravity" {
+                    for prof in t3_embedded_antigravity_profile_dirs(&base) {
+                        let (dm, ds) = dir_stat_signature(&prof.join("config").join("skills"));
+                        aggregate_mtime = aggregate_mtime.max(dm);
+                        aggregate_size = aggregate_size.saturating_add(ds);
+                        if let Some((fm, fs)) =
+                            file_mtime_and_size(&prof.join("config").join("mcp_config.json"))
+                        {
                             aggregate_mtime = aggregate_mtime.max(fm);
                             aggregate_size = aggregate_size.saturating_add(fs);
                         }
-                    }
-                }
-                if rw.auto_sync_rules {
-                    if let Some((u_rel, p_rel)) = harness_rules_rel_paths(harness) {
-                        let rpath = base.join(if is_project { p_rel } else { u_rel });
-                        if let Some((rm, rs)) = file_mtime_and_size(&rpath) {
+                        if let Some((rm, rs)) = file_mtime_and_size(&prof.join("GEMINI.md")) {
                             aggregate_mtime = aggregate_mtime.max(rm);
                             aggregate_size = aggregate_size.saturating_add(rs);
                         }
                     }
                 }
-                if !is_project && harness == "antigravity" {
-                    for prof in t3_embedded_antigravity_profile_dirs(&base) {
-                        if rw.auto_sync_skills {
-                            let (dm, ds) = dir_stat_signature(&prof.join("config").join("skills"));
-                            aggregate_mtime = aggregate_mtime.max(dm);
-                            aggregate_size = aggregate_size.saturating_add(ds);
-                        }
-                        if rw.auto_sync_mcp {
-                            if let Some((fm, fs)) =
-                                file_mtime_and_size(&prof.join("config").join("mcp_config.json"))
-                            {
-                                aggregate_mtime = aggregate_mtime.max(fm);
-                                aggregate_size = aggregate_size.saturating_add(fs);
-                            }
-                        }
-                        if rw.auto_sync_rules {
-                            if let Some((rm, rs)) = file_mtime_and_size(&prof.join("GEMINI.md")) {
-                                aggregate_mtime = aggregate_mtime.max(rm);
-                                aggregate_size = aggregate_size.saturating_add(rs);
-                            }
-                        }
+            }
+            if !is_project {
+                for extra_dir in [
+                    base.join(".claude").join("plugins"),
+                    base.join(".gemini").join("config").join("skills"),
+                    base.join(".config")
+                        .join("magpie")
+                        .join("library")
+                        .join("skills"),
+                ] {
+                    if extra_dir.is_dir() {
+                        let (dm, ds) = dir_stat_signature(&extra_dir);
+                        aggregate_mtime = aggregate_mtime.max(dm);
+                        aggregate_size = aggregate_size.saturating_add(ds);
                     }
                 }
             }

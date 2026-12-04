@@ -350,10 +350,270 @@ pub fn render_dashboard_snapshot(
     render_dashboard_snapshot_with_token(store, "")
 }
 
+fn infer_harness_hint(path_str: &str) -> &'static str {
+    let p = path_str.replace('\\', "/");
+    if p.contains("/.codex/") {
+        "codex"
+    } else if p.contains("/Claude/claude-code-sessions/")
+        || p.contains("/Claude/local-agent-mode-sessions/")
+        || p.contains("/Claude/sessions/")
+    {
+        "claude-desktop"
+    } else if p.contains("/.claude/") || p.ends_with("/.claude.json") {
+        "claude-code"
+    } else if p.contains("/antigravity/") || p.contains("/.agents/") {
+        "antigravity"
+    } else if p.contains("/.gemini/") {
+        "gemini-cli"
+    } else if p.contains("/.t3/") {
+        "t3code"
+    } else if p.contains("/.cursor/") {
+        "cursor"
+    } else if p.contains("/opencode/") {
+        "opencode"
+    } else if p.contains("/.pi/") {
+        "pi"
+    } else if p.contains("/.workbuddy/") {
+        "workbuddy"
+    } else {
+        "workspace"
+    }
+}
+
+fn collect_live_activity(store: &EventStore, sessions: &[crate::search::SessionSummary]) -> Value {
+    let title_map: BTreeMap<&str, &str> = sessions
+        .iter()
+        .map(|s| {
+            let t = if !s.display_title.is_empty() {
+                s.display_title.as_str()
+            } else if !s.title.is_empty() {
+                s.title.as_str()
+            } else {
+                s.session_id.as_str()
+            };
+            (s.session_id.as_str(), t)
+        })
+        .collect();
+
+    let file_ops = crate::file_ops::list_recent_file_ops(store, 30);
+
+    let mut projected_writes: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT native_locator, content_sha256, projected_sequence, recorded_at_ms, content_byte_len
+         FROM sync_echo_guards
+         ORDER BY recorded_at_ms DESC
+         LIMIT 25",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let loc: String = row.get(0)?;
+            let sha: String = row.get(1)?;
+            let seq: i64 = row.get(2)?;
+            let ts: i64 = row.get(3)?;
+            let len: i64 = row.get(4)?;
+            Ok((loc, sha, seq, ts, len))
+        }) {
+            for (loc, sha, seq, ts, len) in rows.flatten() {
+                projected_writes.push(json!({
+                    "native_locator": loc,
+                    "harness_hint": infer_harness_hint(&loc),
+                    "content_sha256": sha,
+                    "projected_sequence": seq,
+                    "recorded_at_ms": ts,
+                    "content_byte_len": len
+                }));
+            }
+        }
+    }
+
+    let mut recent_backups: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT snapshot_id, target_path, content_sha256, size_bytes, created_at_ms
+         FROM backup_snapshots
+         ORDER BY created_at_ms DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let target: String = row.get(1)?;
+            let sha: String = row.get(2)?;
+            let size: i64 = row.get(3)?;
+            let ts: i64 = row.get(4)?;
+            Ok((id, target, sha, size, ts))
+        }) {
+            for (id, target, sha, size, ts) in rows.flatten() {
+                recent_backups.push(json!({
+                    "snapshot_id": id,
+                    "target_path": target,
+                    "harness_hint": infer_harness_hint(&target),
+                    "content_sha256": sha,
+                    "size_bytes": size,
+                    "created_at_ms": ts
+                }));
+            }
+        }
+    }
+
+    let mut recent_turns: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT e.session_id, e.sequence, e.event_json, s.updated_at_ms
+         FROM session_events e
+         LEFT JOIN sessions s ON s.session_id = e.session_id
+         ORDER BY s.updated_at_ms DESC, e.sequence DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let sid: String = row.get(0)?;
+            let seq: i64 = row.get(1)?;
+            let ej: String = row.get(2)?;
+            let upd: Option<i64> = row.get(3)?;
+            Ok((sid, seq, ej, upd.unwrap_or(0)))
+        }) {
+            for (sid, seq, ej, upd_ms) in rows.flatten() {
+                if let Ok(ev) = serde_json::from_str::<Value>(&ej) {
+                    let event_type = ev
+                        .get("event_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("event")
+                        .to_string();
+                    let role = ev
+                        .pointer("/payload/role")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&event_type)
+                        .to_string();
+                    let actor_id = ev
+                        .get("actor_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let recorded_at = ev
+                        .get("recorded_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_text = ev
+                        .pointer("/payload/text")
+                        .or_else(|| ev.pointer("/payload/title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let (safe_text, _) = redact_text(raw_text);
+                    let preview: String = safe_text.chars().take(180).collect();
+                    let title = title_map.get(sid.as_str()).copied().unwrap_or(sid.as_str());
+                    recent_turns.push(json!({
+                        "session_id": sid,
+                        "session_title": title,
+                        "sequence": seq,
+                        "event_type": event_type,
+                        "role": role,
+                        "actor_id": actor_id,
+                        "preview": preview,
+                        "recorded_at": recorded_at,
+                        "updated_at_ms": upd_ms
+                    }));
+                }
+            }
+        }
+    }
+
+    json!({
+        "file_ops": file_ops,
+        "projected_writes": projected_writes,
+        "recent_backups": recent_backups,
+        "recent_turns": recent_turns
+    })
+}
+
+fn compute_dashboard_version_sig(store: &EventStore) -> Value {
+    let query_i64 = |sql: &str| -> i64 {
+        store
+            .conn
+            .query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    };
+    let data_ver = query_i64("PRAGMA data_version");
+    let sessions_cnt = query_i64("SELECT COUNT(*) FROM sessions");
+    let sessions_max = query_i64("SELECT MAX(updated_at_ms) FROM sessions");
+    let events_cnt = query_i64("SELECT COUNT(*) FROM session_events");
+    let locks_cnt = query_i64("SELECT COUNT(*) FROM session_locks");
+    let backups_cnt = query_i64("SELECT COUNT(*) FROM backup_snapshots");
+    let backups_max = query_i64("SELECT MAX(created_at_ms) FROM backup_snapshots");
+    let echo_cnt = query_i64("SELECT COUNT(*) FROM sync_echo_guards");
+    let echo_max = query_i64("SELECT MAX(recorded_at_ms) FROM sync_echo_guards");
+    let res_cnt = query_i64("SELECT COUNT(*) FROM skills_registry")
+        + query_i64("SELECT COUNT(*) FROM mcp_registry")
+        + query_i64("SELECT COUNT(*) FROM rules_registry")
+        + query_i64("SELECT COUNT(*) FROM plugins_registry");
+    let conflicts_cnt = query_i64("SELECT COUNT(*) FROM quarantined_conflicts");
+    let runs_cnt = query_i64("SELECT COUNT(*) FROM schedule_runs");
+    let def_cnt = query_i64("SELECT COUNT(*) FROM deferred_projections");
+    let fops_updated: i64 = store
+        .conn
+        .query_row(
+            "SELECT updated_at_ms FROM coordinator_meta WHERE meta_key = ?1",
+            [crate::file_ops::RECENT_FILE_OPS_META_KEY],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let sig = format!(
+        "{data_ver}:{sessions_cnt}:{sessions_max}:{events_cnt}:{locks_cnt}:{backups_cnt}:{backups_max}:{echo_cnt}:{echo_max}:{res_cnt}:{conflicts_cnt}:{runs_cnt}:{def_cnt}:{fops_updated}"
+    );
+    json!({
+        "version_sig": sig,
+        "server_time_ms": now_epoch_ms(),
+        "app_version": env!("CARGO_PKG_VERSION")
+    })
+}
+
+fn resolve_dashboard_socket_path(db_dir: Option<&Path>) -> std::path::PathBuf {
+    let default_home = crate::ipc::default_nms_home();
+    match db_dir {
+        Some(dir) if dir != default_home => dir.join("run").join("nmsd.sock"),
+        _ => crate::ipc::default_socket_path(),
+    }
+}
+
+fn build_app_info(db_dir: Option<&Path>) -> Value {
+    let data_dir = db_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::ipc::default_nms_home);
+    let sock_path = resolve_dashboard_socket_path(db_dir);
+    let daemon_running = sock_path.exists()
+        && matches!(
+            crate::ipc::send_ipc_unix(&sock_path, &crate::ipc::IpcRequest::Ping),
+            Ok(crate::ipc::IpcResponse::Pong { .. })
+        );
+    json!({
+        "name": "Nexus Memory System",
+        "version": env!("CARGO_PKG_VERSION"),
+        "crate_name": env!("CARGO_PKG_NAME"),
+        "bundle_id": "io.nexusmemory.system.desktop",
+        "launchagent_label": "io.nexusmemory.system.daemon",
+        "keychain_service": crate::vault::VAULT_SERVICE_NAME,
+        "data_dir": data_dir.to_string_lossy(),
+        "socket_path": sock_path.to_string_lossy(),
+        "daemon_running": daemon_running,
+        "cli_commands": ["nexus-memory-system", "nms"],
+        "daemon_commands": ["nexus-memory-systemd", "nmsd"],
+        "helper_commands": ["nms-hook", "nms-acp-proxy", "nms-mcp-broker"],
+        "license": "MIT",
+        "repo_url": "https://github.com/DestroyedTeam/NexusMemory"
+    })
+}
+
 /// Render both the interactive Control Center HTML (with escaped per-session bearer token embedded)
 /// and the complete structured `nexus.dashboard.v1` JSON state payload.
 pub fn render_dashboard_snapshot_with_token(
     store: &mut EventStore,
+    auth_token: &str,
+) -> Result<(String, serde_json::Value), StoreError> {
+    render_dashboard_snapshot_with_context(store, None, auth_token)
+}
+
+fn render_dashboard_snapshot_with_context(
+    store: &mut EventStore,
+    db_dir: Option<&Path>,
     auth_token: &str,
 ) -> Result<(String, serde_json::Value), StoreError> {
     let probe = OsProcessProbe;
@@ -373,9 +633,15 @@ pub fn render_dashboard_snapshot_with_token(
     let watch_roots = store.list_resource_watch_roots()?;
     let session_meshes = store.list_session_watch_meshes()?;
     let deferred_projections = store.list_deferred_projections()?;
+    let live_activity = collect_live_activity(store, &sessions);
+    let version_info = compute_dashboard_version_sig(store);
+    let app_info = build_app_info(db_dir);
 
     let api_json = json!({
         "schema": "nexus.dashboard.v1",
+        "version_sig": version_info.get("version_sig").cloned().unwrap_or(Value::Null),
+        "server_time_ms": now_ms,
+        "app_info": app_info,
         "doctor": doctor,
         "active_locks": locks,
         "sessions": sessions,
@@ -390,7 +656,8 @@ pub fn render_dashboard_snapshot_with_token(
         "schedule_runs": schedule_runs,
         "resource_watch_roots": watch_roots,
         "session_meshes": session_meshes,
-        "deferred_projections": deferred_projections
+        "deferred_projections": deferred_projections,
+        "live_activity": live_activity
     });
 
     Ok((render_dashboard_html(auth_token), api_json))
@@ -411,10 +678,13 @@ fn handle_dashboard_route(
             "text/html; charset=utf-8",
             render_dashboard_html(auth_token).into_bytes(),
         ),
-        ("GET", "/api/status") => match render_dashboard_snapshot_with_token(store, auth_token) {
-            Ok((_, api_json)) => json_response("200 OK", &api_json),
-            Err(e) => error_json_response(e),
-        },
+        ("GET", "/api/version") => json_response("200 OK", &compute_dashboard_version_sig(store)),
+        ("GET", "/api/status") => {
+            match render_dashboard_snapshot_with_context(store, db_dir, auth_token) {
+                Ok((_, api_json)) => json_response("200 OK", &api_json),
+                Err(e) => error_json_response(e),
+            }
+        }
         ("GET", "/api/search") => {
             let q = query_params.get("q").map(String::as_str).unwrap_or("");
             let project_id = query_params
@@ -766,6 +1036,84 @@ fn handle_dashboard_route(
         ("POST", "/api/converge") => {
             match crate::convergence::run_authoritative_convergence_pass(store, now_epoch_ms()) {
                 Ok(report) => json_response("200 OK", &json!({ "report": report })),
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("POST", "/api/resources/scan") => {
+            let parsed: Value = serde_json::from_slice(req_body).unwrap_or_else(|_| json!({}));
+            let base_dir = db_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(crate::ipc::default_nms_home);
+            let canon_skills = base_dir.join("skills");
+            let home_root = parsed
+                .get("home_root")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    store
+                        .list_resource_watch_roots()
+                        .ok()
+                        .and_then(|rs| rs.into_iter().find(|r| r.scope == "user"))
+                        .map(|r| std::path::PathBuf::from(r.base_root))
+                })
+                .or_else(|| {
+                    store
+                        .list_session_watch_meshes()
+                        .ok()
+                        .and_then(|ms| ms.into_iter().next())
+                        .map(|m| std::path::PathBuf::from(m.home_root))
+                })
+                .unwrap_or_else(|| {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                });
+            let now = now_epoch_ms();
+            match store.scan_and_register_resources(Some(&home_root), None, &canon_skills, "", now)
+            {
+                Ok(mut report) => {
+                    if let Ok(projs) = store.list_projects() {
+                        for p in projs {
+                            let proot = std::path::Path::new(&p.canonical_root_path);
+                            if proot.is_dir() {
+                                if let Ok(prep) = store.scan_and_register_resources(
+                                    None,
+                                    Some(proot),
+                                    &canon_skills,
+                                    &p.project_id,
+                                    now,
+                                ) {
+                                    report.skills_registered += prep.skills_registered;
+                                    report.mcp_servers_registered += prep.mcp_servers_registered;
+                                    report.plugins_registered += prep.plugins_registered;
+                                    report.rules_registered += prep.rules_registered;
+                                }
+                            }
+                        }
+                    }
+                    json_response("200 OK", &json!({ "report": report }))
+                }
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("POST", "/api/watch-tick") => {
+            let sock_path = resolve_dashboard_socket_path(db_dir);
+            if sock_path.exists() {
+                if let Ok(crate::ipc::IpcResponse::WatchTickCompleted { report }) =
+                    crate::ipc::send_ipc_unix(
+                        &sock_path,
+                        &crate::ipc::IpcRequest::WatchTick { eager_sync: true },
+                    )
+                {
+                    return json_response("200 OK", &json!({ "via": "ipc", "report": report }));
+                }
+            }
+            let probe = OsProcessProbe;
+            match store.run_watch_tick(true, now_epoch_ms(), &probe) {
+                Ok(report) => {
+                    json_response("200 OK", &json!({ "via": "direct", "report": report }))
+                }
                 Err(e) => error_json_response(e),
             }
         }

@@ -2604,6 +2604,97 @@ impl EventStore {
         // 1. Collect all skill candidates & sort ascending by mtime so newest edited harness ALWAYS wins!
         let mut skill_candidates: Vec<(u128, &str, &str, &str, PathBuf)> = Vec::new();
         let mut seen_skill_dirs = std::collections::HashSet::new();
+        let trusted_library_roots: Vec<PathBuf> = home_root
+            .map(|hroot| {
+                let raw = [
+                    hroot
+                        .join(".config")
+                        .join("magpie")
+                        .join("library")
+                        .join("skills"),
+                    hroot.join(".gemini").join("config").join("skills"),
+                    hroot.join(".gemini").join("config").join("plugins"),
+                ];
+                let mut out = Vec::new();
+                for p in raw {
+                    out.push(p.clone());
+                    if let Ok(canon) = fs::canonicalize(&p) {
+                        if canon != p {
+                            out.push(canon);
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        let resolve_scan_skill_dir = |candidate: PathBuf, from_trusted_library: bool| -> PathBuf {
+            if let Ok(sm) = fs::symlink_metadata(&candidate) {
+                if sm.file_type().is_symlink() {
+                    let first_hop_trusted = from_trusted_library
+                        || fs::read_link(&candidate)
+                            .ok()
+                            .map(|target| {
+                                let resolved_hop = if target.is_absolute() {
+                                    target
+                                } else {
+                                    candidate
+                                        .parent()
+                                        .map(|p| p.join(&target))
+                                        .unwrap_or(target)
+                                };
+                                trusted_library_roots
+                                    .iter()
+                                    .any(|r| resolved_hop.starts_with(r))
+                            })
+                            .unwrap_or(false);
+                    if first_hop_trusted {
+                        if let Ok(real) = fs::canonicalize(&candidate) {
+                            let skill_md = real.join("SKILL.md");
+                            let md_ok = fs::symlink_metadata(&skill_md)
+                                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                                .unwrap_or(false);
+                            if real.is_dir() && md_ok {
+                                return real;
+                            }
+                        }
+                    }
+                }
+            }
+            candidate
+        };
+        if let Some(hroot) = home_root {
+            for (extra_harness, extra_dir) in [
+                (
+                    "magpie-library",
+                    hroot
+                        .join(".config")
+                        .join("magpie")
+                        .join("library")
+                        .join("skills"),
+                ),
+                (
+                    "antigravity",
+                    hroot.join(".gemini").join("config").join("skills"),
+                ),
+            ] {
+                if extra_dir.is_dir() {
+                    if let Ok(rd) = fs::read_dir(&extra_dir) {
+                        for ent in rd.flatten() {
+                            let child = resolve_scan_skill_dir(ent.path(), true);
+                            if seen_skill_dirs.insert(child.clone()) {
+                                skill_candidates.push((
+                                    dir_latest_mtime_nanos(&child),
+                                    extra_harness,
+                                    "user",
+                                    "",
+                                    child,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for harness in skill_harnesses {
             let Some((user_rel, proj_rel)) = harness_skill_rel_paths(harness) else {
                 continue;
@@ -2613,7 +2704,7 @@ impl EventStore {
                 if sdir.is_dir() {
                     if let Ok(rd) = fs::read_dir(&sdir) {
                         for ent in rd.flatten() {
-                            let child = ent.path();
+                            let child = resolve_scan_skill_dir(ent.path(), false);
                             if seen_skill_dirs.insert(child.clone()) {
                                 skill_candidates.push((
                                     dir_latest_mtime_nanos(&child),
@@ -2632,7 +2723,7 @@ impl EventStore {
                         if psdir.is_dir() {
                             if let Ok(rd) = fs::read_dir(&psdir) {
                                 for ent in rd.flatten() {
-                                    let child = ent.path();
+                                    let child = resolve_scan_skill_dir(ent.path(), false);
                                     if seen_skill_dirs.insert(child.clone()) {
                                         skill_candidates.push((
                                             dir_latest_mtime_nanos(&child),
@@ -3030,6 +3121,53 @@ impl EventStore {
         for (pscope, proot) in plugin_roots {
             if !proot.is_dir() {
                 continue;
+            }
+            // Also index Claude Code `installed_plugins.json` v2 registry entries!
+            let installed_json = proot.join("installed_plugins.json");
+            if installed_json.is_file() {
+                if let Ok(raw_ip) = fs::read_to_string(&installed_json) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw_ip) {
+                        if let Some(pmap) = val.get("plugins").and_then(Value::as_object) {
+                            for (pname, entries) in pmap {
+                                let mut meta = BTreeMap::new();
+                                if let Some(first) = entries.as_array().and_then(|arr| arr.first())
+                                {
+                                    if let Some(ver) = first.get("version").and_then(Value::as_str)
+                                    {
+                                        meta.insert(
+                                            "version".into(),
+                                            Value::String(ver.to_string()),
+                                        );
+                                    }
+                                    if let Some(ip) =
+                                        first.get("installPath").and_then(Value::as_str)
+                                    {
+                                        meta.insert(
+                                            "install_path".into(),
+                                            Value::String(ip.to_string()),
+                                        );
+                                    }
+                                }
+                                let plug_id = format!("claude-code:{pscope}:{pname}");
+                                if self
+                                    .register_plugin(
+                                        &plug_id,
+                                        pname,
+                                        "P2_hook",
+                                        "claude-plugin",
+                                        "claude-code",
+                                        pscope,
+                                        meta,
+                                        now_ms,
+                                    )
+                                    .is_ok()
+                                {
+                                    plugins_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let mut stack = vec![(proot.clone(), 0usize)];
             while let Some((cur, depth)) = stack.pop() {

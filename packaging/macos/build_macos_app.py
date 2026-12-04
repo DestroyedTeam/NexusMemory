@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var pythonBackendProcess: Process?
     var liveDashboardURL: URL?
     var migrationConsoleURL: URL?
+    var pendingOpenAbout: Bool = false
 
     private var resourcesDir: String {
         Bundle.main.resourcePath ?? ((CommandLine.arguments[0] as NSString).deletingLastPathComponent + "/../Resources")
@@ -131,8 +132,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
+        let aboutMenuItem = NSMenuItem(title: "About Nexus Memory System", action: #selector(openAboutView), keyEquivalent: "")
+        aboutMenuItem.target = self
+        appMenu.addItem(aboutMenuItem)
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Open Live Control Center", action: #selector(openLiveControlCenter), keyEquivalent: "1"))
-        appMenu.addItem(NSMenuItem(title: "Open Offline Migration Console (v0.0.1)", action: #selector(openOfflineMigrationConsole), keyEquivalent: "2"))
+        appMenu.addItem(NSMenuItem(title: "Open Offline Migration Console", action: #selector(openOfflineMigrationConsole), keyEquivalent: "2"))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Quit Nexus Memory System", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
@@ -178,6 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let restartDaemon = NSMenuItem(title: "Restart nmsd Daemon", action: #selector(restartEmbeddedDaemon), keyEquivalent: "")
         restartDaemon.target = self
         menu.addItem(restartDaemon)
+
+        let aboutTrayItem = NSMenuItem(title: "About Nexus Memory System", action: #selector(openAboutView), keyEquivalent: "")
+        aboutTrayItem.target = self
+        menu.addItem(aboutTrayItem)
 
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit Nexus Memory System", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -369,6 +378,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     @objc private func openLiveControlCenter() {
         if !startLiveRustDashboard() {
             startPythonMigrationConsole()
+        }
+    }
+
+    @objc private func openAboutView() {
+        pendingOpenAbout = true
+        if !startLiveRustDashboard() {
+            let alert = NSAlert()
+            alert.messageText = "Nexus Memory System"
+            let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.x"
+            alert.informativeText = "Version \(ver)\nBundle ID: io.nexusmemory.system.desktop\nCLI: nexus-memory-system / nms\nDaemon: nexus-memory-systemd / nmsd"
+            alert.alertStyle = .informational
+            alert.runModal()
+            pendingOpenAbout = false
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.webView?.evaluateJavaScript("window.__nmsOpenAbout && window.__nmsOpenAbout();", completionHandler: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if pendingOpenAbout {
+            pendingOpenAbout = false
+            webView.evaluateJavaScript("window.__nmsOpenAbout && window.__nmsOpenAbout();", completionHandler: nil)
         }
     }
 
