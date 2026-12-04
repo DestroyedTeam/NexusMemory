@@ -2,9 +2,14 @@
 
 **Standalone, local-first, zero-AI, deterministic, loss-aware migration across AI agent Harnesses.**
 
-> **Dual-Product Architecture (Coexisting Side-by-Side in Every Unified Release):**
-> - **Nexus Memory Migrate (standalone offline migration tool)** — Pure Python 3.11+ stdlib (`src/nexus_memory/`, `packaging/migrate/`, `skills/nexus-memory-migrate/`). Performs offline/one-shot & multi-hop migration of **Projects**, **Section Groups**, **Session DAGs**, attachments, **Skills**, secret-stripped **MCP servers**, and **Instructions** across Harnesses (`Nexus Memory Migrate.app`, `NexusMemoryMigrate.exe`, `nexus-memory-migrate`).
-> - **Nexus Memory (live real-time sync platform)** — Rust `crates/nexus-core/` daemon (`nexus`, `nexusd`, `nexus-mcp-broker`, `nexus-acp-proxy`, `nexus-hook`, WebDAV VFS & real-time cross-Harness mesh sync, packaged separately as `Nexus Memory.app`, `NexusMemory.exe`, `nexus-memory`). Both products use distinct App names, Bundle IDs, CLI commands, and Debian packages so they install side-by-side cleanly, and every unified `v1.x.y` Latest GitHub Release ships full cross-platform installers for **both** products together.
+> **Three-Product Architecture & Clear Naming Boundary (Zero Command / App / Package Collisions):**
+> | Product | Role | App / Binary | CLI Commands | Scope |
+> |---|---|---|---|---|
+> | **Nexus Memory Migrate** *(this package)* | Standalone offline / one-shot / multi-hop cross-Harness migration | `Nexus Memory Migrate.app` (`io.nexusmemory.migrate`), `NexusMemoryMigrate.exe`, `.deb` `nexus-memory-migrate` | `nexus-memory-migrate`, `nmm` | `src/nexus_memory/`, `packaging/migrate/`, `skills/nexus-memory-migrate/` |
+> | **Nexus Memory System** *(companion in this repo)* | Real-time cross-Harness live sync daemon, MCP Broker, ACP Proxy, WebDAV VFS | `Nexus Memory System.app`, `NexusMemorySystem.exe` | `nexus-memory-system`, `nms`, `nmsd` | `crates/nexus-core/`, `packaging/` |
+> | **Nexus** *(separate project)* | Standalone native AI Harness | `Nexus.app` | `nexus`, `nexusd` | Owns the bare `nexus*` namespace exclusively |
+>
+> All three products use distinct App names, Bundle IDs, CLI commands, and Linux packages so they install and run side-by-side with zero conflicts. Every unified `v1.x.y` GitHub Release ships full cross-platform installers for both **Nexus Memory System** and **Nexus Memory Migrate** together.
 
 Nexus Memory Migrate transfers AI agent **Projects**, **Section Groups** (e.g. Codex `Destruction Era`), **Session DAGs** (branches, forks, subtasks, tool calls/results, interruptions), **binary attachments (SHA-256)**, **links**, **token/cost usage**, and **Resource Planes** (**Skills**, **secret-stripped MCP servers**, **Instructions**, **Memory**, **advisory Permission hints**, and **disabled-by-default Schedules**) across Harnesses — **pure Python 3.11+ stdlib, zero LLM calls at runtime, dry-run by default, with pristine-hash rollback**.
 
@@ -12,7 +17,7 @@ Nexus Memory Migrate transfers AI agent **Projects**, **Section Groups** (e.g. C
 
 ## 1. Supported Harnesses & Bidirectional Matrix (25 Harnesses / Lanes · 23 Full Bidirectional)
 
-Run `nexus-memory matrix` for the machine-readable matrix (`E1` Docs → `E2` Schema Audit → `E3` Unit Fixtures → `E4` Real CLI / Isolated Runtime → `E5` Real User-Session Live Continuation):
+Run `nexus-memory-migrate matrix` (or short alias `nmm matrix`) for the machine-readable matrix (`E1` Docs → `E2` Schema Audit → `E3` Unit Fixtures → `E4` Real CLI / Isolated Runtime → `E5` Real User-Session Live Continuation):
 
 | Harness / Lane | Surface | Evidence | Read | Write | Bidirectional? | Key Notes |
 |---|---|---:|:---:|:---:|:---:|---|
@@ -86,33 +91,36 @@ All probes below were executed against **real installed binaries** on macOS usin
 
 ## 5. Usage (CLI, Agent Skill, macOS `.app`, Windows `.exe`)
 
-### A. CLI (Python 3.11+, zero runtime dependencies)
+### A. CLI (`nexus-memory-migrate` / `nmm`, Python 3.11+, zero runtime dependencies)
+
+After installing via `pip install .`, Debian `.deb`, or macOS `~/.local/bin/{nexus-memory-migrate,nmm}`, you can invoke either `nexus-memory-migrate` or the short alias `nmm` directly (or run from source via `PYTHONPATH=src python3 -m nexus_memory`):
 
 ```bash
 # 1. Read-only Harness discovery
-PYTHONPATH=src python3 -m nexus_memory discover --project /path/to/workspace
+nmm discover --project /path/to/workspace
+# (or from source: PYTHONPATH=src python3 -m nexus_memory discover --project /path/to/workspace)
 
 # 2. Compatibility matrix (full or pairwise)
-PYTHONPATH=src python3 -m nexus_memory matrix --format markdown
-PYTHONPATH=src python3 -m nexus_memory matrix --from codex-cli --to claude-code
+nexus-memory-migrate matrix --format markdown
+nmm matrix --from codex-cli --to claude-code
 
 # 3. Inspect a Codex section (e.g. "Destruction Era") or ChatGPT export ZIP (read-only)
-PYTHONPATH=src python3 -m nexus_memory inspect ~/.codex --from codex --section "Destruction Era" --limit 5
+nmm inspect ~/.codex --from codex --section "Destruction Era" --limit 5
 
 # 4. Preview -> Stage local bundle (--write) -> Verify
-PYTHONPATH=src python3 -m nexus_memory convert ~/.codex --from codex \
+nmm convert ~/.codex --from codex \
   --section "Destruction Era" --limit 1 \
   --to claude-code --cwd /path/to/workspace --out /tmp/de-bundle --include-resources --write
-PYTHONPATH=src python3 -m nexus_memory verify /tmp/de-bundle
+nmm verify /tmp/de-bundle
 
 # 5. Dry-run apply -> Transactional --apply (incl. copy-mode Skills, sanitized MCP & Instructions) -> Exact rollback or cleanup
-PYTHONPATH=src python3 -m nexus_memory apply /tmp/de-bundle --target-root /tmp/isolated-claude --include-resources
-PYTHONPATH=src python3 -m nexus_memory apply /tmp/de-bundle --target-root /tmp/isolated-claude --include-resources --apply
-PYTHONPATH=src python3 -m nexus_memory rollback /tmp/de-bundle/.transactions/<tx-id> --cleanup-backup
-PYTHONPATH=src python3 -m nexus_memory cleanup --prune --keep 3 --max-age-days 7 --max-mb 512 --apply
+nmm apply /tmp/de-bundle --target-root /tmp/isolated-claude --include-resources
+nmm apply /tmp/de-bundle --target-root /tmp/isolated-claude --include-resources --apply
+nmm rollback /tmp/de-bundle/.transactions/<tx-id> --cleanup-backup
+nmm cleanup --prune --keep 3 --max-age-days 7 --max-mb 512 --apply
 
 # 6. Hardened 127.0.0.1 offline bundle viewer
-PYTHONPATH=src python3 -m nexus_memory viewer /tmp/de-bundle --port 8765
+nmm viewer /tmp/de-bundle --port 8765
 ```
 
 ### B. Agent Skill (`skills/nexus-memory-migrate/`)
@@ -122,16 +130,17 @@ Copy [skills/nexus-memory-migrate/](skills/nexus-memory-migrate/) (`SKILL.md` + 
 ### C. macOS `.app`, Windows `.exe`, & Debian/Ubuntu `.deb`
 
 ```bash
-# macOS: Rebuild & verify native Nexus Memory Migrate.app (ad-hoc signed, coexists alongside Nexus Memory.app)
+# macOS: Rebuild & verify native Nexus Memory Migrate.app (ad-hoc signed, coexists alongside Nexus Memory System.app & Nexus.app)
 python3 packaging/migrate/macos/build_macos_app.py
 codesign --verify --deep --strict "dist/Nexus Memory Migrate.app"
 "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --self-test
 open "dist/Nexus Memory Migrate.app"
 
-# Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb, coexists alongside nexus-memory System)
+# Linux (Debian 12/13, Ubuntu, etc. — universal amd64/arm64 .deb, coexists alongside nexus-memory-system & nexus)
 python3 packaging/migrate/linux/build_deb.py
-sudo apt install ./dist/nexus-memory-migrate_0.2.8_all.deb
+sudo apt install ./dist/nexus-memory-migrate_*_all.deb
 nexus-memory-migrate --version
+nmm --version
 nexus-memory-migrate-desktop
 ```
 

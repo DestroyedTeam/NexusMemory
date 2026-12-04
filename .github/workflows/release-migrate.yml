@@ -146,6 +146,7 @@ jobs:
           dpkg-deb --info "$DEB"
           sudo dpkg -i "$DEB"
           nexus-memory-migrate --version
+          nmm --version
           nexus-memory-migrate-desktop --self-test
           cp "$DEB" release-assets/
           (cd release-assets && sha256sum nexus-memory-migrate_*_all.deb > SHA256SUMS-linux.txt)

@@ -1,4 +1,4 @@
-"""Futuristic Local Desktop App Server & UI for Nexus Memory (macOS .app + Windows .exe).
+"""Futuristic Local Desktop App Server & UI for Nexus Memory Migrate (macOS .app + Windows .exe + Linux .deb).
 
 Design & UX Architecture:
 - Unified Obsidian Neural Console with identical visual icon-card language for BOTH Source & Target Harnesses.
@@ -2850,7 +2850,10 @@ def launch_desktop(argv: list[str] | None = None) -> int:
     ready_file = _pop_flag_value(args, "--ready-file")
 
     if args and args[0] == "--self-test":
-        payload = json.dumps({"app": "Nexus Memory Desktop", "version": __version__, "self_test": "ok"}, ensure_ascii=False)
+        payload = json.dumps(
+            {"app": "Nexus Memory Migrate Desktop", "product": "Nexus Memory Migrate", "version": __version__, "self_test": "ok"},
+            ensure_ascii=False,
+        )
         _safe_emit(payload, out_file=out_file)
         return 0
     if args and args[0] == "--cli":
@@ -2887,7 +2890,7 @@ def launch_desktop(argv: list[str] | None = None) -> int:
 
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     _open_standalone_window(url)
-    _safe_emit(f"Nexus Memory Desktop running at {url} (Press Ctrl+C to quit)")
+    _safe_emit(f"Nexus Memory Migrate Desktop running at {url} (Press Ctrl+C to quit)")
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

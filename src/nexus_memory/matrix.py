@@ -598,7 +598,7 @@ def build_matrix_data() -> dict[str, Any]:
 def render_matrix_markdown() -> str:
     data = build_matrix_data()
     lines = [
-        "# Nexus Memory — Cross-Harness Capability & Compatibility Matrix",
+        "# Nexus Memory Migrate — Cross-Harness Capability & Compatibility Matrix",
         "",
         "| Harness / Lane | Surface | Evidence | Read | Write | Branch DAG | Projects | Sections | Tools | Attachments | Skills | MCP | API-Key/3P |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|",

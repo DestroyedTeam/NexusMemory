@@ -19,8 +19,8 @@ fi
 if command -v nexus-memory-migrate >/dev/null 2>&1; then
   exec nexus-memory-migrate "$@"
 fi
-if command -v nexus-memory >/dev/null 2>&1; then
-  exec nexus-memory "$@"
+if command -v nmm >/dev/null 2>&1; then
+  exec nmm "$@"
 fi
 echo "nexus-memory-migrate runtime not found; reinstall skill or set NEXUS_MEMORY_SRC" >&2
 exit 127

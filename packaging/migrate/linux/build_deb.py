@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build a universal Debian/Ubuntu `.deb` package (`Architecture: all`) for Nexus Memory Migrate.
 
-Package name is `nexus-memory-migrate` so it installs cleanly side-by-side with `nexus-memory`
-(the Rust Nexus Memory System daemon package) with zero file conflicts.
+Package name is `nexus-memory-migrate` (with CLI commands `nexus-memory-migrate`, short alias `nmm`,
+and `nexus-memory-migrate-desktop`) so it installs cleanly side-by-side with `nexus-memory-system`
+(`nms`/`nmsd`, the Rust Nexus Memory System daemon) and `nexus` (`nexusd`, the standalone Nexus AI Harness)
+with zero file or command conflicts.
 Works on Debian 12/13, Ubuntu 22.04/24.04+, Linux Mint, etc. across both `amd64` and `arm64`.
 Uses `dpkg-deb --root-owner-group` when available on Linux, or writes an exact Debian `ar`
 archive (`debian-binary` + `control.tar.gz` + `data.tar.gz`) in pure Python stdlib so it
@@ -143,6 +145,10 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
         cli_bin.write_text(CLI_WRAPPER, encoding="utf-8")
         cli_bin.chmod(0o755)
 
+        short_bin = bin_dir / "nmm"
+        short_bin.write_text(CLI_WRAPPER, encoding="utf-8")
+        short_bin.chmod(0o755)
+
         gui_bin = bin_dir / "nexus-memory-migrate-desktop"
         gui_bin.write_text(DESKTOP_WRAPPER, encoding="utf-8")
         gui_bin.chmod(0o755)
@@ -169,7 +175,7 @@ def build_deb(repo_root: Path, out_dir: Path) -> Path:
             f"Description: Nexus Memory Migrate — deterministic AI Harness migration tool\n"
             f" Standalone local-first tool migrating Projects, Section Groups, Session\n"
             f" DAGs, attachments, Skills, and secret-stripped MCP configs across 25 AI\n"
-            f" agent Harnesses. Installs cleanly alongside Nexus Memory System.\n"
+            f" agent Harnesses. Installs cleanly alongside Nexus Memory System (nms) and Nexus AI Harness (nexus).\n"
         )
         (debian_dir / "control").write_text(control, encoding="utf-8")
 

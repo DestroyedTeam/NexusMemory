@@ -590,9 +590,23 @@ class NexusV1EndToEndTests(unittest.TestCase):
 
         from nexus_memory import __version__ as expected_version
 
-        # Agent Skill wrapper smoke test
+        # Agent Skill wrapper & CLI entrypoint naming boundary tests
+        import tomllib
+
+        pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        scripts = pyproject_data["project"]["scripts"]
+        self.assertEqual(scripts.get("nexus-memory-migrate"), "nexus_memory.cli:main")
+        self.assertEqual(scripts.get("nmm"), "nexus_memory.cli:main")
+        self.assertNotIn("nexus-memory", scripts)
+        self.assertNotIn("nexus", scripts)
+        self.assertNotIn("nexusd", scripts)
+
         skill_script = REPO_ROOT / "skills/nexus-memory-migrate/scripts/run_nexus.sh"
         self.assertTrue((REPO_ROOT / "skills/nexus-memory-migrate/SKILL.md").is_file())
+        skill_script_text = skill_script.read_text(encoding="utf-8")
+        self.assertIn("command -v nexus-memory-migrate", skill_script_text)
+        self.assertIn("command -v nmm", skill_script_text)
+        self.assertNotIn("command -v nexus-memory ", skill_script_text)
         if sys.platform != "win32":
             proc = subprocess.run([str(skill_script), "--version"], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)

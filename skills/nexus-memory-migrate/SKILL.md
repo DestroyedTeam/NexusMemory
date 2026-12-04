@@ -1,18 +1,21 @@
 ---
 name: nexus-memory-migrate
-description: Nexus Memory Migrate — deterministic, zero-AI-guesswork standalone migration of AI agent Projects, Section Groups, Session DAGs, attachments, Skills, and secret-stripped MCP configs across Harnesses (ChatGPT, Codex, Claude Code CLI, Claude Desktop 3P Chat/Cowork/Code, OpenCode, Cursor, Windsurf, DSH, Cline/Roo, Gemini CLI, Antigravity, Pi, Goose, Aider, Continue, Zed, WorkBuddy, T3 Code, Kiro, Amp, Trae, Warp/Oz). Independent companion to Nexus Memory System (real-time live sync daemon).
+description: Nexus Memory Migrate (`nexus-memory-migrate` / `nmm`) — deterministic, zero-AI-guesswork standalone migration of AI agent Projects, Section Groups, Session DAGs, attachments, Skills, and secret-stripped MCP configs across Harnesses (ChatGPT, Codex, Claude Code CLI, Claude Desktop 3P Chat/Cowork/Code, OpenCode, Cursor, Windsurf, DSH, Cline/Roo, Gemini CLI, Antigravity, Pi, Goose, Aider, Continue, Zed, WorkBuddy, T3 Code, Kiro, Amp, Trae, Warp/Oz). Independent companion to Nexus Memory System (`nexus-memory-system` / `nms` / `nmsd`) and standalone Nexus AI Harness (`nexus` / `nexusd`).
 ---
 
 # Nexus Memory Migrate Agent Skill
 
 Use this skill whenever the user wants to **discover, inspect, preview, migrate, verify, or roll back** AI agent Projects, Section Groups, conversation histories, attachments, Skills, or MCP configurations across Harnesses without ad-hoc manual guesswork.
 
-> **Product boundary:** **Nexus Memory Migrate** (`0.2.x`) is the standalone offline/one-shot cross-Harness migration engine. It coexists independently alongside **Nexus Memory System** (`1.0.x`, the real-time cross-Harness live sync daemon `nexusd` / MCP Broker / ACP Proxy).
+> **Three-Product Naming & Boundary:**
+> - **Nexus Memory Migrate** (`nexus-memory-migrate` / `nmm`, `Nexus Memory Migrate.app`, Bundle ID `io.nexusmemory.migrate`) — this standalone offline / one-shot / multi-hop cross-Harness migration tool.
+> - **Nexus Memory System** (`nexus-memory-system` / `nms` / `nmsd`, `Nexus Memory System.app`) — the real-time cross-Harness live sync daemon, MCP Broker, and ACP Proxy.
+> - **Nexus** (`nexus` / `nexusd`, `Nexus.app`) — separate standalone native AI Harness project that exclusively owns the bare `nexus*` namespace.
 
 ## Mandatory Safety Rules
 
 1. **Dry-run first, always.** Never pass `--write` or `--apply` until you have run `inspect` or dry-run `convert`/`apply` and confirmed the target lane and scope with the user.
-2. **Never copy or transmit credentials.** Nexus Memory strips API keys, OAuth tokens, cookies, and secret MCP env values into `${ENV_VAR}` placeholders. Never bypass redaction or copy raw credential files.
+2. **Never copy or transmit credentials.** Nexus Memory Migrate strips API keys, OAuth tokens, cookies, and secret MCP env values into `${ENV_VAR}` placeholders. Never bypass redaction or copy raw credential files.
 3. **Preserve Claude Desktop 3P lane separation.** Never conflate or symlink:
    - `claude-desktop-3p-chat` (`Claude-3p/local-agent-mode-sessions`, mode `chat`)
    - `claude-desktop-3p-cowork` (`Claude-3p/local-agent-mode-sessions`, mode `cowork`)
