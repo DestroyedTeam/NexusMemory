@@ -2110,13 +2110,7 @@ pub fn send_ipc_unix(socket_addr_file: &Path, req: &IpcRequest) -> Result<IpcRes
         .map_err(|e| StoreError::State(format!("invalid loopback IPC address: {e}")))?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
     let _ = stream.set_nodelay(true);
-    let timeout = match req {
-        IpcRequest::RunCrossHarnessGc { .. }
-        | IpcRequest::RunConvergence
-        | IpcRequest::RunMaintenanceGc { .. } => Duration::from_secs(120),
-        _ => Duration::from_secs(10),
-    };
-    stream.set_read_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(ipc_read_timeout(req).max(Duration::from_secs(10))))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut payload = serde_json::to_vec(req)
         .map_err(|e| StoreError::State(format!("serialize IPC request: {e}")))?;
