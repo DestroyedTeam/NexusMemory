@@ -1,4 +1,4 @@
-"""Unified CLI for Nexus Memory — deterministic cross-Harness portability without AI guesswork.
+"""Unified CLI for Nexus Memory Migrate (`nexus-memory-migrate` / `nmm`) — deterministic cross-Harness migration without AI guesswork.
 
 Subcommands:
 - `discover`  : Read-only detection of installed Harnesses, session stores, Skills, and MCP configs

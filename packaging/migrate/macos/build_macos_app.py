@@ -9,7 +9,7 @@ Bundles:
 - `Contents/Resources/app/nexus_memory/`: Self-contained pure-stdlib Python migration engine.
 - `Contents/Resources/backend_entry.py`: Local `127.0.0.1` desktop backend entrypoint.
 - Ad-hoc `codesign --force --deep --sign -` for clean local macOS execution.
-- Distinct Bundle ID (`io.nexusmemory.migrate`) so `Nexus Memory Migrate.app` installs side-by-side with `Nexus Memory.app` (System).
+- Distinct Bundle ID (`io.nexusmemory.migrate`) so `Nexus Memory Migrate.app` installs side-by-side with `Nexus Memory System.app` (real-time sync daemon) and `Nexus.app` (standalone Nexus AI Harness).
 """
 
 from __future__ import annotations
@@ -479,7 +479,7 @@ def build_macos_app(repo_root: Path, out_dir: Path, *, adhoc_sign: bool = True) 
     sys.path.insert(0, str(repo_root / "src"))
     from nexus_memory import __version__ as app_version
 
-    # 5. Write Info.plist (distinct bundle ID so Migrate coexists side-by-side with Nexus Memory System)
+    # 5. Write Info.plist (distinct bundle ID so Migrate coexists side-by-side with Nexus Memory System & Nexus)
     plist_data = {
         "CFBundleName": "Nexus Memory Migrate",
         "CFBundleDisplayName": "Nexus Memory Migrate",

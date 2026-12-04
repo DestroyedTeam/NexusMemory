@@ -161,7 +161,7 @@ def _render_page(title: str, body: str, active_nav: str = "overview") -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{_esc(title)} — Nexus Memory 离线安全预览器</title>
+<title>{_esc(title)} — Nexus Memory Migrate 离线安全预览器</title>
 <style>
   :root {{
     --bg:#080B12; --card:#111827; --card2:#172033; --border:rgba(148,163,184,0.18);
@@ -235,7 +235,7 @@ def _render_page(title: str, body: str, active_nav: str = "overview") -> str:
 </head>
 <body>
 <header>
-  <h1><a href="/">Nexus Memory 离线安全预览器</a><span class="pill-live">127.0.0.1 本地离线 · 密钥已脱敏</span></h1>
+  <h1><a href="/">Nexus Memory Migrate 离线安全预览器</a><span class="pill-live">127.0.0.1 本地离线 · 密钥已脱敏</span></h1>
   <nav>
     <a href="/" class="{nav_cls('overview')}">会话内容预览</a>
     <a href="/fidelity" class="{nav_cls('fidelity')}">多维保真度与损耗</a>
@@ -432,7 +432,7 @@ def serve_bundle(bundle_dir: str | Path, *, port: int = 8765) -> None:
     """Serve `bundle_dir` locally on `127.0.0.1:<port>` (never binds 0.0.0.0)."""
     handler = make_viewer_handler(bundle_dir)
     server = _LoopbackViewerServer(("127.0.0.1", port), handler)
-    print(f"Nexus Memory offline viewer running at http://127.0.0.1:{port} (bound strictly to loopback)")
+    print(f"Nexus Memory Migrate offline viewer running at http://127.0.0.1:{port} (bound strictly to loopback)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

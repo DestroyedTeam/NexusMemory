@@ -52,7 +52,9 @@ jobs:
           dpkg-deb --contents "$DEB"
           sudo dpkg -i "$DEB"
           nexus-memory-migrate --version
+          nmm --version
           nexus-memory-migrate matrix --from codex-cli --to antigravity
+          nmm matrix --from codex-cli --to antigravity
           nexus-memory-migrate-desktop --self-test
           python -c '
           import json, subprocess, tempfile, time, urllib.request
