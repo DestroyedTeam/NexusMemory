@@ -475,8 +475,18 @@ impl EventStore {
                 }
             }
             if !is_project {
+                // Stat only `installed_plugins.json` (not `.claude/plugins/store/*`, which Claude
+                // Code rewrites frequently and would cause spurious full resource rescans).
+                if let Some((pm, ps)) = file_mtime_and_size(
+                    &base
+                        .join(".claude")
+                        .join("plugins")
+                        .join("installed_plugins.json"),
+                ) {
+                    aggregate_mtime = aggregate_mtime.max(pm);
+                    aggregate_size = aggregate_size.saturating_add(ps);
+                }
                 for extra_dir in [
-                    base.join(".claude").join("plugins"),
                     base.join(".gemini").join("config").join("skills"),
                     base.join(".config")
                         .join("magpie")

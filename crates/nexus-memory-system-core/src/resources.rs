@@ -17,7 +17,7 @@
 
 use crate::adapters::{atomic_write_private, sha256_hex};
 use crate::store::{EventStore, StoreError};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -678,19 +678,48 @@ pub fn parse_skill_frontmatter(md_text: &str) -> BTreeMap<String, String> {
         return out;
     };
     let fm_block = &after_open[..end_idx];
+    let mut block_key: Option<String> = None;
+    let mut block_lines: Vec<String> = Vec::new();
+    let flush_block = |out: &mut BTreeMap<String, String>,
+                       block_key: &mut Option<String>,
+                       block_lines: &mut Vec<String>| {
+        if let Some(k) = block_key.take() {
+            let joined = block_lines.join(" ").trim().to_string();
+            out.insert(k, joined);
+            block_lines.clear();
+        }
+    };
     for line in fm_block.lines() {
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
         let trimmed = line.trim();
+        if block_key.is_some() {
+            if is_indented || trimmed.is_empty() {
+                if !trimmed.is_empty() {
+                    block_lines.push(trimmed.to_string());
+                }
+                continue;
+            }
+            flush_block(&mut out, &mut block_key, &mut block_lines);
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
-            if !key.is_empty() {
+            let raw_val = v.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if matches!(raw_val, ">" | "|-" | ">-" | "|") {
+                block_key = Some(key.to_string());
+                block_lines.clear();
+            } else {
+                let val = raw_val.trim_matches('"').trim_matches('\'');
                 out.insert(key.to_string(), val.to_string());
             }
         }
     }
+    flush_block(&mut out, &mut block_key, &mut block_lines);
     out
 }
 
@@ -1208,23 +1237,24 @@ impl EventStore {
         let mut found_files = Vec::new();
         collect_skill_files_recursive(source_skill_dir, source_skill_dir, &mut found_files)?;
 
-        fs::create_dir_all(canonical_skills_root)?;
-        #[cfg(unix)]
-        {
-            let mut p = fs::metadata(canonical_skills_root)?.permissions();
-            p.set_mode(0o700);
-            let _ = fs::set_permissions(canonical_skills_root, p);
+        if !canonical_skills_root.exists() {
+            fs::create_dir_all(canonical_skills_root)?;
+            #[cfg(unix)]
+            {
+                let mut p = fs::metadata(canonical_skills_root)?.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(canonical_skills_root, p);
+            }
         }
         let dst_skill_dir =
             verify_safe_relative_subpath(canonical_skills_root, Path::new(&safe_dir_name))?;
-        fs::create_dir_all(&dst_skill_dir)?;
 
         let mut secret_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut file_entries = Vec::with_capacity(found_files.len());
+        let mut prepared_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(found_files.len());
         let mut manifest_buf = Vec::new();
 
         for (rel_posix, src_f) in found_files {
-            let dst_f = verify_safe_relative_subpath(&dst_skill_dir, Path::new(&rel_posix))?;
             let raw_bytes = fs::read(&src_f)?;
             let final_bytes = if rel_posix.ends_with(".md") {
                 let txt = String::from_utf8_lossy(&raw_bytes);
@@ -1236,22 +1266,65 @@ impl EventStore {
             } else {
                 raw_bytes
             };
-            atomic_write_private(&dst_f, &final_bytes)?;
             let f_sha = sha256_hex(&final_bytes);
             manifest_buf.extend_from_slice(rel_posix.as_bytes());
             manifest_buf.push(b':');
             manifest_buf.extend_from_slice(f_sha.as_bytes());
             manifest_buf.push(b'\n');
             file_entries.push(SkillFileEntry {
-                rel_path: rel_posix,
+                rel_path: rel_posix.clone(),
                 sha256: f_sha,
                 size_bytes: final_bytes.len() as u64,
             });
+            prepared_files.push((rel_posix, final_bytes));
         }
 
         let manifest_sha256 = sha256_hex(&manifest_buf);
         let desc = fm.get("description").cloned().unwrap_or_default();
         let canonical_dir_str = dst_skill_dir.to_string_lossy().into_owned();
+
+        // Fast-path: if an identical skill manifest & description are already persisted in
+        // canonical storage and SQLite, skip redundant disk fsync writes & SQLite churn!
+        let existing_match: Option<(String, String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT manifest_sha256, canonical_dir, description, source_harness, updated_at_ms
+                 FROM skills_registry
+                 WHERE skill_name = ?1 AND scope = ?2 AND project_id = ?3",
+                params![safe_dir_name, scope, project_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((ex_sha, ex_dir, ex_desc, ex_harness, ex_updated)) = existing_match {
+            if ex_sha == manifest_sha256
+                && ex_dir == canonical_dir_str
+                && ex_desc == desc
+                && dst_skill_dir.join("SKILL.md").is_file()
+            {
+                return Ok((
+                    SkillRegistryEntry {
+                        skill_name: safe_dir_name,
+                        scope: scope.into(),
+                        project_id: project_id.into(),
+                        source_harness: ex_harness,
+                        canonical_dir: canonical_dir_str,
+                        description: desc,
+                        manifest_sha256,
+                        files: file_entries,
+                        frontmatter: fm,
+                        updated_at_ms: ex_updated,
+                    },
+                    secret_counts,
+                ));
+            }
+        }
+
+        fs::create_dir_all(&dst_skill_dir)?;
+        for (rel_posix, final_bytes) in prepared_files {
+            let dst_f = verify_safe_relative_subpath(&dst_skill_dir, Path::new(&rel_posix))?;
+            atomic_write_private(&dst_f, &final_bytes)?;
+        }
+
         let files_json = serde_json::to_string(&file_entries).unwrap();
         let fm_json = serde_json::to_string(&fm).unwrap();
 
@@ -2760,7 +2833,27 @@ impl EventStore {
             }
         }
         skill_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.4.cmp(&b.4)));
+        // Deduplicate by (scope, project_id, skill_name) keeping the newest mtime winner so
+        // identical copies mirrored across 6+ harnesses are registered once instead of 6x!
+        type SkillWinner<'a> = (&'a str, &'a str, &'a str, PathBuf);
+        let mut winning_skills: BTreeMap<(String, String, String), SkillWinner<'_>> =
+            BTreeMap::new();
         for (_, harness, scope, pid, child) in skill_candidates {
+            if let Some(name) = child.file_name().and_then(|n| n.to_str()) {
+                if child.join("SKILL.md").is_file() {
+                    winning_skills.insert(
+                        (scope.to_string(), pid.to_string(), name.to_string()),
+                        (harness, scope, pid, child),
+                    );
+                } else {
+                    // Preserve diagnostics for invalid/missing-SKILL.md candidates once
+                    winning_skills
+                        .entry((scope.to_string(), pid.to_string(), name.to_string()))
+                        .or_insert((harness, scope, pid, child));
+                }
+            }
+        }
+        for (_, (harness, scope, pid, child)) in winning_skills {
             match self.register_skill_directory(
                 &child,
                 canonical_skills_root,
