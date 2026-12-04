@@ -1,4 +1,4 @@
-"""PyInstaller top-level entrypoint for standalone Windows GUI `NexusMemory.exe`.
+"""PyInstaller top-level entrypoint for standalone Windows GUI `NexusMemorySystem.exe`.
 
 Uses absolute package imports so `nexus_memory` relative imports work cleanly inside frozen bundles.
 """

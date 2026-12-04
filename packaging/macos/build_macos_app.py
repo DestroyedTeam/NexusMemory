@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Build a native, self-contained macOS `Nexus Memory.app` bundle + optional `.dmg` installer.
+"""Build a native, self-contained macOS `Nexus Memory System.app` bundle + optional `.dmg` installer.
 
 Bundles:
-- `Contents/MacOS/nexus-memory-app`: Compiled native Swift AppKit + `NSStatusBar` Menu Bar Tray + `WKWebView`
+- `Contents/MacOS/nexus-memory-system-app`: Compiled native Swift AppKit + `NSStatusBar` Menu Bar Tray + `WKWebView`
   macOS binary (dark unified full-size titlebar, native `NSOpenPanel` picker, native `⌘Q/⌘W/⌘M` menus,
-  live management of embedded `nexusd` + hardened `127.0.0.1` Rust Control Center, switchable to v0.0.1
-  offline migration console, plus `--self-test`, `--nexus ...`, and `--cli ...` zero-GUI passthrough).
-- `Contents/Resources/bin/{nexus,nexusd,nexus-hook,nexus-acp-proxy,nexus-mcp-broker}`:
-  Native Rust `nexus-core v1.0.0` release binaries.
+  live management of embedded `nexus-memory-systemd` (`nmsd`) + hardened `127.0.0.1` Rust Control Center,
+  switchable to offline migration console, plus `--self-test`, `--nms ...`, `--nexus-memory-system ...`,
+  and `--cli ...` zero-GUI passthrough).
+- `Contents/Resources/bin/{nexus-memory-system,nms,nexus-memory-systemd,nmsd,nms-hook,nms-acp-proxy,nms-mcp-broker}`:
+  Native Rust `nexus-memory-system-core` release binaries.
 - `Contents/Resources/sdk/`: Declarative Adapter SDK JSON Schema & reference manifest.
 - `Contents/Resources/AppIcon.icns`: High-res Obsidian Neural macOS app icon (generated via `iconutil`).
-- `Contents/Resources/app/nexus_memory/`: Self-contained pure-stdlib Python `v0.0.1` offline migration engine.
-- `Contents/Resources/backend_entry.py`: Self-test, CLI, and Python `v0.0.1` desktop backend entrypoint.
-- Signs embedded Rust binaries and `.app` with Developer ID (`--sign-identity` / `NEXUS_MACOS_SIGN_IDENTITY`)
+- `Contents/Resources/app/nexus_memory/`: Self-contained pure-stdlib Python fallback migration engine.
+- `Contents/Resources/backend_entry.py`: Self-test, CLI, and Python desktop backend entrypoint.
+- Signs embedded Rust binaries and `.app` with Developer ID (`--sign-identity` / `NMS_MACOS_SIGN_IDENTITY`)
   or clean ad-hoc `codesign --force --deep --sign -` for local macOS execution.
-- Optional `--dmg` creates a mountable `Nexus-Memory-macOS-<arch>.dmg` with `/Applications` link + SHA-256.
+- Optional `--dmg` creates a mountable `Nexus-Memory-System-macOS-<arch>.dmg` with `/Applications` link + SHA-256.
 """
 
 from __future__ import annotations
@@ -35,11 +36,13 @@ import zlib
 from pathlib import Path
 
 RUST_BINARIES = (
-    "nexus",
-    "nexusd",
-    "nexus-hook",
-    "nexus-acp-proxy",
-    "nexus-mcp-broker",
+    "nexus-memory-system",
+    "nms",
+    "nexus-memory-systemd",
+    "nmsd",
+    "nms-hook",
+    "nms-acp-proxy",
+    "nms-mcp-broker",
 )
 
 SWIFT_HOST_SRC = r"""
@@ -131,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         appMenu.addItem(NSMenuItem(title: "Open Live Control Center", action: #selector(openLiveControlCenter), keyEquivalent: "1"))
         appMenu.addItem(NSMenuItem(title: "Open Offline Migration Console (v0.0.1)", action: #selector(openOfflineMigrationConsole), keyEquivalent: "2"))
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(NSMenuItem(title: "Quit Nexus Memory", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Quit Nexus Memory System", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -155,8 +158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func setupStatusBarMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "NM"
-        item.button?.toolTip = "Nexus Memory v2 Live Substrate"
+        item.button?.title = "NMS"
+        item.button?.toolTip = "Nexus Memory System — Live Substrate"
         let menu = NSMenu()
         let statusEntry = NSMenuItem(title: "Daemon: Starting…", action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
@@ -164,20 +167,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         self.daemonStatusItem = statusEntry
         menu.addItem(NSMenuItem.separator())
 
-        let openLive = NSMenuItem(title: "Open Live Control Center (Rust v2)", action: #selector(openLiveControlCenter), keyEquivalent: "")
+        let openLive = NSMenuItem(title: "Open Live Control Center", action: #selector(openLiveControlCenter), keyEquivalent: "")
         openLive.target = self
         menu.addItem(openLive)
 
-        let openMig = NSMenuItem(title: "Open Offline Migration Console (v0.0.1)", action: #selector(openOfflineMigrationConsole), keyEquivalent: "")
+        let openMig = NSMenuItem(title: "Open Offline Migration Console", action: #selector(openOfflineMigrationConsole), keyEquivalent: "")
         openMig.target = self
         menu.addItem(openMig)
 
-        let restartDaemon = NSMenuItem(title: "Restart nexusd Daemon", action: #selector(restartEmbeddedDaemon), keyEquivalent: "")
+        let restartDaemon = NSMenuItem(title: "Restart nmsd Daemon", action: #selector(restartEmbeddedDaemon), keyEquivalent: "")
         restartDaemon.target = self
         menu.addItem(restartDaemon)
 
         menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: "Quit Nexus Memory", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit Nexus Memory System", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
         item.menu = menu
         self.statusItem = item
@@ -185,12 +188,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func updateDaemonBadge() {
         let running = daemonProcess?.isRunning == true
-        daemonStatusItem?.title = running ? "Daemon: Running (nexusd)" : "Daemon: Stopped"
-        statusItem?.button?.title = running ? "NM●" : "NM○"
+        daemonStatusItem?.title = running ? "Daemon: Running (nmsd)" : "Daemon: Stopped"
+        statusItem?.button?.title = running ? "NMS●" : "NMS○"
     }
 
     private func startEmbeddedRustDaemonIfAvailable() {
-        guard let nexusdBin = embeddedRustBin("nexusd") else {
+        guard let nmsdBin = embeddedRustBin("nexus-memory-systemd") else {
             updateDaemonBadge()
             return
         }
@@ -199,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: nexusdBin)
+        proc.executableURL = URL(fileURLWithPath: nmsdBin)
         proc.arguments = ["--watch-interval-ms", "1000", "--eager-sync"]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -241,14 +244,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     @discardableResult
     private func startLiveRustDashboard() -> Bool {
         if let url = liveDashboardURL, dashboardProcess?.isRunning == true {
-            showWindow(url: url, title: "Nexus Memory — Live Control Center")
+            showWindow(url: url, title: "Nexus Memory System — Live Control Center")
             return true
         }
-        guard let nexusBin = embeddedRustBin("nexus") else { return false }
+        guard let nmsBin = embeddedRustBin("nexus-memory-system") else { return false }
         let port = freeLoopbackPort()
         let token = randomTokenHex()
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: nexusBin)
+        proc.executableURL = URL(fileURLWithPath: nmsBin)
         proc.arguments = ["dashboard", "--port", "\(port)", "--token", token]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -265,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         guard let url = URL(string: "http://127.0.0.1:\(port)/?token=\(token)") else { return false }
         self.liveDashboardURL = url
-        showWindow(url: url, title: "Nexus Memory — Live Control Center")
+        showWindow(url: url, title: "Nexus Memory System — Live Control Center")
         return true
     }
 
@@ -403,22 +406,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func showFatalAlert(_ msg: String) {
         let alert = NSAlert()
-        alert.messageText = "Nexus Memory"
+        alert.messageText = "Nexus Memory System"
         alert.informativeText = msg
         alert.alertStyle = .critical
         alert.runModal()
     }
 }
 
-// Fast zero-GUI passthrough for `--nexus`, `--self-test`, `--cli`, or flag arguments
+// Fast zero-GUI passthrough for `--nms`, `--nexus-memory-system`, `--self-test`, `--cli`, or flag arguments
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 if let first = cliArgs.first {
     let resPath = Bundle.main.resourcePath ?? ((CommandLine.arguments[0] as NSString).deletingLastPathComponent + "/../Resources")
-    if first == "--nexus" {
-        let nexusBin = (resPath as NSString).appendingPathComponent("bin/nexus")
-        if FileManager.default.isExecutableFile(atPath: nexusBin) {
+    if first == "--nms" || first == "--nexus-memory-system" {
+        let nmsBin = (resPath as NSString).appendingPathComponent("bin/nexus-memory-system")
+        if FileManager.default.isExecutableFile(atPath: nmsBin) {
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: nexusBin)
+            p.executableURL = URL(fileURLWithPath: nmsBin)
             p.arguments = Array(cliArgs.dropFirst())
             p.standardInput = FileHandle.standardInput
             p.standardOutput = FileHandle.standardOutput
@@ -427,7 +430,7 @@ if let first = cliArgs.first {
             p.waitUntilExit()
             exit(p.terminationStatus)
         } else {
-            fputs("embedded Rust nexus binary not found in bundle\n", stderr)
+            fputs("embedded Rust nexus-memory-system binary not found in bundle\n", stderr)
             exit(1)
         }
     }
@@ -477,7 +480,15 @@ from nexus_memory.desktop_ui import launch_desktop
 
 
 def _probe_rust_binaries() -> dict[str, object]:
-    names = ("nexus", "nexusd", "nexus-hook", "nexus-acp-proxy", "nexus-mcp-broker")
+    names = (
+        "nexus-memory-system",
+        "nms",
+        "nexus-memory-systemd",
+        "nmsd",
+        "nms-hook",
+        "nms-acp-proxy",
+        "nms-mcp-broker",
+    )
     versions: dict[str, str] = {}
     all_ok = True
     for name in names:
@@ -516,10 +527,10 @@ def main() -> int:
     if args and args[0] == "--self-test":
         rust_info = _probe_rust_binaries()
         print(json.dumps({
-            "app": "Nexus Memory.app",
+            "app": "Nexus Memory System.app",
             "version": _bundle_version(),
             "python_engine_version": __version__,
-            "ui_engine": "Native Swift AppKit + NSStatusBar Menu Bar + WKWebView (Live Rust v2 + Offline v0.0.1)",
+            "ui_engine": "Native Swift AppKit + NSStatusBar Menu Bar + WKWebView (Nexus Memory System Live Control Center)",
             "bundled_package_dir": str(APP_DIR),
             "rust_core": rust_info,
             "sdk_schema_bundled": (RES_DIR / "sdk" / "nexus.adapter.v1.schema.json").is_file(),
@@ -650,11 +661,13 @@ def _generate_icns(dst_icns: Path) -> bool:
 def _resolve_rust_bin_dir(repo_root: Path, explicit: Path | None, skip_rust: bool) -> Path | None:
     if skip_rust:
         return None
-    cand = explicit or (repo_root / "crates" / "nexus-core" / "target" / "release")
+    cand = explicit or (
+        repo_root / "crates" / "nexus-memory-system-core" / "target" / "release"
+    )
     if cand.is_dir() and all((cand / b).is_file() for b in RUST_BINARIES):
         return cand
     cargo = shutil.which("cargo")
-    manifest = repo_root / "crates" / "nexus-core" / "Cargo.toml"
+    manifest = repo_root / "crates" / "nexus-memory-system-core" / "Cargo.toml"
     if cargo and manifest.is_file():
         subprocess.run(
             [cargo, "build", "--offline", "--release", "--manifest-path", str(manifest)],
@@ -666,7 +679,7 @@ def _resolve_rust_bin_dir(repo_root: Path, explicit: Path | None, skip_rust: boo
 
 
 def _read_rust_version(repo_root: Path) -> str:
-    cargo_toml = repo_root / "crates" / "nexus-core" / "Cargo.toml"
+    cargo_toml = repo_root / "crates" / "nexus-memory-system-core" / "Cargo.toml"
     if cargo_toml.is_file():
         for line in cargo_toml.read_text(encoding="utf-8").splitlines():
             s = line.strip()
@@ -684,7 +697,7 @@ def build_macos_app(
     rust_bin_dir: Path | None = None,
     skip_rust: bool = False,
 ) -> Path:
-    app_path = out_dir / "Nexus Memory.app"
+    app_path = out_dir / "Nexus Memory System.app"
     if app_path.exists():
         shutil.rmtree(app_path)
 
@@ -729,10 +742,10 @@ def build_macos_app(
     has_icon = _generate_icns(res_dir / "AppIcon.icns")
 
     # 6. Compile native Swift AppKit + NSStatusBar + WKWebView binary
-    bin_path = macos_dir / "nexus-memory-app"
+    bin_path = macos_dir / "nexus-memory-system-app"
     swiftc = shutil.which("swiftc")
     if sys.platform == "darwin" and swiftc:
-        with tempfile.TemporaryDirectory(prefix="nexus_swift_") as td:
+        with tempfile.TemporaryDirectory(prefix="nms_swift_") as td:
             src_file = Path(td) / "main.swift"
             src_file.write_text(SWIFT_HOST_SRC.replace("__PYTHON_BIN__", sys.executable), encoding="utf-8")
             subprocess.run(
@@ -748,13 +761,13 @@ def build_macos_app(
 
     # 7. Write Info.plist
     plist_data = {
-        "CFBundleName": "Nexus Memory",
-        "CFBundleDisplayName": "Nexus Memory",
-        "CFBundleIdentifier": "io.nexusmemory.desktop",
+        "CFBundleName": "Nexus Memory System",
+        "CFBundleDisplayName": "Nexus Memory System",
+        "CFBundleIdentifier": "io.nexusmemory.system.desktop",
         "CFBundleVersion": app_version,
         "CFBundleShortVersionString": app_version,
         "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "nexus-memory-app",
+        "CFBundleExecutable": "nexus-memory-system-app",
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
@@ -764,7 +777,11 @@ def build_macos_app(
         plistlib.dump(plist_data, pf)
 
     # 8. Sign embedded binaries & .app bundle (Developer ID hardened runtime if provided, else ad-hoc)
-    identity = sign_identity or os.environ.get("NEXUS_MACOS_SIGN_IDENTITY", "").strip()
+    identity = (
+        sign_identity
+        or os.environ.get("NMS_MACOS_SIGN_IDENTITY", "").strip()
+        or os.environ.get("NEXUS_MACOS_SIGN_IDENTITY", "").strip()
+    )
     if (adhoc_sign or identity) and sys.platform == "darwin" and shutil.which("codesign"):
         sign_id = identity if identity else "-"
         extra = ["--options", "runtime", "--timestamp"] if identity else []
@@ -786,27 +803,27 @@ def build_macos_app(
 
 
 def build_macos_dmg(app_path: Path, out_dir: Path, *, sign_identity: str | None = None) -> Path:
-    """Create a compressed, mountable macOS `.dmg` installer image containing `Nexus Memory.app` + `/Applications`."""
+    """Create a compressed, mountable macOS `.dmg` installer image containing `Nexus Memory System.app` + `/Applications`."""
     if not shutil.which("hdiutil"):
         raise RuntimeError("hdiutil is required on macOS to build .dmg images")
     arch = platform.machine().lower()
-    dmg_name = f"Nexus-Memory-macOS-{arch}.dmg"
+    dmg_name = f"Nexus-Memory-System-macOS-{arch}.dmg"
     dmg_path = out_dir / dmg_name
     if dmg_path.exists():
         dmg_path.unlink()
 
-    with tempfile.TemporaryDirectory(prefix="nexus_dmg_") as td:
+    with tempfile.TemporaryDirectory(prefix="nms_dmg_") as td:
         stage = Path(td) / "stage"
         stage.mkdir()
         shutil.copytree(app_path, stage / app_path.name, symlinks=True)
         os.symlink("/Applications", stage / "Applications")
         (stage / "INSTALL.txt").write_text(
-            "Nexus Memory v2 (Rust Live Engine + v0.0.1 Offline Migration Console)\n"
-            "=====================================================================\n"
-            "1. Drag 'Nexus Memory.app' into 'Applications'.\n"
-            "2. Launch Nexus Memory from Applications (runs in Menu Bar + Live Control Center).\n"
-            "3. Zero-downtime onboard: Nexus Memory.app/Contents/MacOS/nexus-memory-app --nexus onboard --home \"$HOME\"\n"
-            "4. Lossless detach (never deletes user history): --nexus detach --restore-configs\n",
+            "Nexus Memory System (Rust Live Engine + Offline Migration Fallback)\n"
+            "====================================================================\n"
+            "1. Drag 'Nexus Memory System.app' into 'Applications'.\n"
+            "2. Launch Nexus Memory System from Applications (runs in Menu Bar + Live Control Center).\n"
+            "3. Zero-downtime onboard: Nexus Memory System.app/Contents/MacOS/nexus-memory-system-app --nms onboard --home \"$HOME\"\n"
+            "4. Lossless detach (never deletes user history): --nms detach --restore-configs\n",
             encoding="utf-8",
         )
         subprocess.run(
@@ -814,7 +831,7 @@ def build_macos_dmg(app_path: Path, out_dir: Path, *, sign_identity: str | None 
                 "hdiutil",
                 "create",
                 "-volname",
-                "Nexus Memory",
+                "Nexus Memory System",
                 "-srcfolder",
                 str(stage),
                 "-ov",
@@ -826,7 +843,11 @@ def build_macos_dmg(app_path: Path, out_dir: Path, *, sign_identity: str | None 
             capture_output=True,
         )
 
-    identity = sign_identity or os.environ.get("NEXUS_MACOS_SIGN_IDENTITY", "").strip()
+    identity = (
+        sign_identity
+        or os.environ.get("NMS_MACOS_SIGN_IDENTITY", "").strip()
+        or os.environ.get("NEXUS_MACOS_SIGN_IDENTITY", "").strip()
+    )
     if identity and shutil.which("codesign"):
         subprocess.run(
             ["codesign", "--force", "--sign", identity, "--timestamp", str(dmg_path)],
@@ -840,7 +861,9 @@ def build_macos_dmg(app_path: Path, out_dir: Path, *, sign_identity: str | None 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build native macOS Nexus Memory.app bundle + optional .dmg")
+    parser = argparse.ArgumentParser(
+        description="Build native macOS Nexus Memory System.app bundle + optional .dmg"
+    )
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[2] / "dist")
     parser.add_argument("--rust-bin-dir", type=Path, default=None)
     parser.add_argument("--skip-rust", action="store_true")

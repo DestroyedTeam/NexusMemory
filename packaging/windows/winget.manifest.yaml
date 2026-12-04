@@ -1,23 +1,25 @@
-# Winget manifest template for Nexus Memory v2 (populate InstallerSha256 from SHA256SUMS.txt on tag release)
-PackageIdentifier: DestroyedTeam.NexusMemory
+# Winget manifest template for Nexus Memory System (populate InstallerSha256 from SHA256SUMS.txt on tag release)
+PackageIdentifier: DestroyedTeam.NexusMemorySystem
 PackageVersion: 1.3.1
 PackageLocale: en-US
 Publisher: DestroyedTeam
 PublisherUrl: https://github.com/DestroyedTeam/NexusMemory
-PackageName: Nexus Memory
+PackageName: Nexus Memory System
 License: MIT
-ShortDescription: Local-first zero-AI live sync & deterministic migration engine across 25 AI coding Harnesses
+ShortDescription: Local-first zero-AI live sync & lock coordinator engine across 25 AI coding Harnesses
 ManifestType: singleton
 ManifestVersion: 1.6.0
 Installers:
   - Architecture: x64
     InstallerType: wix
-    InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v1.3.1/NexusMemory-Windows-x64.msi
+    InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v1.3.1/NexusMemorySystem-Windows-x64.msi
     InstallerSha256: REPLACE_WITH_RELEASE_MSI_SHA256
     Scope: user
     Commands:
-      - nexus
-      - nexusd
-      - nexus-hook
-      - nexus-acp-proxy
-      - nexus-mcp-broker
+      - nexus-memory-system
+      - nms
+      - nexus-memory-systemd
+      - nmsd
+      - nms-hook
+      - nms-acp-proxy
+      - nms-mcp-broker

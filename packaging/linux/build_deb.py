@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build a Debian/Ubuntu `.deb` package for Nexus Memory (Rust v2 Live Engine + Python v0.0.1 fallback).
+"""Build a Debian/Ubuntu `.deb` package for Nexus Memory System (Rust Live Engine + Python fallback).
 
 Works on Debian 12/13, Ubuntu 22.04/24.04+, Linux Mint, etc. across `amd64`, `arm64`, or universal `all`.
-When compiled Rust release binaries are present (or passed via `--rust-bin-dir`), bundles all 5 Rust
-binaries into `/usr/bin/`, installs a `systemd --user` `nexusd.service` unit, and embeds the open
-Adapter SDK schema. Uninstall/prerm NEVER deletes user conversation history or `~/.nexus-memory`.
+When compiled Rust release binaries are present (or passed via `--rust-bin-dir`), bundles all 7 Rust
+binaries into `/usr/bin/`, installs a `systemd --user` `nexus-memory-systemd.service` unit, and embeds the open
+Adapter SDK schema. Uninstall/prerm NEVER deletes user conversation history or `~/.nexus-memory-system`.
 Uses `dpkg-deb --root-owner-group` when available on Linux, or writes an exact Debian `ar` archive
 (`debian-binary` + `control.tar.gz` + `data.tar.gz`) in pure Python stdlib so it builds cleanly on macOS too.
 """
@@ -25,11 +25,13 @@ import time
 from pathlib import Path
 
 RUST_BINARIES = (
-    "nexus",
-    "nexusd",
-    "nexus-hook",
-    "nexus-acp-proxy",
-    "nexus-mcp-broker",
+    "nexus-memory-system",
+    "nms",
+    "nexus-memory-systemd",
+    "nmsd",
+    "nms-hook",
+    "nms-acp-proxy",
+    "nms-mcp-broker",
 )
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
@@ -57,11 +59,11 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" v
 
 DESKTOP_ENTRY = """[Desktop Entry]
 Type=Application
-Name=Nexus Memory
-GenericName=AI Harness Live Memory & Migration Console
-Comment=Local-first, zero-AI live sync & deterministic migration across 25 AI agent Harnesses
-Exec=/usr/bin/nexus-memory-desktop
-Icon=nexus-memory
+Name=Nexus Memory System
+GenericName=AI Harness Live Memory & Sync Console
+Comment=Local-first, zero-AI live sync & lock coordinator across 25 AI agent Harnesses
+Exec=/usr/bin/nexus-memory-system-desktop
+Icon=nexus-memory-system
 Terminal=false
 Categories=Development;Utility;
 Keywords=AI;Agent;Migration;Sync;Codex;Claude;Antigravity;T3Code;Cursor;Windsurf;
@@ -69,12 +71,12 @@ StartupNotify=true
 """
 
 SYSTEMD_USER_UNIT = """[Unit]
-Description=Nexus Memory v2 Local Live Sync & Lock Coordinator Daemon
+Description=Nexus Memory System Local Live Sync & Lock Coordinator Daemon
 After=default.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/nexusd
+ExecStart=/usr/bin/nexus-memory-systemd
 Restart=on-failure
 RestartSec=2
 
@@ -84,21 +86,14 @@ WantedBy=default.target
 
 PRERM_SCRIPT = """#!/bin/sh
 set -e
-# Non-destructive removal: NEVER deletes ~/.nexus-memory or any user Harness conversation history!
+# Non-destructive removal: NEVER deletes ~/.nexus-memory-system or any user Harness conversation history!
 exit 0
-"""
-
-CLI_WRAPPER = """#!/usr/bin/env sh
-set -eu
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="/usr/lib/nexus-memory${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m nexus_memory "$@"
 """
 
 DESKTOP_WRAPPER = """#!/usr/bin/env sh
 set -eu
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="/usr/lib/nexus-memory${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="/usr/lib/nexus-memory-system${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 -m nexus_memory.desktop_ui "$@"
 """
 
@@ -153,7 +148,7 @@ def _detect_deb_arch() -> str:
 
 
 def _read_rust_version(repo_root: Path) -> str | None:
-    cargo_toml = repo_root / "crates" / "nexus-core" / "Cargo.toml"
+    cargo_toml = repo_root / "crates" / "nexus-memory-system-core" / "Cargo.toml"
     if cargo_toml.is_file():
         for line in cargo_toml.read_text(encoding="utf-8").splitlines():
             s = line.strip()
@@ -175,7 +170,9 @@ def build_deb(
 
     resolved_rust: Path | None = None
     if include_rust:
-        cand = rust_bin_dir or (repo_root / "crates" / "nexus-core" / "target" / "release")
+        cand = rust_bin_dir or (
+            repo_root / "crates" / "nexus-memory-system-core" / "target" / "release"
+        )
         # Only embed ELF Linux binaries on Linux or when explicitly requested via `--rust-bin-dir`
         if cand.is_dir() and all((cand / b).is_file() for b in RUST_BINARIES):
             if rust_bin_dir is not None or sys.platform.startswith("linux"):
@@ -185,18 +182,18 @@ def build_deb(
     arch = arch_override or (_detect_deb_arch() if resolved_rust else "all")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    deb_path = out_dir / f"nexus-memory_{version}_{arch}.deb"
+    deb_path = out_dir / f"nexus-memory-system_{version}_{arch}.deb"
 
-    with tempfile.TemporaryDirectory(prefix="nexus_deb_") as td:
+    with tempfile.TemporaryDirectory(prefix="nms_deb_") as td:
         stage = Path(td) / "pkg"
         debian_dir = stage / "DEBIAN"
-        lib_dir = stage / "usr" / "lib" / "nexus-memory" / "nexus_memory"
+        lib_dir = stage / "usr" / "lib" / "nexus-memory-system" / "nexus_memory"
         bin_dir = stage / "usr" / "bin"
         systemd_dir = stage / "usr" / "lib" / "systemd" / "user"
-        sdk_dir = stage / "usr" / "share" / "nexus-memory" / "sdk"
+        sdk_dir = stage / "usr" / "share" / "nexus-memory-system" / "sdk"
         apps_dir = stage / "usr" / "share" / "applications"
         icons_dir = stage / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
-        doc_dir = stage / "usr" / "share" / "doc" / "nexus-memory"
+        doc_dir = stage / "usr" / "share" / "doc" / "nexus-memory-system"
 
         for d in (debian_dir, bin_dir, systemd_dir, sdk_dir, apps_dir, icons_dir, doc_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -207,11 +204,7 @@ def build_deb(
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
 
-        cli_bin = bin_dir / "nexus-memory"
-        cli_bin.write_text(CLI_WRAPPER, encoding="utf-8")
-        cli_bin.chmod(0o755)
-
-        gui_bin = bin_dir / "nexus-memory-desktop"
+        gui_bin = bin_dir / "nexus-memory-system-desktop"
         gui_bin.write_text(DESKTOP_WRAPPER, encoding="utf-8")
         gui_bin.chmod(0o755)
 
@@ -220,7 +213,9 @@ def build_deb(
                 dst = bin_dir / bname
                 shutil.copy2(resolved_rust / bname, dst)
                 dst.chmod(0o755)
-            (systemd_dir / "nexusd.service").write_text(SYSTEMD_USER_UNIT, encoding="utf-8")
+            (systemd_dir / "nexus-memory-systemd.service").write_text(
+                SYSTEMD_USER_UNIT, encoding="utf-8"
+            )
 
         schema_src = repo_root / "schemas" / "nexus.adapter.v1.schema.json"
         if schema_src.is_file():
@@ -229,8 +224,8 @@ def build_deb(
         if examples_src.is_dir():
             shutil.copytree(examples_src, sdk_dir / "examples")
 
-        (apps_dir / "nexus-memory.desktop").write_text(DESKTOP_ENTRY, encoding="utf-8")
-        (icons_dir / "nexus-memory.svg").write_text(ICON_SVG, encoding="utf-8")
+        (apps_dir / "nexus-memory-system.desktop").write_text(DESKTOP_ENTRY, encoding="utf-8")
+        (icons_dir / "nexus-memory-system.svg").write_text(ICON_SVG, encoding="utf-8")
         if (repo_root / "README.md").is_file():
             shutil.copy2(repo_root / "README.md", doc_dir / "README.md")
 
@@ -242,7 +237,7 @@ def build_deb(
         installed_kb = max(1, (total_bytes + 1023) // 1024)
 
         control = (
-            f"Package: nexus-memory\n"
+            f"Package: nexus-memory-system\n"
             f"Version: {version}\n"
             f"Section: devel\n"
             f"Priority: optional\n"
