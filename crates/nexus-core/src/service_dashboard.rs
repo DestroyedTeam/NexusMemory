@@ -702,6 +702,61 @@ fn handle_dashboard_route(
                 Err(e) => error_json_response(e),
             }
         }
+        ("POST", "/api/gc/cross-harness") => {
+            let parsed: Value = serde_json::from_slice(req_body).unwrap_or_else(|_| json!({}));
+            let mut policy = if let Some(p_val) = parsed.get("policy") {
+                serde_json::from_value::<crate::cross_harness_gc::CrossHarnessGcPolicy>(
+                    p_val.clone(),
+                )
+                .unwrap_or_default()
+            } else {
+                serde_json::from_value::<crate::cross_harness_gc::CrossHarnessGcPolicy>(
+                    parsed.clone(),
+                )
+                .unwrap_or_default()
+            };
+            // Default to safe preview (`dry_run = true`) unless explicitly set to `false` in POST body
+            if parsed.get("dry_run").is_none()
+                && parsed
+                    .get("policy")
+                    .and_then(|p| p.get("dry_run"))
+                    .is_none()
+            {
+                policy.dry_run = true;
+            }
+            let home_root = parsed
+                .get("home_root")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    store
+                        .list_session_watch_meshes()
+                        .ok()
+                        .and_then(|ms| ms.into_iter().next())
+                        .map(|m| std::path::PathBuf::from(m.home_root))
+                })
+                .unwrap_or_else(|| {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                });
+            match crate::cross_harness_gc::run_cross_harness_gc(
+                store,
+                &home_root,
+                &policy,
+                now_epoch_ms(),
+            ) {
+                Ok(report) => json_response("200 OK", &json!({ "report": report })),
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("POST", "/api/converge") => {
+            match crate::convergence::run_authoritative_convergence_pass(store, now_epoch_ms()) {
+                Ok(report) => json_response("200 OK", &json!({ "report": report })),
+                Err(e) => error_json_response(e),
+            }
+        }
         _ => json_response("404 Not Found", &json!({ "error": "Not Found" })),
     }
 }

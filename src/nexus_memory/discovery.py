@@ -311,20 +311,43 @@ def discover_harnesses(
                     import sqlite3
                     con = sqlite3.connect(f"file:{t3_db}?mode=ro", uri=True)
                     try:
-                        for (pjson,) in con.execute(
-                            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id NOT LIKE 'mesh-%'"
+                        scheduled_ephemeral: set[str] = set()
+                        try:
+                            for stid, smode in con.execute(
+                                "SELECT thread_id, COALESCE(session_mode, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                            ):
+                                if not smode or smode == "fresh_session":
+                                    scheduled_ephemeral.add(str(stid))
+                        except sqlite3.Error:
+                            pass
+                        t_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_threads)")}
+                        arch_sel = "archived_at" if "archived_at" in t_cols else "NULL"
+                        for tid_row, arch_col, pjson in con.execute(
+                            f"SELECT thread_id, {arch_sel}, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id NOT LIKE 'mesh-%'"
                         ):
+                            tid_s = str(tid_row or "")
                             try:
                                 parsed_t3 = _json.loads(pjson or "{}")
                                 if not isinstance(parsed_t3, dict):
                                     continue
                                 if parsed_t3.get("source") == "nexus-injected":
                                     continue
+                                if arch_col or parsed_t3.get("archivedAt"):
+                                    continue
                                 lin = parsed_t3.get("lineage") or {}
+                                settled_ov = str(parsed_t3.get("settledOverride") or "").strip()
+                                has_settled_at = bool(str(parsed_t3.get("settledAt") or "").strip())
+                                is_settled = settled_ov == "settled" or (has_settled_at and settled_ov != "active")
                             except Exception:
                                 lin = {}
-                            if isinstance(lin, dict) and lin.get("parentThreadId"):
+                                is_settled = False
+                            is_sub = (isinstance(lin, dict) and bool(lin.get("parentThreadId"))) or tid_s.startswith(
+                                ("thread:subagent:", "thread:delegated-task:", "thread:mcp:")
+                            )
+                            if is_sub:
                                 subagent_count += 1
+                            elif is_settled or tid_s in scheduled_ephemeral:
+                                continue
                             else:
                                 sess_count += 1
                     finally:

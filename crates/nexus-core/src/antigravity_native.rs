@@ -1244,6 +1244,101 @@ pub fn upsert_agyhub_summaries_proto(
     Ok(true)
 }
 
+/// Losslessly remove `conv_id` from Antigravity 2.x's `agyhub_summaries_proto.pb` so Antigravity's
+/// hub daemon never resurrects a deleted/GC'd conversation back into `conversation_summaries.db`.
+pub fn remove_agyhub_summaries_proto_entry(
+    ag_root: &Path,
+    conv_id: &str,
+) -> Result<bool, StoreError> {
+    let pb_path = ag_root.join("agyhub_summaries_proto.pb");
+    if !pb_path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read(&pb_path)?;
+    let Ok(top_fields) = decode_pb_fields(&existing) else {
+        return Ok(false);
+    };
+    let mut out = Vec::with_capacity(existing.len());
+    let mut removed = false;
+    for (field_num, val) in top_fields {
+        if field_num == 1 {
+            if let PbValue::Bytes(entry_bytes) = val {
+                let is_target = decode_pb_fields(&entry_bytes)
+                    .ok()
+                    .and_then(|sub| pb_first_str(&sub, 1))
+                    .map(|id| id == conv_id)
+                    .unwrap_or(false);
+                if is_target {
+                    removed = true;
+                    continue;
+                }
+                encode_field_bytes(1, &entry_bytes, &mut out);
+                continue;
+            }
+        }
+        match val {
+            PbValue::Varint(v) => encode_field_varint(field_num, v, &mut out),
+            PbValue::Bytes(b) => encode_field_bytes(field_num, &b, &mut out),
+            PbValue::Fixed64(v) => {
+                encode_varint(((field_num as u64) << 3) | 1, &mut out);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            PbValue::Fixed32(v) => {
+                encode_varint(((field_num as u64) << 3) | 5, &mut out);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    if removed {
+        atomic_write_private(&pb_path, &out)?;
+    }
+    Ok(removed)
+}
+
+/// Remove `conv_id` from any `~/.gemini/config/projects/*.json` conversation list.
+pub fn remove_antigravity_project_conversation(
+    home_root: &Path,
+    conv_id: &str,
+) -> Result<usize, StoreError> {
+    let projects_dir = home_root.join(".gemini").join("config").join("projects");
+    if !projects_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut touched = 0usize;
+    if let Ok(entries) = fs::read_dir(&projects_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let mut changed = false;
+            if let Some(arr) = doc
+                .get_mut("conversation_ids")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let before = arr.len();
+                arr.retain(|v| v.as_str() != Some(conv_id));
+                if arr.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
+                    let _ = atomic_write_private(&p, pretty.as_bytes());
+                    touched += 1;
+                }
+            }
+        }
+    }
+    Ok(touched)
+}
+
 /// Ensure an Antigravity conversation ID is always a strict UUID (never `mesh-*`).
 pub fn normalize_antigravity_conv_id(raw_id: &str) -> String {
     if is_valid_uuid(raw_id) {
@@ -1305,5 +1400,56 @@ mod tests {
 
         let pure_handoff = "<user_request>\nContext handoff (manual_context):\nProvider context handoff.\n</user_request>";
         assert_eq!(clean_antigravity_user_text(pure_handoff), "");
+    }
+
+    #[test]
+    fn agyhub_summaries_proto_upsert_and_remove_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("agyhub-rm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("agyhub_summaries_proto.pb"), []).unwrap();
+
+        let b1 = encode_raw_summary_blob(
+            "Keep Me",
+            2,
+            1000,
+            2000,
+            1000,
+            0,
+            "id-keep",
+            "file:///repo",
+            &[],
+        );
+        let b2 = encode_raw_summary_blob(
+            "Drop Me",
+            2,
+            1000,
+            2000,
+            1000,
+            0,
+            "id-drop",
+            "file:///repo",
+            &[],
+        );
+        assert!(upsert_agyhub_summaries_proto(&dir, "id-keep", &b1).unwrap());
+        assert!(upsert_agyhub_summaries_proto(&dir, "id-drop", &b2).unwrap());
+        assert!(remove_agyhub_summaries_proto_entry(&dir, "id-drop").unwrap());
+        assert!(!remove_agyhub_summaries_proto_entry(&dir, "id-drop").unwrap());
+
+        let raw = fs::read(dir.join("agyhub_summaries_proto.pb")).unwrap();
+        let fields = decode_pb_fields(&raw).unwrap();
+        let ids: Vec<String> = fields
+            .iter()
+            .filter_map(|(f, v)| {
+                if *f == 1 {
+                    if let PbValue::Bytes(eb) = v {
+                        return decode_pb_fields(eb).ok().and_then(|s| pb_first_str(&s, 1));
+                    }
+                }
+                None
+            })
+            .collect();
+        assert_eq!(ids, vec!["id-keep".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

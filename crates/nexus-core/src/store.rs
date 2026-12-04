@@ -725,15 +725,21 @@ impl EventStore {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
 
+        let next_status = if event.event_type == "session.archived" {
+            "archived"
+        } else {
+            "active"
+        };
         tx.execute(
             "INSERT INTO sessions(
                 session_id, project_id, parent_session_id, root_session_id, relation_kind,
                 title, workspace_cwd, head_sequence, head_hash, status, created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?10)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
              ON CONFLICT(session_id) DO UPDATE SET
                 head_sequence = excluded.head_sequence,
                 head_hash = excluded.head_hash,
+                status = CASE WHEN excluded.status = 'archived' THEN 'archived' ELSE sessions.status END,
                 project_id = COALESCE(excluded.project_id, sessions.project_id),
                 parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                 root_session_id = CASE WHEN sessions.root_session_id = sessions.session_id AND excluded.root_session_id != excluded.session_id THEN excluded.root_session_id ELSE sessions.root_session_id END,
@@ -751,6 +757,7 @@ impl EventStore {
                 cwd_hint,
                 event.sequence as i64,
                 event.event_hash,
+                next_status,
                 ts_ms
             ],
         )?;
@@ -996,6 +1003,131 @@ impl EventStore {
             params![trimmed, now_ms, session_id],
         )?;
         Ok(())
+    }
+
+    pub fn set_session_status(
+        &mut self,
+        session_id: &str,
+        status: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE sessions SET status = ?1, updated_at_ms = MAX(updated_at_ms, ?2) WHERE session_id = ?3",
+            params![status, now_ms, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_coordinator_meta_key(&mut self, meta_key: &str) -> Result<usize, StoreError> {
+        let n = self.conn.execute(
+            "DELETE FROM coordinator_meta WHERE meta_key = ?1",
+            [meta_key],
+        )?;
+        Ok(n)
+    }
+
+    /// Atomically purge a canonical session and all of its dependent metadata/bindings/cursors/FTS rows.
+    pub fn purge_canonical_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let binding_locators: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT harness_id, native_session_id, native_locator
+                 FROM harness_session_bindings WHERE session_id = ?1",
+            )?;
+            let out: Vec<(String, String, String)> = stmt
+                .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(Result::ok)
+                .collect();
+            out
+        };
+        for (hid, nid, loc) in &binding_locators {
+            let raw_loc = loc.split('#').next().unwrap_or(loc);
+            let cursor_key = format!("{hid}::{loc}");
+            let _ = tx.execute(
+                "DELETE FROM watcher_cursors WHERE locator = ?1",
+                [&cursor_key],
+            );
+            let _ = tx.execute(
+                "DELETE FROM sync_echo_guards WHERE native_locator = ?1",
+                [raw_loc],
+            );
+            let _ = tx.execute(
+                "DELETE FROM sync_echo_guards WHERE native_locator = ?1",
+                [loc],
+            );
+            for meta_key in [
+                format!("preserve:ag:{raw_loc}"),
+                format!("preserve:cc:{raw_loc}"),
+                format!("preserve:codex:{nid}"),
+            ] {
+                let _ = tx.execute(
+                    "DELETE FROM coordinator_meta WHERE meta_key = ?1",
+                    [&meta_key],
+                );
+            }
+        }
+        let _ = tx.execute(
+            "DELETE FROM session_events_fts WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_events WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM harness_session_bindings WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM section_memberships WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM deferred_projections WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_lock_waiters WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM session_locks WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM quarantined_conflicts WHERE session_id = ?1",
+            [session_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM warm_process_cursors WHERE session_id = ?1",
+            [session_id],
+        );
+        let removed = tx.execute("DELETE FROM sessions WHERE session_id = ?1", [session_id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Prune canonical `projects` and `section_groups` that have 0 remaining sessions.
+    pub fn prune_orphaned_projects_and_sections(&mut self) -> Result<(usize, usize), StoreError> {
+        let orphan_sections = self.conn.execute(
+            "DELETE FROM section_groups
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM section_memberships m
+                 INNER JOIN sessions s ON s.session_id = m.session_id
+                 WHERE m.section_id = section_groups.section_id
+             )",
+            [],
+        )?;
+        let orphan_projects = self.conn.execute(
+            "DELETE FROM projects
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions s WHERE s.project_id = projects.project_id
+             )",
+            [],
+        )?;
+        Ok((orphan_projects, orphan_sections))
     }
 }
 

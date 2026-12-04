@@ -9,16 +9,18 @@ use crate::adapters::{
     HarnessBinding, IngestReport, ProjectRecord, ProjectionReport, SectionGroupRecord,
     WorkspaceGuardResult,
 };
+use crate::convergence::{run_authoritative_convergence_pass, ConvergenceReport};
 use crate::coordinator::{
     AcquireMode, AcquireOutcome, AcquireRequest, OsProcessProbe, ProcessLivenessProbe,
     QuarantinedConflict, SessionLease, TicketPollOutcome, DEFAULT_LEASE_TTL_MS,
     DEFAULT_WAIT_TIMEOUT_MS,
 };
+use crate::cross_harness_gc::{run_cross_harness_gc, CrossHarnessGcPolicy, CrossHarnessGcReport};
 use crate::file_ops::{
     execute_batch, execute_single_op, record_file_ops_audit_event, wrap_single_outcome,
     BatchFileReport, BatchFileRequest, BatchMode, FileOpRequest,
 };
-use crate::mesh_sync::SessionWatchMesh;
+use crate::mesh_sync::{lookup_t3_excluded_reason_for_native, SessionWatchMesh};
 use crate::resources::{
     McpRegistryEntry, McpSyncReport, PluginRegistryEntry, ResourceScanReport, ResourceWatchRoot,
     RuleRegistryEntry, RuleSyncReport, SkillRegistryEntry, SkillSyncReport,
@@ -236,6 +238,13 @@ pub enum IpcRequest {
         #[serde(default)]
         extra_tmp_dirs: Vec<String>,
     },
+    RunCrossHarnessGc {
+        #[serde(default)]
+        policy: CrossHarnessGcPolicy,
+        #[serde(default)]
+        home_root: Option<String>,
+    },
+    RunConvergence,
     Doctor,
     ListSkills {
         scope: Option<String>,
@@ -436,6 +445,12 @@ pub enum IpcResponse {
     },
     MaintenanceGcCompleted {
         report: MaintenanceGcReport,
+    },
+    CrossHarnessGcCompleted {
+        report: CrossHarnessGcReport,
+    },
+    ConvergenceCompleted {
+        report: ConvergenceReport,
     },
     DoctorSummary {
         report: DoctorReport,
@@ -642,18 +657,44 @@ pub fn dispatch_ipc_request(
             native_session_id,
             path,
             lease_id,
-        } => match store.ingest_jsonl_delta(
-            &session_id,
-            &harness_id,
-            &native_session_id,
-            Path::new(&path),
-            lease_id.as_deref(),
-            now_ms,
-            probe,
-        ) {
-            Ok(report) => (IpcResponse::Ingested { report }, false),
-            Err(e) => (err_resp(e), false),
-        },
+        } => {
+            // Live hook guard: if this native session belongs to a T3 Code settled, archived,
+            // deleted, delegated/subagent/mcp, or scheduled-ephemeral thread, return a clean no-op
+            // so `nexus-hook` exits 0 without binding or projecting temporary T3 sessions!
+            let inferred_home = infer_home_root_for_hook_path(store, Path::new(&path));
+            if let Some(ref hr) = inferred_home {
+                if lookup_t3_excluded_reason_for_native(hr, &harness_id, &native_session_id)
+                    .is_some()
+                {
+                    return (
+                        IpcResponse::Ingested {
+                            report: IngestReport {
+                                session_id,
+                                harness_id,
+                                native_locator: path,
+                                events_appended: 0,
+                                new_byte_offset: 0,
+                                head_sequence: 0,
+                                echo_suppressed: true,
+                            },
+                        },
+                        false,
+                    );
+                }
+            }
+            match store.ingest_jsonl_delta(
+                &session_id,
+                &harness_id,
+                &native_session_id,
+                Path::new(&path),
+                lease_id.as_deref(),
+                now_ms,
+                probe,
+            ) {
+                Ok(report) => (IpcResponse::Ingested { report }, false),
+                Err(e) => (err_resp(e), false),
+            }
+        }
         IpcRequest::ProjectSession {
             session_id,
             target_harness,
@@ -1054,6 +1095,26 @@ pub fn dispatch_ipc_request(
                 Err(e) => (err_resp(e), false),
             }
         }
+        IpcRequest::RunCrossHarnessGc { policy, home_root } => {
+            let resolved_home = home_root
+                .map(PathBuf::from)
+                .or_else(|| {
+                    store
+                        .list_session_watch_meshes()
+                        .ok()
+                        .and_then(|ms| ms.into_iter().next())
+                        .map(|m| PathBuf::from(m.home_root))
+                })
+                .unwrap_or_else(default_user_home);
+            match run_cross_harness_gc(store, &resolved_home, &policy, now_ms) {
+                Ok(report) => (IpcResponse::CrossHarnessGcCompleted { report }, false),
+                Err(e) => (err_resp(e), false),
+            }
+        }
+        IpcRequest::RunConvergence => match run_authoritative_convergence_pass(store, now_ms) {
+            Ok(report) => (IpcResponse::ConvergenceCompleted { report }, false),
+            Err(e) => (err_resp(e), false),
+        },
         IpcRequest::Doctor => match store.doctor_report() {
             Ok(report) => (IpcResponse::DoctorSummary { report }, false),
             Err(e) => (err_resp(e), false),
@@ -1227,6 +1288,41 @@ fn err_resp(err: StoreError) -> IpcResponse {
         code: code.into(),
         message: err.to_string(),
     }
+}
+
+pub fn default_user_home() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile);
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn infer_home_root_for_hook_path(store: &EventStore, path: &Path) -> Option<PathBuf> {
+    if let Ok(meshes) = store.list_session_watch_meshes() {
+        for m in meshes {
+            let hr = PathBuf::from(&m.home_root);
+            if path.starts_with(&hr) {
+                return Some(hr);
+            }
+        }
+    }
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, ".codex" | ".claude" | ".gemini" | ".t3") {
+                return Some(parent.to_path_buf());
+            }
+        }
+        cur = parent;
+    }
+    None
 }
 
 pub fn default_nexus_home() -> PathBuf {
@@ -1499,6 +1595,13 @@ pub fn serve_ipc_unix_with_log(
                 if let Some(ref d) = db_dir {
                     tmp_dirs.push(d.as_path());
                 }
+                let conv_count = run_authoritative_convergence_pass(&mut store, now_epoch_ms())
+                    .map(|c| {
+                        c.t3_ephemeral_converged
+                            + c.deleted_sessions_converged
+                            + c.archived_sessions_converged
+                    })
+                    .unwrap_or(0);
                 if let Ok(gc_rep) = store.run_maintenance_gc(&gc_policy, &tmp_dirs, now_epoch_ms())
                 {
                     append_daemon_log(
@@ -1508,6 +1611,7 @@ pub fn serve_ipc_unix_with_log(
                             "event": "gc.completed",
                             "pruned_backups": gc_rep.backups_pruned,
                             "pruned_orphan_tmp": gc_rep.orphan_tmps_deleted,
+                            "sessions_converged": conv_count,
                             "rss_kib": crate::storage_gc::current_process_max_rss_kib()
                         }),
                     );
