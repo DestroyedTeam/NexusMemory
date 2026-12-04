@@ -86,10 +86,10 @@ jobs:
 
           if [ "$FILES_CHANGED" = "true" ]; then
             git add \
-              crates/nexus-core/Cargo.toml \
-              crates/nexus-core/Cargo.lock \
-              packaging/linux/nexus-memory.spec \
-              packaging/windows/nexus-memory.wxs \
+              crates/nexus-memory-system-core/Cargo.toml \
+              crates/nexus-memory-system-core/Cargo.lock \
+              packaging/linux/nexus-memory-system.spec \
+              packaging/windows/nexus-memory-system.wxs \
               packaging/windows/winget.manifest.yaml \
               pyproject.toml \
               src/nexus_memory/__init__.py
@@ -101,12 +101,12 @@ jobs:
 
           RELEASE_SHA="$(git rev-parse HEAD)"
           echo "Tagging unified release commit: $RELEASE_SHA ($TAG)"
-          git tag -a "$TAG" -m "Nexus Memory & Nexus Memory Migrate $TAG" "$RELEASE_SHA"
+          git tag -a "$TAG" -m "Nexus Memory System & Nexus Memory Migrate $TAG" "$RELEASE_SHA"
           git push origin "refs/tags/$TAG"
           echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
 
   release-unified:
-    name: Build & Publish Nexus Memory + Migrate
+    name: Build & Publish Nexus Memory System + Migrate
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     uses: ./.github/workflows/release.yml

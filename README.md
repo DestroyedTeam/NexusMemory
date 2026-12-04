@@ -6,7 +6,7 @@
 > | Product | Role | App / Binary | CLI Commands | Scope |
 > |---|---|---|---|---|
 > | **Nexus Memory Migrate** *(this package)* | Standalone offline / one-shot / multi-hop cross-Harness migration | `Nexus Memory Migrate.app` (`io.nexusmemory.migrate`), `NexusMemoryMigrate.exe`, `.deb` `nexus-memory-migrate` | `nexus-memory-migrate`, `nmm` | `src/nexus_memory/`, `packaging/migrate/`, `skills/nexus-memory-migrate/` |
-> | **Nexus Memory System** *(companion in this repo)* | Real-time cross-Harness live sync daemon, MCP Broker, ACP Proxy, WebDAV VFS | `Nexus Memory System.app`, `NexusMemorySystem.exe` | `nexus-memory-system`, `nms`, `nmsd` | `crates/nexus-core/`, `packaging/` |
+> | **Nexus Memory System** *(companion in this repo)* | Real-time cross-Harness live sync daemon, MCP Broker, ACP Proxy, WebDAV VFS, transactional CAS file-ops | `Nexus Memory System.app` (`io.nexusmemory.system.desktop`), `NexusMemorySystem.exe`, `.deb` `nexus-memory-system` | `nexus-memory-system`, `nms`, `nexus-memory-systemd`, `nmsd`, `nms-hook`, `nms-acp-proxy`, `nms-mcp-broker` | `crates/nexus-memory-system-core/`, `packaging/`, `skills/nexus-memory-system/` |
 > | **Nexus** *(separate project)* | Standalone native AI Harness | `Nexus.app` | `nexus`, `nexusd` | Owns the bare `nexus*` namespace exclusively |
 >
 > All three products use distinct App names, Bundle IDs, CLI commands, and Linux packages so they install and run side-by-side with zero conflicts. Every unified `v1.x.y` GitHub Release ships full cross-platform installers for both **Nexus Memory System** and **Nexus Memory Migrate** together.

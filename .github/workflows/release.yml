@@ -1,4 +1,4 @@
-name: Release — Nexus Memory & Nexus Memory Migrate (Unified macOS + Windows + Linux + Skills)
+name: Release — Nexus Memory System & Nexus Memory Migrate (Unified macOS + Windows + Linux + Skills)
 
 on:
   push:
@@ -38,9 +38,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: cargo fmt --manifest-path crates/nexus-core/Cargo.toml --check
-      - run: cargo clippy --manifest-path crates/nexus-core/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path crates/nexus-core/Cargo.toml
+      - run: cargo fmt --manifest-path crates/nexus-memory-system-core/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/nexus-memory-system-core/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/nexus-memory-system-core/Cargo.toml
       - run: python -m pip install --upgrade pip pytest
       - run: python -W error -m compileall -q src tests scripts
       - env:
@@ -58,23 +58,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native macOS Nexus Memory.app (+ .dmg) & Nexus Memory Migrate.app
+      - name: Build native macOS Nexus Memory System.app (+ .dmg) & Nexus Memory Migrate.app
         env:
-          NEXUS_MACOS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          NMS_MACOS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
         run: |
-          cargo build --release --manifest-path crates/nexus-core/Cargo.toml
+          cargo build --release --manifest-path crates/nexus-memory-system-core/Cargo.toml
           python packaging/macos/build_macos_app.py --dmg
-          codesign --verify --deep --strict "dist/Nexus Memory.app"
-          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --self-test
-          "dist/Nexus Memory.app/Contents/MacOS/nexus-memory-app" --nexus --version
+          codesign --verify --deep --strict "dist/Nexus Memory System.app"
+          "dist/Nexus Memory System.app/Contents/MacOS/nexus-memory-system-app" --self-test
+          "dist/Nexus Memory System.app/Contents/MacOS/nexus-memory-system-app" --nms --version
 
           python packaging/migrate/macos/build_macos_app.py
           codesign --verify --deep --strict "dist/Nexus Memory Migrate.app"
           "dist/Nexus Memory Migrate.app/Contents/MacOS/nexus-memory-migrate-app" --self-test
 
           mkdir -p release-assets
-          ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory.app" "release-assets/Nexus-Memory-macOS-arm64.zip"
-          cp dist/Nexus-Memory-macOS-*.dmg release-assets/
+          ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory System.app" "release-assets/Nexus-Memory-System-macOS-arm64.zip"
+          cp dist/Nexus-Memory-System-macOS-*.dmg release-assets/
           ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Memory Migrate.app" "release-assets/Nexus-Memory-Migrate-macOS-arm64.zip"
           (cd release-assets && shasum -a 256 Nexus-Memory-* > SHA256SUMS-macos.txt)
       - name: Optional Apple notarization (when credentials configured)
@@ -84,7 +84,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-            DMG=$(ls release-assets/Nexus-Memory-macOS-*.dmg)
+            DMG=$(ls release-assets/Nexus-Memory-System-macOS-*.dmg)
             xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
             xcrun stapler staple "$DMG"
           else
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Windows NexusMemory.exe (+ Rust suite) & NexusMemoryMigrate.exe
+      - name: Build Windows NexusMemorySystem.exe (+ Rust suite) & NexusMemoryMigrate.exe
         shell: pwsh
         run: |
           .\packaging\windows\build_windows.ps1
@@ -141,10 +141,10 @@ jobs:
           "@
 
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item "dist\NexusMemory.exe" "release-assets\NexusMemory-Windows-x64.exe"
-          Copy-Item "dist\NexusMemory-Windows-x64.zip" "release-assets\NexusMemory-Windows-x64.zip"
-          if (Test-Path "dist\NexusMemory-Windows-x64.msi") {
-            Copy-Item "dist\NexusMemory-Windows-x64.msi" "release-assets\NexusMemory-Windows-x64.msi"
+          Copy-Item "dist\NexusMemorySystem.exe" "release-assets\NexusMemorySystem-Windows-x64.exe"
+          Copy-Item "dist\NexusMemorySystem-Windows-x64.zip" "release-assets\NexusMemorySystem-Windows-x64.zip"
+          if (Test-Path "dist\NexusMemorySystem-Windows-x64.msi") {
+            Copy-Item "dist\NexusMemorySystem-Windows-x64.msi" "release-assets\NexusMemorySystem-Windows-x64.msi"
           }
           Copy-Item "dist\NexusMemoryMigrate.exe" "release-assets\NexusMemoryMigrate-Windows-x64.exe"
           Compress-Archive -Path "dist\NexusMemoryMigrate.exe" -DestinationPath "release-assets\NexusMemoryMigrate-Windows-x64.zip" -Force
@@ -171,25 +171,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Linux Nexus Memory (.deb/.rpm/.tar.gz) & Nexus Memory Migrate (.deb)
+      - name: Build Linux Nexus Memory System (.deb/.rpm/.tar.gz) & Nexus Memory Migrate (.deb)
         run: |
-          cargo build --release --manifest-path crates/nexus-core/Cargo.toml
+          cargo build --release --manifest-path crates/nexus-memory-system-core/Cargo.toml
           python packaging/linux/build_deb.py
           python packaging/linux/build_tarball_and_rpm.py
           python packaging/migrate/linux/build_deb.py
 
           mkdir -p release-assets
-          DEB=$(ls dist/nexus-memory_*_amd64.deb)
-          TAR=$(ls dist/nexus-memory-*.tar.gz)
+          DEB=$(ls dist/nexus-memory-system_*_amd64.deb)
+          TAR=$(ls dist/nexus-memory-system-*.tar.gz)
           MIG_DEB=$(ls dist/nexus-memory-migrate_*_all.deb)
 
           dpkg-deb --info "$DEB"
           dpkg-deb --info "$MIG_DEB"
           sudo dpkg -i "$DEB" "$MIG_DEB"
-          nexus --version
-          nexusd --version
-          nexus-memory --version
-          nexus-memory-desktop --self-test
+          nexus-memory-system --version
+          nms --version
+          nexus-memory-systemd --version
+          nmsd --version
+          nexus-memory-system-desktop --self-test
           nexus-memory-migrate --version
           nexus-memory-migrate-desktop --self-test
 
@@ -197,10 +198,10 @@ jobs:
           if command -v rpmbuild >/dev/null 2>&1; then
             mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
             mkdir -p /tmp/rpmbuild/SOURCES/{bin,systemd,sdk}
-            cp crates/nexus-core/target/release/{nexus,nexusd,nexus-hook,nexus-acp-proxy,nexus-mcp-broker} /tmp/rpmbuild/SOURCES/bin/
+            cp crates/nexus-memory-system-core/target/release/{nexus-memory-system,nms,nexus-memory-systemd,nmsd,nms-hook,nms-acp-proxy,nms-mcp-broker} /tmp/rpmbuild/SOURCES/bin/
             cp schemas/nexus.adapter.v1.schema.json /tmp/rpmbuild/SOURCES/sdk/
-            printf '[Unit]\nDescription=Nexus Memory v2 Daemon\n[Service]\nExecStart=/usr/bin/nexusd\n[Install]\nWantedBy=default.target\n' > /tmp/rpmbuild/SOURCES/systemd/nexusd.service
-            rpmbuild --define "_topdir /tmp/rpmbuild" -bb packaging/linux/nexus-memory.spec
+            printf '[Unit]\nDescription=Nexus Memory System Daemon\n[Service]\nExecStart=/usr/bin/nexus-memory-systemd\n[Install]\nWantedBy=default.target\n' > /tmp/rpmbuild/SOURCES/systemd/nexus-memory-systemd.service
+            rpmbuild --define "_topdir /tmp/rpmbuild" -bb packaging/linux/nexus-memory-system.spec
             cp /tmp/rpmbuild/RPMS/*/*.rpm release-assets/
           fi
           (cd release-assets && sha256sum nexus-memory* > SHA256SUMS-linux.txt)
@@ -216,13 +217,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - name: Package Nexus Memory & Nexus Memory Migrate Agent Skills
+      - name: Package Nexus Memory System & Nexus Memory Migrate Agent Skills
         run: |
-          mkdir -p /tmp/skill-stage/nexus-memory/schemas release-assets
-          cp -R skills/nexus-memory/* /tmp/skill-stage/nexus-memory/
-          cp schemas/nexus.adapter.v1.schema.json /tmp/skill-stage/nexus-memory/schemas/
-          chmod +x /tmp/skill-stage/nexus-memory/scripts/nexus_cli.sh
-          (cd /tmp/skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-skill.zip" nexus-memory)
+          mkdir -p /tmp/skill-stage/nexus-memory-system/schemas release-assets
+          cp -R skills/nexus-memory-system/* /tmp/skill-stage/nexus-memory-system/
+          cp schemas/nexus.adapter.v1.schema.json /tmp/skill-stage/nexus-memory-system/schemas/
+          chmod +x /tmp/skill-stage/nexus-memory-system/scripts/nms_cli.sh
+          (cd /tmp/skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-system-skill.zip" nexus-memory-system)
 
           mkdir -p /tmp/migrate-skill-stage/nexus-memory-migrate/lib
           cp -R skills/nexus-memory-migrate/* /tmp/migrate-skill-stage/nexus-memory-migrate/
@@ -230,7 +231,7 @@ jobs:
           chmod +x /tmp/migrate-skill-stage/nexus-memory-migrate/scripts/run_nexus.sh
           (cd /tmp/migrate-skill-stage && zip -rq "$GITHUB_WORKSPACE/release-assets/nexus-memory-migrate-skill.zip" nexus-memory-migrate)
 
-          (cd release-assets && sha256sum nexus-memory-skill.zip nexus-memory-migrate-skill.zip > SHA256SUMS-skill.txt)
+          (cd release-assets && sha256sum nexus-memory-system-skill.zip nexus-memory-migrate-skill.zip > SHA256SUMS-skill.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: release-skill-bundle
@@ -256,17 +257,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          name: "Nexus Memory & Nexus Memory Migrate ${{ inputs.tag_name || github.ref_name }}"
+          name: "Nexus Memory System & Nexus Memory Migrate ${{ inputs.tag_name || github.ref_name }}"
           make_latest: "true"
           generate_release_notes: true
           body: |
-            This unified release ships **both** coexisting suites side-by-side (distinct App names, Bundle IDs, CLI commands, and Debian packages):
+            This unified release ships **both** coexisting suites side-by-side (distinct App names, Bundle IDs, CLI commands, and Debian packages — leaving bare `nexus`/`nexusd`/`Nexus.app` cleanly vacated for the standalone Nexus AI Harness):
 
-            ### 1. Nexus Memory (Live Real-Time Sync Platform)
-            - **macOS (Apple Silicon):** `Nexus-Memory-macOS-arm64.dmg` / `Nexus-Memory-macOS-arm64.zip`
-            - **Windows (x64):** `NexusMemory-Windows-x64.exe` / `NexusMemory-Windows-x64.zip`
-            - **Linux (x86_64):** `nexus-memory_*_amd64.deb` / `nexus-memory-*.rpm` / `nexus-memory-*-linux-x86_64.tar.gz`
-            - **Agent Skill + Adapter SDK:** `nexus-memory-skill.zip`
+            ### 1. Nexus Memory System (Live Real-Time Sync Platform)
+            - **macOS (Apple Silicon):** `Nexus-Memory-System-macOS-arm64.dmg` / `Nexus-Memory-System-macOS-arm64.zip`
+            - **Windows (x64):** `NexusMemorySystem-Windows-x64.exe` / `NexusMemorySystem-Windows-x64.zip`
+            - **Linux (x86_64):** `nexus-memory-system_*_amd64.deb` / `nexus-memory-system-*.rpm` / `nexus-memory-system-*-linux-x86_64.tar.gz`
+            - **Agent Skill + Adapter SDK:** `nexus-memory-system-skill.zip`
 
             ### 2. Nexus Memory Migrate (Standalone Offline Migration Tool)
             - **macOS (Apple Silicon):** `Nexus-Memory-Migrate-macOS-arm64.zip`

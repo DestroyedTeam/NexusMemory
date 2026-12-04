@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Deterministic unified SemVer auto-versioning & release planner for NexusMemory.
 
-Both coexisting desktop/CLI suites in this repository — **Nexus Memory** (Rust live sync
+Both coexisting desktop/CLI suites in this repository — **Nexus Memory System** (Rust live sync
 platform) and **Nexus Memory Migrate** (standalone offline migration tool) — ship side-by-side
 in every unified `vX.Y.Z` Latest GitHub Release with lockstep SemVer across all 7 manifests:
-  1. `crates/nexus-core/Cargo.toml`
-  2. `crates/nexus-core/Cargo.lock`
-  3. `packaging/linux/nexus-memory.spec`
-  4. `packaging/windows/nexus-memory.wxs`
+  1. `crates/nexus-memory-system-core/Cargo.toml`
+  2. `crates/nexus-memory-system-core/Cargo.lock`
+  3. `packaging/linux/nexus-memory-system.spec`
+  4. `packaging/windows/nexus-memory-system.wxs`
   5. `packaging/windows/winget.manifest.yaml`
   6. `pyproject.toml`
   7. `src/nexus_memory/__init__.py`
@@ -82,16 +82,16 @@ class ReleasePlan:
 
 
 def is_product_path(rel_path: str) -> bool:
-    """Return True if changing `rel_path` affects Nexus Memory or Nexus Memory Migrate deliverables."""
+    """Return True if changing `rel_path` affects Nexus Memory System or Nexus Memory Migrate deliverables."""
     p = rel_path.replace("\\", "/").lstrip("./")
     if p in {
-        "crates/nexus-core/Cargo.toml",
-        "crates/nexus-core/Cargo.lock",
+        "crates/nexus-memory-system-core/Cargo.toml",
+        "crates/nexus-memory-system-core/Cargo.lock",
         "pyproject.toml",
     }:
         return True
     prefixes = (
-        "crates/nexus-core/src/",
+        "crates/nexus-memory-system-core/src/",
         "src/nexus_memory/",
         "packaging/",
         "skills/",
@@ -202,7 +202,9 @@ def git_commits_in_range(repo_root: Path, rev_range: str) -> list[CommitInfo]:
 
 
 def read_cargo_version(repo_root: Path) -> SemVer:
-    cargo_toml = (repo_root / "crates/nexus-core/Cargo.toml").read_text(encoding="utf-8")
+    cargo_toml = (repo_root / "crates/nexus-memory-system-core/Cargo.toml").read_text(
+        encoding="utf-8"
+    )
     in_pkg = False
     for line in cargo_toml.splitlines():
         s = line.strip()
@@ -213,7 +215,9 @@ def read_cargo_version(repo_root: Path) -> SemVer:
             m = re.match(r'^version\s*=\s*"([^"]+)"', s)
             if m:
                 return SemVer.parse(m.group(1))
-    raise RuntimeError("Could not find [package] version in crates/nexus-core/Cargo.toml")
+    raise RuntimeError(
+        "Could not find [package] version in crates/nexus-memory-system-core/Cargo.toml"
+    )
 
 
 def read_pyproject_version(repo_root: Path) -> SemVer:
@@ -256,44 +260,44 @@ def apply_unified_version(repo_root: Path, version: SemVer) -> list[str]:
     tag = format_tag(version)
     changed: list[str] = []
 
-    cargo_toml = repo_root / "crates/nexus-core/Cargo.toml"
+    cargo_toml = repo_root / "crates/nexus-memory-system-core/Cargo.toml"
     updated = _replace_once(
         cargo_toml.read_text(encoding="utf-8"),
         r'(\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")',
         rf"\g<1>{v}\g<3>",
-        "crates/nexus-core/Cargo.toml [package].version",
+        "crates/nexus-memory-system-core/Cargo.toml [package].version",
         flags=re.MULTILINE,
     )
     _write_if_changed(cargo_toml, updated, repo_root, changed)
 
-    cargo_lock = repo_root / "crates/nexus-core/Cargo.lock"
+    cargo_lock = repo_root / "crates/nexus-memory-system-core/Cargo.lock"
     if cargo_lock.is_file():
         updated = _replace_once(
             cargo_lock.read_text(encoding="utf-8"),
-            r'(\[\[package\]\]\nname = "nexus-core"\nversion = ")([^"]+)(")',
+            r'(\[\[package\]\]\nname = "nexus-memory-system-core"\nversion = ")([^"]+)(")',
             rf"\g<1>{v}\g<3>",
-            "crates/nexus-core/Cargo.lock nexus-core.version",
+            "crates/nexus-memory-system-core/Cargo.lock nexus-memory-system-core.version",
         )
         _write_if_changed(cargo_lock, updated, repo_root, changed)
 
-    spec = repo_root / "packaging/linux/nexus-memory.spec"
+    spec = repo_root / "packaging/linux/nexus-memory-system.spec"
     if spec.is_file():
         updated = _replace_once(
             spec.read_text(encoding="utf-8"),
             r"(^Version:\s+)(\S+)",
             rf"\g<1>{v}",
-            "packaging/linux/nexus-memory.spec Version",
+            "packaging/linux/nexus-memory-system.spec Version",
             flags=re.MULTILINE,
         )
         _write_if_changed(spec, updated, repo_root, changed)
 
-    wxs = repo_root / "packaging/windows/nexus-memory.wxs"
+    wxs = repo_root / "packaging/windows/nexus-memory-system.wxs"
     if wxs.is_file():
         updated = _replace_once(
             wxs.read_text(encoding="utf-8"),
             r'(Version=")([^"]+)(")',
             rf"\g<1>{v}.0\g<3>",
-            "packaging/windows/nexus-memory.wxs Package Version",
+            "packaging/windows/nexus-memory-system.wxs Package Version",
         )
         _write_if_changed(wxs, updated, repo_root, changed)
 
@@ -309,7 +313,7 @@ def apply_unified_version(repo_root: Path, version: SemVer) -> list[str]:
         )
         content = _replace_once(
             content,
-            r"(releases/download/)([^/]+)(/NexusMemory-Windows-x64\.msi)",
+            r"(releases/download/)([^/]+)(/NexusMemorySystem-Windows-x64\.msi)",
             rf"\g<1>{tag}\g<3>",
             "packaging/windows/winget.manifest.yaml InstallerUrl",
         )
@@ -496,7 +500,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.apply and plan.should_release:
         modified_files = apply_unified_version(repo_root, SemVer.parse(plan.next_version))
 
-    commit_message = f"chore(release): bump Nexus Memory & Migrate to {plan.next_tag} [skip ci]"
+    commit_message = (
+        f"chore(release): bump Nexus Memory System & Migrate to {plan.next_tag} [skip ci]"
+    )
     summary = {
         "release": asdict(plan),
         "applied": bool(args.apply),

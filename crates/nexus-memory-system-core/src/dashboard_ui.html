@@ -1,0 +1,3175 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nexus Memory System Control Center</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --canvas: #090c12;
+    --rail: rgba(13, 18, 28, 0.92);
+    --surface: #101622;
+    --surface-2: #161f30;
+    --surface-3: #1c273b;
+    --glass: rgba(13, 18, 28, 0.78);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --specular: rgba(255, 255, 255, 0.06);
+    --text: #eef2f8;
+    --text-2: #b8c4d6;
+    --muted: #7f8fa6;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-fg: #041926;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.13);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --err: #fb7185;
+    --err-soft: rgba(251, 113, 133, 0.14);
+    --code-bg: #0b101b;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--specular);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--specular);
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 15px;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Noto Sans Mono", monospace;
+    --ambient-1: rgba(56, 189, 248, 0.085);
+    --ambient-2: rgba(129, 140, 248, 0.075);
+    --scroll-thumb: rgba(148, 163, 184, 0.24);
+    --scroll-thumb-hover: rgba(148, 163, 184, 0.44);
+  }
+
+  @media (prefers-color-scheme: light) {
+    html[data-theme="system"],
+    html[data-theme="auto"] {
+      color-scheme: light;
+      --canvas: #f4f6fa;
+      --rail: rgba(255, 255, 255, 0.88);
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --surface-3: #e8eef6;
+      --glass: rgba(255, 255, 255, 0.82);
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --specular: rgba(255, 255, 255, 0.85);
+      --text: #0f172a;
+      --text-2: #334155;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-2: #4f46e5;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --accent-fg: #ffffff;
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.11);
+      --warn: #b45309;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #e11d48;
+      --err-soft: rgba(225, 29, 72, 0.11);
+      --code-bg: #f8fafc;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
+      --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+      --ambient-1: rgba(2, 132, 199, 0.06);
+      --ambient-2: rgba(79, 70, 229, 0.05);
+      --scroll-thumb: rgba(100, 116, 139, 0.24);
+      --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
+    }
+  }
+
+  html[data-theme="light"] {
+    color-scheme: light;
+    --canvas: #f4f6fa;
+    --rail: rgba(255, 255, 255, 0.88);
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --surface-3: #e8eef6;
+    --glass: rgba(255, 255, 255, 0.82);
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --specular: rgba(255, 255, 255, 0.85);
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --accent: #0284c7;
+    --accent-2: #4f46e5;
+    --accent-soft: rgba(2, 132, 199, 0.10);
+    --accent-fg: #ffffff;
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.11);
+    --warn: #b45309;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --err: #e11d48;
+    --err-soft: rgba(225, 29, 72, 0.11);
+    --code-bg: #f8fafc;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
+    --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+    --ambient-1: rgba(2, 132, 199, 0.06);
+    --ambient-2: rgba(79, 70, 229, 0.05);
+    --scroll-thumb: rgba(100, 116, 139, 0.24);
+    --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(640px 380px at 88% -8%, var(--ambient-1), transparent 72%),
+      radial-gradient(560px 340px at 12% 0%, var(--ambient-2), transparent 74%),
+      var(--canvas);
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Ghost-rail translucent scrollbars */
+  * { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); background-clip: padding-box; }
+
+  .app-shell {
+    display: grid;
+    grid-template-columns: 244px minmax(0, 1fr);
+    min-height: 100%;
+  }
+
+  /* Left Navigation Rail */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    align-self: stretch;
+    min-height: 680px;
+    display: flex;
+    flex-direction: column;
+    padding: 18px 14px 16px;
+    background: var(--rail);
+    border-right: 1px solid var(--border);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    z-index: 20;
+  }
+  .brand-lockup {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px 14px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(145deg, rgba(56, 189, 248, 0.22), rgba(129, 140, 248, 0.22));
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    color: var(--accent);
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .brand-copy { min-width: 0; }
+  .brand-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px var(--ok-soft);
+    flex-shrink: 0;
+  }
+
+  .nav-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    padding: 6px 10px 6px;
+  }
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .tab-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 80ms ease;
+  }
+  .tab-btn:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .tab-btn:active { transform: scale(0.985); }
+  .tab-btn[aria-selected="true"] {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.24);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tab-btn[aria-selected="true"] .nav-ico { color: var(--accent); }
+  .nav-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .nav-ico { width: 16px; height: 16px; color: var(--muted); flex-shrink: 0; }
+  .nav-count {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .nav-count.warn { background: var(--warn-soft); color: var(--warn); }
+  .nav-count.ok { background: var(--ok-soft); color: var(--ok); }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .security-card {
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .security-card-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+  .security-card-sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+  }
+
+  /* 3-Mode OS Appearance Segmented Control */
+  .theme-seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .theme-opt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out), transform 80ms ease;
+  }
+  .theme-opt:hover { color: var(--text); }
+  .theme-opt:active { transform: scale(0.96); }
+  .theme-opt[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+  .theme-opt svg { width: 13px; height: 13px; }
+
+  /* Main Workspace */
+  .workspace {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 24px;
+    background: var(--glass);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+  }
+  .topbar-title-group { min-width: 0; }
+  .topbar-h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .topbar-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .quick-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .quick-jump:hover { border-color: var(--border-strong); color: var(--text); }
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .content {
+    padding: 20px 24px 48px;
+    max-width: 1420px;
+    width: 100%;
+  }
+
+  /* Unified Controls */
+  button.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 7px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 80ms ease, opacity 140ms ease;
+    white-space: nowrap;
+  }
+  button.btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  button.btn:active:not(:disabled) { transform: scale(0.975); }
+  button.btn:focus-visible,
+  .tab-btn:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button.btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+  button.btn.primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: transparent;
+  }
+  button.btn.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
+  button.btn.danger { background: var(--err-soft); color: var(--err); border-color: rgba(251, 113, 133, 0.24); box-shadow: none; }
+  button.btn.danger:hover:not(:disabled) { background: rgba(251, 113, 133, 0.22); }
+  button.btn.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.24); box-shadow: none; }
+  button.btn.ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.24); box-shadow: none; }
+  button.btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-2); }
+  button.btn.ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+  button.btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+  button.btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .pill.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .pill.subtle { background: transparent; border-color: var(--border); color: var(--muted); font-weight: 500; }
+
+  /* KPI Executive Grid */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    position: relative;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 160ms var(--ease-out), transform 160ms var(--ease-out);
+  }
+  .kpi:hover { border-color: var(--border-strong); }
+  .kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kpi-k {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+  }
+  .kpi-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    background: var(--surface-2);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .kpi-ico svg { width: 14px; height: 14px; }
+  .kpi-v {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+  }
+  .kpi-s {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .panel { display: none; animation: panelIn 170ms var(--ease-out); }
+  .panel.active { display: block; }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Cards & Grids */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td {
+    text-align: left;
+    padding: 10px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    padding-top: 6px;
+  }
+  tbody tr { transition: background 120ms ease; }
+  tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* Symmetric Harness Origin Badges */
+  .harness-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px 2px 3px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .harness-glyph {
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    display: inline-grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .harness-chip.filter-chip {
+    cursor: pointer;
+    padding: 4px 10px 4px 5px;
+    font-size: 11.5px;
+    transition: border-color 130ms var(--ease-out), background 130ms var(--ease-out), transform 80ms ease;
+  }
+  .harness-chip.filter-chip:hover { border-color: var(--border-strong); background: var(--surface-3); }
+  .harness-chip.filter-chip:active { transform: scale(0.97); }
+  .harness-chip.filter-chip[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: var(--text);
+  }
+
+  /* Sessions Master-Detail Split Workspace */
+  .filter-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .search-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .input-wrap {
+    position: relative;
+    flex: 1 1 280px;
+    display: flex;
+    align-items: center;
+  }
+  .input-wrap svg {
+    position: absolute;
+    left: 11px;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+  input[type="search"], select {
+    background: var(--code-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 11px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    transition: border-color 140ms var(--ease-out);
+  }
+  input[type="search"] { width: 100%; padding-left: 33px; }
+  input[type="search"]:hover, select:hover { border-color: var(--border-strong); }
+
+  .facet-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .facet-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .seg-inline {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .seg-inline button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg-inline button[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .master-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .master-detail.has-inspector {
+    grid-template-columns: minmax(0, 1.08fr) minmax(360px, 0.92fr);
+  }
+
+  .session-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .session-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: 11px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), transform 80ms ease;
+  }
+  .session-row:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  .session-row.selected {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: var(--accent-soft);
+  }
+  .session-row-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .session-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--text);
+    line-height: 1.38;
+    word-break: break-word;
+  }
+  .session-preview {
+    font-size: 12px;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .session-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .session-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .session-id-tag {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+
+  /* Right-Hand Session Inspector Drawer */
+  .inspector-sticky {
+    position: sticky;
+    top: 76px;
+    max-height: 760px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .provenance-box {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .prov-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .prov-list { display: flex; flex-direction: column; gap: 6px; }
+  .prov-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .prov-item-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+  }
+  .prov-item-head .mono { word-break: break-all; }
+  .prov-path {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    word-break: break-all;
+  }
+
+  .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    padding-right: 4px;
+    flex: 1 1 auto;
+  }
+  .turn {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--border-strong);
+    border-radius: 9px;
+    padding: 10px 12px;
+    background: var(--code-bg);
+  }
+  .turn.role-user { border-left-color: var(--accent); }
+  .turn.role-assistant { border-left-color: var(--ok); }
+  .turn-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .turn-body {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+
+  /* Search Hits */
+  .hit {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    background: var(--code-bg);
+  }
+  .hit-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .snippet {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-2);
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    max-width: 440px;
+    padding: 11px 15px;
+    border-radius: 11px;
+    background: var(--surface-2);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: var(--shadow-md);
+    display: none;
+    z-index: 99;
+    backdrop-filter: blur(16px);
+  }
+  .toast.show { display: block; animation: panelIn 150ms var(--ease-out); }
+  .toast.error { border-color: var(--err); color: var(--err); }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 14px 4px; text-align: left; }
+
+  .explain-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    font-size: 12px;
+    color: var(--text-2);
+    margin-bottom: 14px;
+  }
+  .explain-banner svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; margin-top: 2px; }
+  .explain-banner strong { color: var(--text); }
+
+  /* Compact controls for Auto-Refresh, Language Switcher, Live Activity & About */
+  .refresh-ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px 3px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .refresh-ctrl select {
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 2px;
+    outline: none;
+    cursor: pointer;
+  }
+  .live-pulse {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+    transition: transform 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
+  }
+  .live-pulse.paused { background: var(--muted); }
+  .live-pulse.flash {
+    transform: scale(1.45);
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.25);
+  }
+  .refresh-clock { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+
+  .lang-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .lang-opt {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 6px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .lang-opt[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .status-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    margin-bottom: 14px;
+  }
+  .status-strip-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+
+  .activity-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 460px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .activity-item {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    padding: 9px 12px;
+    transition: border-color 140ms var(--ease-out);
+  }
+  .activity-item:hover { border-color: var(--border-strong); }
+  .activity-item summary {
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .activity-item summary::-webkit-details-marker { display: none; }
+  .activity-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .activity-path {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .activity-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .activity-detail {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+    font-size: 11.5px;
+    color: var(--text-2);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .activity-op-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--surface);
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+
+  .guide-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .guide-tile {
+    padding: 11px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .guide-tile h3 {
+    font-size: 12.5px;
+    font-weight: 600;
+    margin: 0 0 4px 0;
+    color: var(--text);
+  }
+  .guide-tile p {
+    font-size: 11.5px;
+    line-height: 1.45;
+    margin: 0;
+    color: var(--text-2);
+  }
+
+  .result-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .about-hero {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .about-kv {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .about-kv-item {
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .about-kv-k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .about-kv-v { font-family: var(--mono); font-size: 12px; color: var(--text); word-break: break-all; }
+
+  @media (max-width: 900px) {
+    .guide-grid, .about-kv { grid-template-columns: 1fr; }
+  }
+
+  /* Responsive */
+  @media (max-width: 1080px) {
+    .master-detail.has-inspector { grid-template-columns: 1fr; }
+    .inspector-sticky { position: static; max-height: 620px; }
+  }
+  @media (max-width: 900px) {
+    .app-shell { grid-template-columns: 1fr; }
+    .sidebar {
+      position: static;
+      height: auto;
+      min-height: 0;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 14px;
+    }
+    .nav-list { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+    .tab-btn { width: auto; padding: 6px 10px; }
+    .nav-group-label, .security-card { display: none; }
+    .sidebar-footer { margin-top: 10px; padding-top: 10px; }
+    .topbar { padding: 12px 14px; flex-wrap: wrap; gap: 10px; }
+    .topbar-h1 .pill.subtle { display: none; }
+    .content { padding: 14px 14px 40px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpis .kpi:last-child { grid-column: 1 / -1; }
+    .grid-2 { grid-template-columns: 1fr; }
+    .quick-jump { display: none; }
+  }
+  @media (max-width: 560px) {
+    .session-row-top { flex-direction: column; align-items: stretch; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+  @media (forced-colors: active) {
+    .sidebar, .topbar, .card, .kpi, .session-row, button.btn {
+      backdrop-filter: none;
+      border: 1px solid CanvasText;
+    }
+    .tab-btn[aria-selected="true"], button.btn.primary {
+      background: Highlight;
+      color: HighlightText;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- LEFT NAVIGATION RAIL -->
+  <aside class="sidebar" aria-label="Primary Navigation">
+    <div class="brand-lockup">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="6" cy="6" r="2.5"></circle>
+          <circle cx="18" cy="6" r="2.5"></circle>
+          <circle cx="12" cy="18" r="2.5"></circle>
+          <path d="M8.2 7.2 10.9 15.6"></path>
+          <path d="M15.8 7.2 13.1 15.6"></path>
+          <path d="M8.5 6h7"></path>
+        </svg>
+      </div>
+      <div class="brand-copy">
+        <div class="brand-title">Nexus Memory System</div>
+        <div class="brand-sub">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="schema-badge">Schema v7 · FTS5</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="nav-group-label" data-i18n="nav_group">Control Plane</div>
+    <nav class="nav-list" role="tablist" aria-label="Control Center Sections">
+      <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" data-panel="panel-overview">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span data-i18n="nav_overview">Overview &amp; Activity</span>
+        </span>
+        <span id="nav-locks-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span data-i18n="nav_sessions">Sessions &amp; Search</span>
+        </span>
+        <span id="nav-sessions-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" data-panel="panel-conflicts">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span data-i18n="nav_conflicts">Conflicts</span>
+        </span>
+        <span id="tab-conflicts-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" data-panel="panel-resources">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span data-i18n="nav_resources">Resources</span>
+        </span>
+        <span id="nav-resources-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" data-panel="panel-schedules">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          <span data-i18n="nav_schedules">Schedules &amp; GC</span>
+        </span>
+        <span id="nav-schedules-cnt" class="nav-count">0</span>
+      </button>
+
+      <button class="tab-btn" role="tab" id="tab-about" aria-selected="false" data-panel="panel-about">
+        <span class="nav-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span data-i18n="nav_about">About</span>
+        </span>
+        <span id="nav-version-pill" class="nav-count">v1</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="security-card">
+        <div class="security-card-row">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span id="host-badge" data-i18n="sec_localhost">127.0.0.1 Localhost Only</span>
+        </div>
+        <div class="security-card-sub" data-i18n="sec_sub">Zero Plaintext Secrets · Local WAL</div>
+      </div>
+
+      <div class="lang-seg" role="group" aria-label="Language">
+        <button type="button" class="lang-opt" data-lang-set="zh" aria-pressed="false">中文</button>
+        <button type="button" class="lang-opt" data-lang-set="en" aria-pressed="true">English</button>
+      </div>
+
+      <div class="theme-seg" role="group" aria-label="Appearance">
+        <button type="button" class="theme-opt" data-theme-set="system" aria-pressed="true" title="Follow System Appearance">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span data-i18n="theme_auto">Auto</span>
+        </button>
+        <button type="button" class="theme-opt" data-theme-set="light" aria-pressed="false" title="Light Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span data-i18n="theme_light">Light</span>
+        </button>
+        <button type="button" class="theme-opt" data-theme-set="dark" aria-pressed="false" title="Dark Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span data-i18n="theme_dark">Dark</span>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MAIN WORKSPACE -->
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-title-group">
+        <h1 class="topbar-h1">
+          <span id="view-title">Overview &amp; Activity</span>
+          <span class="pill subtle">Nexus Memory System Control Center</span>
+        </h1>
+        <div id="view-subtitle" class="topbar-sub">Real-time canonical session mesh, file-write activity stream, FIFO lock arbiter, and cross-harness resources.</div>
+      </div>
+      <div class="toolbar">
+        <div class="refresh-ctrl" title="Auto-refresh mode">
+          <span id="refresh-pulse" class="live-pulse" aria-hidden="true"></span>
+          <select id="refresh-mode" aria-label="Auto-refresh interval">
+            <option value="auto" data-i18n="ref_auto">Auto (On Change)</option>
+            <option value="2000" data-i18n="ref_2s">Every 2s</option>
+            <option value="5000" data-i18n="ref_5s">Every 5s</option>
+            <option value="15000" data-i18n="ref_15s">Every 15s</option>
+            <option value="30000" data-i18n="ref_30s">Every 30s</option>
+            <option value="0" data-i18n="ref_off">Manual Only</option>
+          </select>
+          <span id="refresh-clock" class="refresh-clock">--:--:--</span>
+        </div>
+        <button id="btn-quick-search" type="button" class="quick-jump">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span data-i18n="btn_search_short">Search…</span>
+          <span class="kbd">⌘K</span>
+        </button>
+        <button id="btn-sync-now" class="btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span data-i18n="btn_sync_now">Sync Now</span>
+        </button>
+        <button id="btn-refresh" class="btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span data-i18n="btn_refresh">Refresh</span>
+        </button>
+        <button id="btn-gc-top" class="btn primary" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
+          <span data-i18n="btn_gc_top">Maintenance GC</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- KPI STRIP -->
+      <section class="kpis" aria-label="System Diagnostics">
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k" data-i18n="kpi_sessions">Canonical Sessions</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+          </div>
+          <div id="kpi-sessions" class="kpi-v">-</div>
+          <div id="kpi-bindings" class="kpi-s">Events &amp; bindings loading…</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k" data-i18n="kpi_locks">Active Write Locks</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+          </div>
+          <div id="kpi-locks" class="kpi-v">-</div>
+          <div class="kpi-s" data-i18n="kpi_locks_sub">Per-session FIFO leases</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k" data-i18n="kpi_conflicts">Quarantined Conflicts</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
+          </div>
+          <div id="kpi-conflicts" class="kpi-v">-</div>
+          <div class="kpi-s" data-i18n="kpi_conflicts_sub">Unhooked concurrent edits</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k" data-i18n="kpi_resources">Resources Plane</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span>
+          </div>
+          <div id="kpi-resources" class="kpi-v">-</div>
+          <div id="kpi-resources-sub" class="kpi-s" data-i18n="kpi_resources_sub">Skills / MCP / Rules / Plugins</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top">
+            <span class="kpi-k" data-i18n="kpi_storage">Memory &amp; Storage</span>
+            <span class="kpi-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg></span>
+          </div>
+          <div id="kpi-rss" class="kpi-v">-</div>
+          <div id="kpi-storage-sub" class="kpi-s">Backups / CAS</div>
+        </div>
+      </section>
+
+      <!-- TAB 1: OVERVIEW & LIVE ACTIVITY -->
+      <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="status-strip">
+          <div class="status-strip-left">
+            <span id="daemon-status-pill" class="pill subtle">nmsd: …</span>
+            <span id="mesh-harnesses-strip"></span>
+          </div>
+          <div class="actions">
+            <button id="btn-overview-scan-res" class="btn sm" type="button" data-i18n="btn_scan_res">Scan Resources</button>
+            <button id="btn-overview-converge" class="btn sm" type="button" data-i18n="btn_converge">Run Convergence</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ov_activity_title">Live File Writes &amp; Cross-Harness Sync Activity</h2>
+              <div class="card-desc" data-i18n="ov_activity_desc">Real-time preview of CAS file-op / file-batch writes, projected session files, pre-write backups, and latest cross-harness turns (metadata &amp; hashes only, zero secrets).</div>
+            </div>
+            <div class="facet-pills" id="activity-filter-pills" role="group">
+              <button type="button" class="harness-chip filter-chip" data-act-filter="all" aria-pressed="true" data-i18n="act_all">All</button>
+              <button type="button" class="harness-chip filter-chip" data-act-filter="file_op" aria-pressed="false" data-i18n="act_file_ops">File Ops (CAS)</button>
+              <button type="button" class="harness-chip filter-chip" data-act-filter="projection" aria-pressed="false" data-i18n="act_projections">Projected Writes</button>
+              <button type="button" class="harness-chip filter-chip" data-act-filter="backup" aria-pressed="false" data-i18n="act_backups">Backups</button>
+              <button type="button" class="harness-chip filter-chip" data-act-filter="turn" aria-pressed="false" data-i18n="act_turns">Recent Turns</button>
+            </div>
+          </div>
+          <div id="live-activity-list" class="activity-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ov_locks_title">Active Exclusive Session Locks</h2>
+              <div class="card-desc" data-i18n="ov_locks_desc">Concurrent sessions run freely in parallel; exclusive locks only appear during an active LLM turn when two tools touch the same session.</div>
+            </div>
+            <span class="pill accent" data-i18n="ov_locks_pill">Per-Session FIFO Arbiter</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_session">Session</th><th data-i18n="th_harness">Harness</th><th data-i18n="th_actor">Actor / PID</th><th data-i18n="th_fence">Fence</th><th data-i18n="th_actions">Actions</th></tr></thead>
+              <tbody id="locks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ov_deferred_title">Deferred Desktop-GUI Projections</h2>
+              <div class="card-desc" data-i18n="ov_deferred_desc">Writes paused cleanly while a target desktop app owns its SQLite WAL; auto-flushes when idle.</div>
+            </div>
+            <div class="toolbar">
+              <span id="deferred-cnt" class="pill">0 pending</span>
+              <button id="btn-flush-deferred" class="btn sm primary" type="button" data-i18n="btn_flush_deferred">Flush Ready Projections</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_sess_harness">Session / Harness</th><th data-i18n="th_target_path">Target Path</th><th data-i18n="th_head_seq">Head Seq</th><th data-i18n="th_reason">Reason</th></tr></thead>
+              <tbody id="deferred-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="ov_projects_title">Canonical Projects</h2>
+              <span id="projects-cnt-pill" class="pill">0</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_title">Title</th><th data-i18n="th_root">Canonical Root</th></tr></thead>
+                <tbody id="projects-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="ov_sections_title">Sidebar Section Groups</h2>
+              <span class="pill subtle" data-i18n="ov_sections_pill">Decoupled from Projects</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_section">Section</th><th data-i18n="th_origin">Origin</th><th data-i18n="th_sessions">Sessions</th></tr></thead>
+                <tbody id="sections-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SESSIONS & FTS5 SEARCH -->
+      <section id="panel-sessions" class="panel" role="tabpanel" aria-labelledby="tab-sessions">
+        <div class="explain-banner" id="mesh-provenance-banner">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <div id="mesh-provenance-text" data-i18n="sess_banner">
+            Origin Provenance: Live sessions use clean native UUIDs synced across Codex / Claude Code / Claude Desktop / Antigravity / Gemini CLI (zero synthetic mesh-* IDs). Each card separates Origin Harnesses from Synced Mirrors.
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="filter-bar">
+            <form id="search-form" class="search-bar">
+              <div class="input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="search-input" type="search" placeholder="Full-text search messages, tool calls, titles (English &amp; 中文)…" aria-label="Search canonical sessions" />
+              </div>
+              <select id="search-project" aria-label="Filter by project">
+                <option value="">All Projects</option>
+              </select>
+              <button id="btn-search" type="submit" class="btn primary" data-i18n="btn_search_fts">Search FTS5</button>
+              <button id="btn-search-clear" type="button" class="btn" data-i18n="btn_clear">Clear</button>
+              <span id="search-status" class="pill subtle">Ready</span>
+            </form>
+
+            <div class="facet-row">
+              <div id="origin-filter-pills" class="facet-pills" role="group" aria-label="Filter by origin harness"></div>
+              <div class="seg-inline" role="group" aria-label="Subagent filter">
+                <button type="button" id="seg-scope-main" data-scope="main" aria-pressed="true"><span data-i18n="scope_main">Main</span> (<span id="cnt-main">0</span>)</button>
+                <button type="button" id="seg-scope-sub" data-scope="subagents" aria-pressed="false"><span data-i18n="scope_sub">Subagents</span> (<span id="cnt-sub">0</span>)</button>
+                <button type="button" id="seg-scope-all" data-scope="all" aria-pressed="false"><span data-i18n="scope_all">All</span> (<span id="cnt-all">0</span>)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="search-results"></div>
+
+          <div id="sessions-split" class="master-detail">
+            <div>
+              <div class="card-head" style="margin-bottom:10px;">
+                <h2 id="sessions-heading" data-i18n="sess_heading">Canonical Sessions</h2>
+                <span id="sessions-visible-pill" class="pill subtle">0 shown</span>
+              </div>
+              <div id="sessions-list" class="session-list"></div>
+            </div>
+
+            <div id="session-inspector" class="card inspector-sticky" style="display:none; margin-bottom:0;">
+              <div class="card-head" style="margin-bottom:10px;">
+                <div style="min-width:0;">
+                  <h2 id="inspector-title">Session Inspector</h2>
+                  <div id="inspector-meta" class="kpi-s mono"></div>
+                </div>
+                <div class="actions">
+                  <button id="btn-inspector-fork" class="btn primary sm" type="button" data-i18n="btn_fork">Fork</button>
+                  <button id="btn-inspector-close" class="btn ghost sm" type="button" aria-label="Close inspector" data-i18n="btn_close">Close</button>
+                </div>
+              </div>
+              <div id="inspector-provenance" class="provenance-box"></div>
+              <div id="inspector-timeline" class="timeline"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CONFLICTS -->
+      <section id="panel-conflicts" class="panel" role="tabpanel" aria-labelledby="tab-conflicts">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="conf_title">Quarantined Concurrent Conflicts</h2>
+              <div class="card-desc" data-i18n="conf_desc">Isolated writes from unhooked tools while another harness held an active lease. Main canonical chain stays untouched; normally empty when everything syncs cleanly.</div>
+            </div>
+            <span class="pill ok" data-i18n="conf_pill">Safe Quarantine Isolation</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_conflict">Conflict / Session</th><th data-i18n="th_source">Source</th><th data-i18n="th_delta">Reason &amp; Redacted Delta</th><th data-i18n="th_actions">Actions</th></tr></thead>
+              <tbody id="conflicts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: RESOURCES -->
+      <section id="panel-resources" class="panel" role="tabpanel" aria-labelledby="tab-resources">
+        <div class="explain-banner">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <div style="flex:1;" data-i18n="res_banner">
+            Read-Only Cross-Harness Inventory (Magpie-Safe): Discovers Skills, secret-stripped MCP servers, Rules/Instructions, and Plugins across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and Magpie Library without overwriting any external harness configuration.
+          </div>
+          <div class="actions" style="flex-shrink:0;">
+            <input id="resource-filter" type="search" placeholder="Filter…" style="padding:5px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:12px;width:150px;" />
+            <button id="btn-scan-resources" class="btn primary sm" type="button" data-i18n="btn_scan_res_now">Scan Harnesses Now</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="res_skills_title">Skills Registry</h2>
+              <span class="pill subtle" data-i18n="res_skills_pill">CoW / Regular Files</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_skill">Skill</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_source">Source</th><th data-i18n="th_files">Files</th></tr></thead>
+                <tbody id="skills-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="res_mcp_title">Sanitized MCP Registry</h2>
+              <span class="pill ok" data-i18n="res_mcp_pill">Zero Plaintext Secrets</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_server">Server</th><th data-i18n="th_transport">Transport</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_secrets">Secrets</th></tr></thead>
+                <tbody id="mcp-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="res_rules_title">Rules &amp; Instructions Registry</h2></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_rule_key">Rule Key</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_source">Source</th><th data-i18n="th_preview">Preview</th></tr></thead>
+                <tbody id="rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="res_plugins_title">Plugins Governance (P1 / P2 / P3)</h2>
+              <span class="pill warn" data-i18n="res_plugins_pill">P2/P3 require approval</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th data-i18n="th_plugin">Plugin</th><th data-i18n="th_tier">Tier</th><th data-i18n="th_status">Status</th><th data-i18n="th_action">Action</th></tr></thead>
+                <tbody id="plugins-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SCHEDULES & GC -->
+      <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules">
+        <div class="guide-grid">
+          <div class="guide-tile">
+            <h3 data-i18n="guide_conv_h">1. Authoritative Convergence</h3>
+            <p data-i18n="guide_conv_p">Syncs deletes, archives, renames, and settled T3 threads cleanly across all mirrored Harnesses so stale sessions disappear everywhere.</p>
+          </div>
+          <div class="guide-tile">
+            <h3 data-i18n="guide_cgc_h">2. Cross-Harness GC (Magpie-Safe)</h3>
+            <p data-i18n="guide_cgc_p">Archives or cleans cold/ephemeral session bloat in Codex, Claude Code, Claude Desktop, and Antigravity. Always preview with Dry-Run first; active sessions and Magpie configs are protected.</p>
+          </div>
+          <div class="guide-tile">
+            <h3 data-i18n="guide_mgc_h">3. Internal Maintenance GC &amp; WAL</h3>
+            <p data-i18n="guide_mgc_p">Prunes old internal rolling backups, unused CAS blobs, and crash-orphaned temp files, then checkpoints SQLite WAL to keep canonical.sqlite lean.</p>
+          </div>
+          <div class="guide-tile">
+            <h3 data-i18n="guide_sched_h">4. Single-Active-Executor Schedules</h3>
+            <p data-i18n="guide_sched_p">Coordinates cron/scheduled agent tasks so only ONE Harness runs each slot (no duplicate fires). Register via nms schedule register, approve here, and click Dispatch.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="gc_cross_title">Authoritative Convergence &amp; Cross-Harness GC</h2>
+              <div class="card-desc" data-i18n="gc_cross_desc">Run convergence to align lifecycle changes, or preview/execute Magpie-safe cross-harness session cleanup.</div>
+            </div>
+            <div class="actions">
+              <button id="btn-converge" class="btn sm" type="button" data-i18n="btn_converge">Run Convergence</button>
+              <button id="btn-cross-gc-preview" class="btn primary sm" type="button" data-i18n="btn_cgc_preview">Preview GC (Dry-Run)</button>
+              <button id="btn-cross-gc-run" class="btn danger sm" type="button" data-i18n="btn_cgc_exec">Execute Cross-Harness GC</button>
+            </div>
+          </div>
+          <div id="cross-gc-summary" class="result-box" data-i18n="gc_cross_idle">Click "Preview GC (Dry-Run)" to inspect reclaimable bloat per Harness safely (zero disk writes), or "Run Convergence" to align deletes/archives.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="gc_maint_title">Internal Storage Hygiene, Backups &amp; WAL GC</h2>
+              <div class="card-desc" data-i18n="gc_maint_desc">Prunes aged rolling backups, unreferenced CAS blobs, orphan temp files, and checkpoints SQLite WAL.</div>
+            </div>
+            <button id="btn-gc-panel" class="btn primary sm" type="button" data-i18n="btn_gc_now">Run Maintenance GC Now</button>
+          </div>
+          <div id="gc-summary" class="empty" data-i18n="gc_maint_idle">Click "Run Maintenance GC Now" to prune stale backups/CAS/orphans and truncate WAL to 0 bytes.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="sched_title">Single-Active-Executor Schedules</h2>
+              <div class="card-desc" data-i18n="sched_desc">Disabled by default until explicitly approved; shadow projections prevent duplicate execution across harnesses.</div>
+            </div>
+            <div class="actions">
+              <span class="pill subtle" data-i18n="sched_pill">Idempotent Slot Ledger</span>
+              <button id="btn-dispatch-schedules" class="btn primary sm" type="button" data-i18n="btn_dispatch">Tick &amp; Dispatch Due Runs</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_schedule">Schedule</th><th data-i18n="th_trigger">Trigger</th><th data-i18n="th_executor">Executor</th><th data-i18n="th_status">Status</th><th data-i18n="th_action">Action</th></tr></thead>
+              <tbody id="schedules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="runs_title">Recent Schedule Runs</h2>
+            <span id="runs-count-pill" class="pill">0 runs</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_run">Run / Schedule</th><th data-i18n="th_slot">Slot UTC</th><th data-i18n="th_executor">Executor</th><th data-i18n="th_state">State</th><th data-i18n="th_detail">Detail</th></tr></thead>
+              <tbody id="schedule-runs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: ABOUT -->
+      <section id="panel-about" class="panel" role="tabpanel" aria-labelledby="tab-about">
+        <div class="card">
+          <div class="about-hero">
+            <div class="brand-mark" style="width:44px;height:44px;border-radius:12px;" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="6" cy="6" r="2.5"></circle>
+                <circle cx="18" cy="6" r="2.5"></circle>
+                <circle cx="12" cy="18" r="2.5"></circle>
+                <path d="M8.2 7.2 10.9 15.6"></path>
+                <path d="M15.8 7.2 13.1 15.6"></path>
+                <path d="M8.5 6h7"></path>
+              </svg>
+            </div>
+            <div>
+              <h2 style="margin:0 0 2px 0;">Nexus Memory System <span id="about-version-pill" class="pill accent">v1.x</span></h2>
+              <div class="card-desc" data-i18n="about_tagline">Local-first, zero-AI live cross-Harness session sync daemon, FIFO lock arbiter, FTS5 search, and transactional CAS workspace file operations.</div>
+            </div>
+          </div>
+
+          <div id="about-kv" class="about-kv"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="about_matrix_title">Three-Product Namespace Isolation</h2>
+            <span class="pill ok" data-i18n="about_matrix_pill">Zero CLI / App / Socket Collisions</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_product">Product</th><th data-i18n="th_role">Role</th><th data-i18n="th_app_bundle">App / Bundle ID</th><th data-i18n="th_cli">CLI / Daemon</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><strong>Nexus Memory System</strong></td>
+                  <td data-i18n="role_nms">Real-time cross-Harness live sync, FIFO locks, CAS file-ops</td>
+                  <td class="mono">Nexus Memory System.app · io.nexusmemory.system.desktop</td>
+                  <td class="mono">nexus-memory-system / nms / nexus-memory-systemd / nmsd / nms-hook</td>
+                </tr>
+                <tr>
+                  <td><strong>Nexus Memory Migrate</strong></td>
+                  <td data-i18n="role_nmm">Standalone offline / one-shot / multi-hop migration tool</td>
+                  <td class="mono">Nexus Memory Migrate.app · io.nexusmemory.migrate</td>
+                  <td class="mono">nexus-memory-migrate / nmm</td>
+                </tr>
+                <tr>
+                  <td><strong>Nexus</strong></td>
+                  <td data-i18n="role_nexus">Standalone native AI Harness (separate project)</td>
+                  <td class="mono">Nexus.app · dev.nexus.harness</td>
+                  <td class="mono">nexus / nexusd</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function() {
+  const TOKEN = __NEXUS_TOKEN_JSON__;
+  let state = null;
+  let lastVersionSig = "";
+  let inspectedSessionId = null;
+  let activeOriginFilter = "";
+  let activeScopeFilter = "main";
+  let activeActivityFilter = "all";
+  let userChangedScope = false;
+  let autoResourceScanAttempted = false;
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let activePanelId = "panel-overview";
+
+  const I18N = {
+    en: {
+      nav_group: "Control Plane",
+      nav_overview: "Overview & Activity",
+      nav_sessions: "Sessions & Search",
+      nav_conflicts: "Conflicts",
+      nav_resources: "Resources",
+      nav_schedules: "Schedules & GC",
+      nav_about: "About",
+      sec_localhost: "127.0.0.1 Localhost Only",
+      sec_sub: "Zero Plaintext Secrets · Local WAL",
+      theme_auto: "Auto",
+      theme_light: "Light",
+      theme_dark: "Dark",
+      ref_auto: "Auto (On Change)",
+      ref_2s: "Every 2s",
+      ref_5s: "Every 5s",
+      ref_15s: "Every 15s",
+      ref_30s: "Every 30s",
+      ref_off: "Manual Only",
+      btn_search_short: "Search…",
+      btn_sync_now: "Sync Now",
+      btn_refresh: "Refresh",
+      btn_gc_top: "Maintenance GC",
+      btn_scan_res: "Scan Resources",
+      btn_scan_res_now: "Scan Harnesses Now",
+      btn_converge: "Run Convergence",
+      btn_flush_deferred: "Flush Ready Projections",
+      btn_search_fts: "Search FTS5",
+      btn_clear: "Clear",
+      btn_fork: "Fork",
+      btn_close: "Close",
+      btn_cgc_preview: "Preview GC (Dry-Run)",
+      btn_cgc_exec: "Execute Cross-Harness GC",
+      btn_gc_now: "Run Maintenance GC Now",
+      btn_dispatch: "Tick & Dispatch Due Runs",
+      kpi_sessions: "Canonical Sessions",
+      kpi_locks: "Active Write Locks",
+      kpi_locks_sub: "Per-session FIFO leases",
+      kpi_conflicts: "Quarantined Conflicts",
+      kpi_conflicts_sub: "Unhooked concurrent edits",
+      kpi_resources: "Resources Plane",
+      kpi_resources_sub: "Skills / MCP / Rules / Plugins",
+      kpi_storage: "Memory & Storage",
+      ov_activity_title: "Live File Writes & Cross-Harness Sync Activity",
+      ov_activity_desc: "Real-time preview of CAS file-op / file-batch writes, projected session files, pre-write backups, and latest cross-harness turns (metadata & hashes only, zero secrets).",
+      act_all: "All",
+      act_file_ops: "File Ops (CAS)",
+      act_projections: "Projected Writes",
+      act_backups: "Backups",
+      act_turns: "Recent Turns",
+      ov_locks_title: "Active Exclusive Session Locks",
+      ov_locks_desc: "Concurrent sessions run freely in parallel; locks only appear during an active LLM turn when two tools touch the same session.",
+      ov_locks_pill: "Per-Session FIFO Arbiter",
+      ov_deferred_title: "Deferred Desktop-GUI Projections",
+      ov_deferred_desc: "Writes paused cleanly while a target desktop app owns its SQLite WAL; auto-flushes when idle.",
+      ov_projects_title: "Canonical Projects",
+      ov_sections_title: "Sidebar Section Groups",
+      ov_sections_pill: "Decoupled from Projects",
+      th_session: "Session",
+      th_harness: "Harness",
+      th_actor: "Actor / PID",
+      th_fence: "Fence",
+      th_actions: "Actions",
+      th_sess_harness: "Session / Harness",
+      th_target_path: "Target Path",
+      th_head_seq: "Head Seq",
+      th_reason: "Reason",
+      th_title: "Title",
+      th_root: "Canonical Root",
+      th_section: "Section",
+      th_origin: "Origin",
+      th_sessions: "Sessions",
+      th_conflict: "Conflict / Session",
+      th_source: "Source",
+      th_delta: "Reason & Redacted Delta",
+      th_skill: "Skill",
+      th_scope: "Scope",
+      th_files: "Files",
+      th_server: "Server",
+      th_transport: "Transport",
+      th_secrets: "Secrets",
+      th_rule_key: "Rule Key",
+      th_preview: "Preview",
+      th_plugin: "Plugin",
+      th_tier: "Tier",
+      th_status: "Status",
+      th_action: "Action",
+      th_schedule: "Schedule",
+      th_trigger: "Trigger",
+      th_executor: "Executor",
+      th_run: "Run / Schedule",
+      th_slot: "Slot UTC",
+      th_state: "State",
+      th_detail: "Detail",
+      th_product: "Product",
+      th_role: "Role",
+      th_app_bundle: "App / Bundle ID",
+      th_cli: "CLI / Daemon",
+      scope_main: "Main",
+      scope_sub: "Subagents",
+      scope_all: "All",
+      sess_heading: "Canonical Sessions",
+      sess_banner: "Origin Provenance: Live sessions use clean native UUIDs synced across Codex / Claude Code / Claude Desktop / Antigravity / Gemini CLI (zero synthetic mesh-* IDs). Each card separates Origin Harnesses from Synced Mirrors.",
+      conf_title: "Quarantined Concurrent Conflicts",
+      conf_desc: "Isolated writes from unhooked tools while another harness held an active lease. Normally empty when all harnesses sync cleanly.",
+      conf_pill: "Safe Quarantine Isolation",
+      res_banner: "Read-Only Cross-Harness Inventory (Magpie-Safe): Discovers Skills, secret-stripped MCP servers, Rules/Instructions, and Plugins across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and Magpie Library without overwriting any external harness configuration.",
+      res_skills_title: "Skills Registry",
+      res_skills_pill: "CoW / Regular Files",
+      res_mcp_title: "Sanitized MCP Registry",
+      res_mcp_pill: "Zero Plaintext Secrets",
+      res_rules_title: "Rules & Instructions Registry",
+      res_plugins_title: "Plugins Governance (P1 / P2 / P3)",
+      res_plugins_pill: "P2/P3 require approval",
+      guide_conv_h: "1. Authoritative Convergence",
+      guide_conv_p: "Syncs deletes, archives, renames, and settled T3 threads cleanly across all mirrored Harnesses so stale sessions disappear everywhere.",
+      guide_cgc_h: "2. Cross-Harness GC (Magpie-Safe)",
+      guide_cgc_p: "Archives or cleans cold/ephemeral session bloat in Codex, Claude Code, Claude Desktop, and Antigravity. Always preview with Dry-Run first; active sessions & Magpie configs stay protected.",
+      guide_mgc_h: "3. Internal Maintenance GC & WAL",
+      guide_mgc_p: "Prunes old internal rolling backups, unused CAS blobs, and crash-orphaned temp files, then checkpoints SQLite WAL to keep canonical.sqlite lean.",
+      guide_sched_h: "4. Single-Active-Executor Schedules",
+      guide_sched_p: "Coordinates cron/scheduled agent tasks so only ONE Harness runs each slot (no duplicate fires). Register via `nms schedule register`, approve here, and click Dispatch.",
+      gc_cross_title: "Authoritative Convergence & Cross-Harness GC",
+      gc_cross_desc: "Run convergence to align lifecycle changes, or preview/execute Magpie-safe cross-harness session cleanup.",
+      gc_cross_idle: "Click \"Preview GC (Dry-Run)\" to inspect reclaimable bloat per Harness safely (zero disk writes), or \"Run Convergence\" to align deletes/archives.",
+      gc_maint_title: "Internal Storage Hygiene, Backups & WAL GC",
+      gc_maint_desc: "Prunes aged rolling backups, unreferenced CAS blobs, orphan temp files, and checkpoints SQLite WAL.",
+      gc_maint_idle: "Click \"Run Maintenance GC Now\" to prune stale backups/CAS/orphans and truncate WAL to 0 bytes.",
+      sched_title: "Single-Active-Executor Schedules",
+      sched_desc: "Disabled by default until explicitly approved; shadow projections prevent duplicate execution across harnesses.",
+      sched_pill: "Idempotent Slot Ledger",
+      runs_title: "Recent Schedule Runs",
+      about_tagline: "Local-first, zero-AI live cross-Harness session sync daemon, FIFO lock arbiter, FTS5 search, and transactional CAS workspace file operations.",
+      about_matrix_title: "Three-Product Namespace Isolation",
+      about_matrix_pill: "Zero CLI / App / Socket Collisions",
+      role_nms: "Real-time cross-Harness live sync, FIFO locks, CAS file-ops",
+      role_nmm: "Standalone offline / one-shot / multi-hop migration tool",
+      role_nexus: "Standalone native AI Harness (separate project)",
+      empty_locks: "No active write locks — all sessions are unlocked and ready. Locks appear automatically while an agent turn is actively writing.",
+      empty_deferred: "No deferred GUI projections — all SQLite targets are up to date. Entries only appear while a desktop app holds an exclusive WAL lock.",
+      empty_projects: "No projects registered yet. Run `nms onboard` or `nms project-add` to register a workspace.",
+      empty_sections: "No sidebar section groups registered yet. Codex/App sidebar folders appear here automatically when synced.",
+      empty_conflicts: "No quarantined conflicts — canonical event chain is completely clean. Conflicts only appear if an unhooked tool edits a locked session concurrently.",
+      empty_skills: "No skills scanned yet — click \"Scan Harnesses Now\" above to discover Skills from Claude Code, Codex, Antigravity, Gemini CLI & Magpie Library.",
+      empty_mcp: "No MCP servers scanned yet — click \"Scan Harnesses Now\" above to index secret-stripped MCP servers.",
+      empty_rules: "No rules scanned yet — click \"Scan Harnesses Now\" above to index GEMINI.md / AGENTS.md / CLAUDE.md.",
+      empty_plugins: "No plugins scanned yet — click \"Scan Harnesses Now\" above to index installed Claude / Harness plugins.",
+      empty_schedules: "No schedules registered yet. Register one via `nms schedule register` — all new schedules stay safely paused until approved here.",
+      empty_runs: "No schedule runs recorded yet. Runs appear here after a due schedule is ticked or dispatched.",
+      empty_activity: "No file writes or sync activity recorded yet. Run `nms file-op` / `nms file-batch` or click \"Sync Now\" to see live writes.",
+      views: {
+        "panel-overview": ["Overview & Activity", "Real-time file-write preview, cross-harness sync activity, FIFO locks, and deferred projections."],
+        "panel-sessions": ["Sessions & FTS5 Search", "Trace every canonical session back to its origin harness, native thread ID, and full timeline."],
+        "panel-conflicts": ["Quarantined Conflicts", "Review isolated concurrent writes safely without polluting your canonical session chain."],
+        "panel-resources": ["Unified Resources Plane", "Read-only cross-harness inventory of Skills, secret-stripped MCP servers, Rules, and Plugins."],
+        "panel-schedules": ["Schedules & Storage GC", "Authoritative convergence, Magpie-safe cross-harness GC, SQLite WAL maintenance, and single-executor schedules."],
+        "panel-about": ["About Nexus Memory System", "Version, runtime paths, CLI/daemon binaries, and three-product namespace isolation."]
+      }
+    },
+    zh: {
+      nav_group: "控制平面",
+      nav_overview: "总览与实时动态",
+      nav_sessions: "会话与全文检索",
+      nav_conflicts: "并发冲突隔离",
+      nav_resources: "资源中心",
+      nav_schedules: "定时任务与清理 GC",
+      nav_about: "关于",
+      sec_localhost: "仅限 127.0.0.1 本机访问",
+      sec_sub: "零明文密钥 · 本机 SQLite WAL",
+      theme_auto: "跟随系统",
+      theme_light: "浅色",
+      theme_dark: "深色",
+      ref_auto: "变更自动刷新",
+      ref_2s: "每 2 秒",
+      ref_5s: "每 5 秒",
+      ref_15s: "每 15 秒",
+      ref_30s: "每 30 秒",
+      ref_off: "仅手动刷新",
+      btn_search_short: "检索会话…",
+      btn_sync_now: "立即同步",
+      btn_refresh: "刷新",
+      btn_gc_top: "数据库维护清理",
+      btn_scan_res: "扫描各端资源",
+      btn_scan_res_now: "立即扫描各端资源",
+      btn_converge: "执行状态收敛",
+      btn_flush_deferred: "立即冲刷延迟队列",
+      btn_search_fts: "FTS5 检索",
+      btn_clear: "清空",
+      btn_fork: "分叉会话",
+      btn_close: "关闭",
+      btn_cgc_preview: "预览跨端清理 (Dry-Run)",
+      btn_cgc_exec: "确认执行跨端清理",
+      btn_gc_now: "立即运行数据库清理",
+      btn_dispatch: "检查并触发到期任务",
+      kpi_sessions: "规范会话数",
+      kpi_locks: "当前活跃写锁",
+      kpi_locks_sub: "单会话 FIFO 互斥租约",
+      kpi_conflicts: "隔离并发冲突",
+      kpi_conflicts_sub: "未挂钩并发写入隔离",
+      kpi_resources: "资源平面",
+      kpi_resources_sub: "Skills / MCP / 规则 / 插件",
+      kpi_storage: "内存与本地存储",
+      ov_activity_title: "实时文件写入与跨端同步预览",
+      ov_activity_desc: "实时展示 nms file-op / file-batch 事务文件写入、跨端会话文件投影写入、写前备份快照与最新对话增量（仅记录路径/哈希元数据，绝不暴露明文密钥）。",
+      act_all: "全部动态",
+      act_file_ops: "文件事务写入 (CAS)",
+      act_projections: "跨端同步写入",
+      act_backups: "写前安全备份",
+      act_turns: "最新对话增量",
+      ov_locks_title: "当前活跃独占写锁",
+      ov_locks_desc: "不同会话天然 100% 并发执行；仅当某个 Agent 正在执行当前轮次写入同一会话时才会出现写锁，空闲时为 0 属正常状态。",
+      ov_locks_pill: "单会话 FIFO 仲裁器",
+      ov_deferred_title: "延迟桌面端投影队列",
+      ov_deferred_desc: "当目标桌面应用正在占用其 SQLite WAL 时会安全暂缓写入，待应用空闲后自动冲刷。",
+      ov_projects_title: "已纳管项目",
+      ov_sections_title: "侧边栏会话分组",
+      ov_sections_pill: "与项目目录解耦",
+      th_session: "会话",
+      th_harness: "客户端",
+      th_actor: "执行者 / PID",
+      th_fence: "隔离纪元",
+      th_actions: "操作",
+      th_sess_harness: "会话 / 目标端",
+      th_target_path: "目标路径",
+      th_head_seq: "目标序号",
+      th_reason: "暂缓原因",
+      th_title: "项目名称",
+      th_root: "规范根目录",
+      th_section: "分组名称",
+      th_origin: "来源端",
+      th_sessions: "包含会话",
+      th_conflict: "冲突 / 会话",
+      th_source: "来源端",
+      th_delta: "冲突原因与脱敏摘要",
+      th_skill: "Skill 名称",
+      th_scope: "作用域",
+      th_files: "文件数",
+      th_server: "MCP 服务名",
+      th_transport: "传输协议",
+      th_secrets: "密钥脱敏",
+      th_rule_key: "规则标识",
+      th_preview: "内容摘要",
+      th_plugin: "插件名称",
+      th_tier: "安全等级",
+      th_status: "状态",
+      th_action: "操作",
+      th_schedule: "定时任务",
+      th_trigger: "触发规则",
+      th_executor: "唯一执行端",
+      th_run: "运行记录 / 任务",
+      th_slot: "时间槽 (UTC)",
+      th_state: "执行状态",
+      th_detail: "详情",
+      th_product: "产品线",
+      th_role: "定位",
+      th_app_bundle: "桌面应用 / Bundle ID",
+      th_cli: "CLI 与后台命令",
+      scope_main: "主会话",
+      scope_sub: "子代理",
+      scope_all: "全部",
+      sess_heading: "规范会话列表",
+      sess_banner: "来源溯源：实时会话采用原生 UUID 在 Codex / Claude Code / Claude Desktop / Antigravity / Gemini CLI 之间双向同步（零伪造 mesh-* ID），每张卡片清晰区分原始来源端与镜像端。",
+      conf_title: "隔离区并发冲突",
+      conf_desc: "当未安装 Hook 的外部工具在持锁期间并发修改同一会话时，冲突增量会被安全隔离至此，不会污染主会话链；正常情况下为空。",
+      conf_pill: "安全隔离保护",
+      res_banner: "只读跨端资源盘点（Magpie 安全模式）：自动发现本机 Claude Code、Codex、Antigravity、Gemini CLI、Cursor 与 Magpie 库中的 Skills、脱敏 MCP、全局规则与插件，绝不覆盖任何外部客户端配置。",
+      res_skills_title: "Skills 注册表",
+      res_skills_pill: "只读盘点 / CoW 实体文件",
+      res_mcp_title: "脱敏 MCP 服务表",
+      res_mcp_pill: "零明文密钥存储",
+      res_rules_title: "全局与项目规则表",
+      res_plugins_title: "插件安全治理 (P1 / P2 / P3)",
+      res_plugins_pill: "P2/P3 需人工审批",
+      guide_conv_h: "1. 状态收敛同步 (Convergence)",
+      guide_conv_p: "把某端删除、归档、重命名以及 T3 已结束(settled)的会话状态同步收敛到其他镜像端，避免删掉的旧会话反复残留。",
+      guide_cgc_h: "2. 跨端冗余清理 (Cross-Harness GC · Magpie 安全)",
+      guide_cgc_p: "清理 Codex、Claude Code、Claude Desktop、Antigravity 中长期冷数据与临时膨胀文件。建议先点“预览 (Dry-Run)”查看明细；活跃会话和 Magpie 托管资源默认受保护。",
+      guide_mgc_h: "3. 数据库内部维护与 WAL 压缩 (Maintenance GC)",
+      guide_mgc_p: "清理超龄内部备份快照、孤立临时文件与无引用 CAS 块，并对 canonical.sqlite 执行 WAL 检查点截断以释放空间。",
+      guide_sched_h: "4. 单执行器定时任务 (Schedules)",
+      guide_sched_p: "跨端定时任务账本，保证同一时间槽只由一个客户端执行（防重复触发）。通过 `nms schedule register` 注册后默认暂停，需在此审批启用后生效。",
+      gc_cross_title: "状态收敛与跨端冗余清理",
+      gc_cross_desc: "一键收敛跨端删除/归档状态，或以只读预演/正式执行方式清理各 AI 客户端历史膨胀数据。",
+      gc_cross_idle: "点击“预览跨端清理 (Dry-Run)”即可零写入查看各端可回收空间与条数；或点击“执行状态收敛”同步删除/归档状态。",
+      gc_maint_title: "内部数据库维护、备份裁剪与 WAL 截断",
+      gc_maint_desc: "清理过期的内部滚动备份、未引用 CAS 对象与残留临时文件，并压缩 SQLite WAL 日志。",
+      gc_maint_idle: "点击“立即运行数据库清理”即可执行内部备份裁剪与 SQLite WAL 检查点截断。",
+      sched_title: "跨端单执行器定时任务",
+      sched_desc: "所有定时任务默认禁用，审批指定唯一执行端后才会按时间槽幂等触发。",
+      sched_pill: "幂等时间槽账本",
+      runs_title: "最近定时任务运行记录",
+      about_tagline: "本地优先、零 AI 消耗的跨端实时会话同步守护系统、FIFO 写锁仲裁器、FTS5 全文检索与事务级 CAS 文件操作引擎。",
+      about_matrix_title: "三方产品命名空间隔离表",
+      about_matrix_pill: "CLI / 桌面应用 / Socket 零冲突",
+      role_nms: "跨端实时会话同步、FIFO 写锁、CAS 事务文件操作",
+      role_nmm: "独立离线 / 一次性 / 多跳跨端迁移工具",
+      role_nexus: "独立原生 AI Harness（独立项目）",
+      empty_locks: "当前无活跃写锁——所有会话均处于解锁可用状态。仅在某个 Agent 正在执行当前轮写入时才会显示锁记录。",
+      empty_deferred: "当前无延迟投影——所有目标客户端 SQLite 均已同步至最新。仅当目标桌面 App 长时间锁库时才会暂存在此。",
+      empty_projects: "尚未注册项目。可运行 `nms onboard` 或 `nms project-add` 纳管代码仓库。",
+      empty_sections: "暂无侧边栏分组记录。当同步包含 Codex/桌面端侧边栏分组的会话时会自动出现。",
+      empty_conflicts: "当前无隔离冲突——主会话链完全干净。仅当未装 Hook 的工具在持锁期间并发改写同一会话时才会出现在此。",
+      empty_skills: "尚未扫描到 Skills——点击上方“立即扫描各端资源”即可只读盘点 Claude Code / Codex / Antigravity / Gemini CLI / Magpie 库中的全部 Skills。",
+      empty_mcp: "尚未扫描到 MCP 服务——点击上方“立即扫描各端资源”即可盘点各端已配置的脱敏 MCP 服务。",
+      empty_rules: "尚未扫描到全局/项目规则——点击上方“立即扫描各端资源”即可盘点 GEMINI.md / AGENTS.md / CLAUDE.md。",
+      empty_plugins: "尚未扫描到插件——点击上方“立即扫描各端资源”即可盘点已安装的 Claude / 各端插件。",
+      empty_schedules: "尚未注册定时任务。可通过终端 `nms schedule register` 注册，新任务默认暂停，审批后在此触发或由后台自动调度。",
+      empty_runs: "暂无定时任务运行记录。任务审批启用并到达时间槽（或手动点击“检查并触发到期任务”）后将显示执行日志。",
+      empty_activity: "暂无实时写入动态。执行 `nms file-op` / `nms file-batch` 或点击“立即同步”即可实时查看文件写入与跨端投影预览。",
+      views: {
+        "panel-overview": ["总览与实时动态", "实时预览文件事务写入、跨端同步投影、写前备份、当前写锁与延迟投影状态。"],
+        "panel-sessions": ["会话与全文检索", "追踪每条规范会话的原始来源端、原生线程 ID 与完整时间线。"],
+        "panel-conflicts": ["并发冲突隔离", "安全审阅并处理未挂钩并发写入产生的冲突增量，保护主会话链。"],
+        "panel-resources": ["统一资源中心", "只读盘点本机各端的 Skills、脱敏 MCP 服务、规则指令与插件治理状态。"],
+        "panel-schedules": ["定时任务与清理 GC", "一键执行状态收敛、Magpie 安全跨端清理预演/执行、SQLite WAL 维护与单执行器定时调度。"],
+        "panel-about": ["关于 Nexus Memory System", "版本信息、本机运行路径、全部 7 个 CLI/守护进程命令与三方命名空间隔离说明。"]
+      }
+    }
+  };
+
+  function detectDefaultLang() {
+    try {
+      const saved = localStorage.getItem("nms_cc_lang");
+      if (saved === "zh" || saved === "en") return saved;
+    } catch (_) {}
+    const nav = (navigator.language || "").toLowerCase();
+    return nav.startsWith("zh") ? "zh" : "en";
+  }
+
+  let lang = detectDefaultLang();
+  function t(key) {
+    return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || key;
+  }
+
+  function applyI18n() {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      const k = el.getAttribute("data-i18n");
+      if (k) el.textContent = t(k);
+    });
+    const searchInput = document.getElementById("search-input");
+    if (searchInput) {
+      searchInput.placeholder = lang === "zh"
+        ? "全文检索消息内容、工具调用、会话标题（支持中英文）…"
+        : "Full-text search messages, tool calls, titles (English & 中文)…";
+    }
+    const resFilter = document.getElementById("resource-filter");
+    if (resFilter) {
+      resFilter.placeholder = lang === "zh" ? "按名称过滤资源…" : "Filter resources…";
+    }
+    document.querySelectorAll(".lang-opt").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-lang-set") === lang ? "true" : "false");
+    });
+    const vm = (I18N[lang].views || I18N.en.views)[activePanelId];
+    if (vm) {
+      document.getElementById("view-title").textContent = vm[0];
+      document.getElementById("view-subtitle").textContent = vm[1];
+    }
+    if (state) renderAll();
+  }
+
+  function setLang(next) {
+    lang = next === "zh" ? "zh" : "en";
+    try { localStorage.setItem("nms_cc_lang", lang); } catch (_) {}
+    applyI18n();
+  }
+
+  document.querySelectorAll(".lang-opt").forEach((btn) => {
+    btn.addEventListener("click", () => setLang(btn.getAttribute("data-lang-set")));
+  });
+
+  const HARNESS_META = {
+    "t3code":         { label: "T3 Code",        code: "T3", bg: "#0ea5e9" },
+    "claude-code":    { label: "Claude Code",    code: "CC", bg: "#d97706" },
+    "claude-desktop": { label: "Claude Desktop", code: "CD", bg: "#b45309" },
+    "codex":          { label: "Codex",          code: "CX", bg: "#10b981" },
+    "antigravity":    { label: "Antigravity",    code: "AG", bg: "#6366f1" },
+    "cursor":         { label: "Cursor",         code: "CU", bg: "#475569" },
+    "opencode":       { label: "OpenCode",       code: "OC", bg: "#0f766e" },
+    "gemini-cli":     { label: "Gemini CLI",     code: "GM", bg: "#2563eb" },
+    "pi":             { label: "Pi Agent",       code: "PI", bg: "#9333ea" },
+    "workbuddy":      { label: "WorkBuddy",      code: "WB", bg: "#0284c7" },
+    "zed":            { label: "Zed",            code: "ZD", bg: "#334155" },
+    "kiro":           { label: "Kiro",           code: "KR", bg: "#7c3aed" },
+    "goose":          { label: "Goose",          code: "GS", bg: "#64748b" },
+    "dsh":            { label: "DSH",            code: "DS", bg: "#3b82f6" },
+    "magpie-library": { label: "Magpie Library", code: "MG", bg: "#ec4899" },
+    "workspace":      { label: "Workspace",      code: "FS", bg: "#0ea5e9" }
+  };
+
+  function harnessMeta(id) {
+    if (HARNESS_META[id]) return HARNESS_META[id];
+    const clean = String(id || "?").trim();
+    const parts = clean.split(/[-_]/).filter(Boolean);
+    const code = (parts.length >= 2 ? (parts[0][0] + parts[1][0]) : clean.slice(0, 2)).toUpperCase();
+    return { label: clean, code, bg: "#475569" };
+  }
+
+  function esc(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtBytes(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return b + " B";
+    if (b < 1024 * 1024) {
+      const kb = b / 1024;
+      return (kb >= 100 ? Math.round(kb) : kb.toFixed(1)) + " KB";
+    }
+    return (b / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function fmtRelTime(ms) {
+    if (!ms) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
+    if (diffSec < 60) return lang === "zh" ? "刚刚" : "just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + (lang === "zh" ? " 分钟前" : "m ago");
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + (lang === "zh" ? " 小时前" : "h ago");
+    return Math.floor(diffSec / 86400) + (lang === "zh" ? " 天前" : "d ago");
+  }
+
+  function fmtClock(dateObj) {
+    const d = dateObj || new Date();
+    const pad = (x) => String(x).padStart(2, "0");
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+
+  function basename(p) {
+    if (!p) return "";
+    const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "");
+    const idx = norm.lastIndexOf("/");
+    return idx >= 0 ? norm.slice(idx + 1) : norm;
+  }
+
+  function renderHarnessChip(hid, extraCls) {
+    const m = harnessMeta(hid);
+    return `<span class="harness-chip ${extraCls || ""}">` +
+      `<span class="harness-glyph" style="background:${m.bg};">${esc(m.code)}</span>` +
+      `<span>${esc(m.label)}</span></span>`;
+  }
+
+  function showToast(msg, isError) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isError ? " error" : "");
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => { el.className = "toast"; }, 4500);
+  }
+
+  function pulseLiveDot() {
+    const dot = document.getElementById("refresh-pulse");
+    if (!dot) return;
+    dot.classList.add("flash");
+    setTimeout(() => dot.classList.remove("flash"), 450);
+  }
+
+  function setTheme(mode) {
+    const valid = mode === "light" || mode === "dark" ? mode : "system";
+    document.documentElement.setAttribute("data-theme", valid);
+    try { localStorage.setItem("nms_cc_theme", valid); } catch (_) {}
+    document.querySelectorAll(".theme-opt").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-theme-set") === valid ? "true" : "false");
+    });
+  }
+  try {
+    setTheme(localStorage.getItem("nms_cc_theme") || localStorage.getItem("nexus_cc_theme") || "system");
+  } catch (_) {
+    setTheme("system");
+  }
+  document.querySelectorAll(".theme-opt").forEach((btn) => {
+    btn.addEventListener("click", () => setTheme(btn.getAttribute("data-theme-set")));
+  });
+
+  async function api(method, path, body) {
+    const opts = {
+      method,
+      headers: { "Authorization": "Bearer " + TOKEN }
+    };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (_) {}
+    if (!res.ok) {
+      throw new Error((parsed && parsed.error) || text || ("HTTP " + res.status));
+    }
+    return parsed;
+  }
+
+  function activateTab(panelId) {
+    activePanelId = panelId;
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const sel = btn.getAttribute("data-panel") === panelId;
+      btn.setAttribute("aria-selected", sel ? "true" : "false");
+    });
+    document.querySelectorAll(".panel").forEach((p) => {
+      p.classList.toggle("active", p.id === panelId);
+    });
+    const vm = (I18N[lang].views || I18N.en.views)[panelId];
+    if (vm) {
+      document.getElementById("view-title").textContent = vm[0];
+      document.getElementById("view-subtitle").textContent = vm[1];
+    }
+  }
+
+  window.__nmsOpenAbout = function() {
+    activateTab("panel-about");
+  };
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.getAttribute("data-panel")));
+  });
+
+  document.getElementById("btn-quick-search").addEventListener("click", () => {
+    activateTab("panel-sessions");
+    document.getElementById("search-input").focus();
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      activateTab("panel-sessions");
+      document.getElementById("search-input").focus();
+    }
+  });
+
+  async function refreshStatus(isAuto) {
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    try {
+      const next = await api("GET", "/api/status");
+      state = next;
+      if (next.version_sig) lastVersionSig = next.version_sig;
+      document.getElementById("refresh-clock").textContent = fmtClock(new Date());
+      if (isAuto) pulseLiveDot();
+      renderAll();
+      if (inspectedSessionId && activePanelId === "panel-sessions") {
+        inspectSession(inspectedSessionId, true).catch(() => {});
+      }
+      const resCount = (next.skills || []).length + (next.mcp_servers || []).length +
+        (next.rules || []).length + (next.plugins || []).length;
+      if (!autoResourceScanAttempted && resCount === 0) {
+        autoResourceScanAttempted = true;
+        api("POST", "/api/resources/scan", {})
+          .then((scanRes) => {
+            const r = (scanRes && scanRes.report) || {};
+            const total = (r.skills_registered || 0) + (r.mcp_servers_registered || 0) +
+              (r.rules_registered || 0) + (r.plugins_registered || 0);
+            if (total > 0) {
+              refreshStatus(true).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+    } finally {
+      refreshInFlight = false;
+    }
+  }
+
+  function getSavedRefreshMode() {
+    try {
+      const v = localStorage.getItem("nms_cc_refresh");
+      if (v !== null && ["auto", "2000", "5000", "15000", "30000", "0"].includes(v)) return v;
+    } catch (_) {}
+    return "auto";
+  }
+
+  function setupAutoRefresh(mode) {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    try { localStorage.setItem("nms_cc_refresh", mode); } catch (_) {}
+    const sel = document.getElementById("refresh-mode");
+    if (sel && sel.value !== mode) sel.value = mode;
+    const dot = document.getElementById("refresh-pulse");
+    if (dot) dot.classList.toggle("paused", mode === "0");
+
+    if (mode === "0") return;
+    if (mode === "auto") {
+      refreshTimer = setInterval(async () => {
+        if (document.hidden || refreshInFlight) return;
+        try {
+          const v = await api("GET", "/api/version");
+          if (v && v.version_sig && v.version_sig !== lastVersionSig) {
+            await refreshStatus(true);
+          }
+        } catch (_) {}
+      }, 1500);
+      return;
+    }
+    const ms = Number(mode);
+    if (ms >= 1000) {
+      refreshTimer = setInterval(() => {
+        if (!document.hidden) refreshStatus(true).catch(() => {});
+      }, ms);
+    }
+  }
+
+  document.getElementById("refresh-mode").addEventListener("change", (e) => {
+    const mode = e.target.value;
+    setupAutoRefresh(mode);
+    showToast(
+      lang === "zh"
+        ? (mode === "auto" ? "已切换为：数据变更自动触发刷新" : mode === "0" ? "已切换为：仅手动刷新" : ("已设置每 " + (Number(mode) / 1000) + " 秒自动刷新"))
+        : (mode === "auto" ? "Auto-refresh on change enabled" : mode === "0" ? "Auto-refresh disabled (manual only)" : ("Auto-refresh every " + (Number(mode) / 1000) + "s")),
+      false
+    );
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && getSavedRefreshMode() !== "0") {
+      refreshStatus(true).catch(() => {});
+    }
+  });
+
+  function sessionOrigins(s) {
+    if (Array.isArray(s.origin_harnesses) && s.origin_harnesses.length > 0) return s.origin_harnesses;
+    return Array.isArray(s.harnesses) ? s.harnesses : [];
+  }
+
+  function renderLiveActivity() {
+    const host = document.getElementById("live-activity-list");
+    if (!host || !state) return;
+    const act = state.live_activity || {};
+    const items = [];
+
+    (act.file_ops || []).forEach((fo) => {
+      items.push({ kind: "file_op", ts: Number(fo.recorded_at_ms || 0), data: fo });
+    });
+    (act.projected_writes || []).forEach((pw) => {
+      items.push({ kind: "projection", ts: Number(pw.recorded_at_ms || 0), data: pw });
+    });
+    (act.recent_backups || []).forEach((bk) => {
+      items.push({ kind: "backup", ts: Number(bk.created_at_ms || 0), data: bk });
+    });
+    (act.recent_turns || []).forEach((tn) => {
+      items.push({ kind: "turn", ts: Number(tn.updated_at_ms || 0), data: tn });
+    });
+
+    items.sort((a, b) => b.ts - a.ts);
+    const filtered = activeActivityFilter === "all"
+      ? items.slice(0, 35)
+      : items.filter((it) => it.kind === activeActivityFilter).slice(0, 35);
+
+    document.querySelectorAll("#activity-filter-pills button[data-act-filter]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-act-filter") === activeActivityFilter ? "true" : "false");
+    });
+
+    if (filtered.length === 0) {
+      host.innerHTML = `<div class="empty">${esc(t("empty_activity"))}</div>`;
+      return;
+    }
+
+    host.innerHTML = filtered.map((it) => {
+      if (it.kind === "file_op") {
+        const d = it.data;
+        const paths = (d.ops || []).map((o) => o.path).filter(Boolean);
+        const headline = paths.length > 0
+          ? (paths[0] + (paths.length > 1 ? ` (+${paths.length - 1})` : ""))
+          : (d.workspace_root || d.tx_id);
+        const stCls = d.status === "committed" ? "ok" : (d.status === "dry_run" ? "accent" : "err");
+        const opRows = (d.ops || []).map((o) => {
+          const sha = o.after_sha256 ? String(o.after_sha256).slice(0, 10) : "-";
+          return `<div class="activity-op-row">` +
+            `<span><span class="pill subtle">${esc(o.op)}</span> ${esc(o.path)}${o.destination ? " → " + esc(o.destination) : ""}</span>` +
+            `<span>${esc(o.status)} · ${o.bytes_written != null ? fmtBytes(o.bytes_written) + " · " : ""}sha:${esc(sha)}</span>` +
+            `</div>`;
+        }).join("");
+        return `<details class="activity-item">
+          <summary>
+            <div class="activity-main">
+              <span class="pill ${stCls}">FILE-OP · ${esc(d.mode || "atomic")}</span>
+              <span class="activity-path" title="${esc(d.workspace_root || "")}">${esc(headline)}</span>
+            </div>
+            <div class="activity-meta">
+              <span class="pill subtle">${esc(d.succeeded_count || 0)}/${esc(d.total_ops || 0)} ok</span>
+              <span>${esc(fmtRelTime(it.ts))}</span>
+            </div>
+          </summary>
+          <div class="activity-detail">
+            <div><strong>${lang === "zh" ? "工作区" : "Workspace"}:</strong> <span class="mono">${esc(d.workspace_root || "")}</span> · <span class="mono">${esc(d.tx_id || "")}</span></div>
+            ${opRows}
+          </div>
+        </details>`;
+      }
+      if (it.kind === "projection") {
+        const d = it.data;
+        return `<details class="activity-item">
+          <summary>
+            <div class="activity-main">
+              <span class="pill accent">${lang === "zh" ? "同步写入" : "SYNC WRITE"}</span>
+              ${renderHarnessChip(d.harness_hint || "workspace")}
+              <span class="activity-path" title="${esc(d.native_locator || "")}">${esc(basename(d.native_locator || ""))}</span>
+            </div>
+            <div class="activity-meta">
+              <span class="mono">#${esc(d.projected_sequence)} · ${esc(fmtBytes(d.content_byte_len || 0))}</span>
+              <span>${esc(fmtRelTime(it.ts))}</span>
+            </div>
+          </summary>
+          <div class="activity-detail">
+            <div><strong>${lang === "zh" ? "目标文件" : "Target File"}:</strong> <span class="mono">${esc(d.native_locator || "")}</span></div>
+            <div><strong>SHA-256:</strong> <span class="mono">${esc(d.content_sha256 || "")}</span></div>
+          </div>
+        </details>`;
+      }
+      if (it.kind === "backup") {
+        const d = it.data;
+        return `<details class="activity-item">
+          <summary>
+            <div class="activity-main">
+              <span class="pill subtle">${lang === "zh" ? "写前备份" : "BACKUP"}</span>
+              ${renderHarnessChip(d.harness_hint || "workspace")}
+              <span class="activity-path" title="${esc(d.target_path || "")}">${esc(basename(d.target_path || ""))}</span>
+            </div>
+            <div class="activity-meta">
+              <span class="mono">${esc(fmtBytes(d.size_bytes || 0))}</span>
+              <span>${esc(fmtRelTime(it.ts))}</span>
+            </div>
+          </summary>
+          <div class="activity-detail">
+            <div><strong>${lang === "zh" ? "原始文件" : "Source File"}:</strong> <span class="mono">${esc(d.target_path || "")}</span></div>
+            <div><strong>${lang === "zh" ? "快照 ID" : "Snapshot"}:</strong> <span class="mono">${esc(d.snapshot_id || "")}</span> · sha:<span class="mono">${esc(String(d.content_sha256 || "").slice(0, 12))}</span></div>
+          </div>
+        </details>`;
+      }
+      const d = it.data;
+      return `<details class="activity-item">
+        <summary>
+          <div class="activity-main">
+            <span class="pill ok">${lang === "zh" ? "对话增量" : "TURN"} #${esc(d.sequence)}</span>
+            <span class="pill subtle">${esc(d.role)}</span>
+            <span class="activity-path">${esc(d.session_title || d.session_id)}</span>
+          </div>
+          <div class="activity-meta">
+            <span>${esc(d.recorded_at || fmtRelTime(it.ts))}</span>
+            <button class="btn sm" type="button" data-action="inspect-session" data-sid="${esc(d.session_id)}">${lang === "zh" ? "查看" : "Inspect"}</button>
+          </div>
+        </summary>
+        <div class="activity-detail">
+          <div class="snippet">${esc(d.preview || "")}</div>
+        </div>
+      </details>`;
+    }).join("");
+  }
+
+  function renderAbout() {
+    const info = (state && state.app_info) || {};
+    const ver = info.version || "1.x";
+    const vp = document.getElementById("about-version-pill");
+    if (vp) vp.textContent = "v" + ver;
+    const navVp = document.getElementById("nav-version-pill");
+    if (navVp) navVp.textContent = "v" + ver;
+
+    const rows = [
+      [lang === "zh" ? "应用名称与版本" : "Application & Version", (info.name || "Nexus Memory System") + " v" + ver],
+      ["Bundle ID", info.bundle_id || "io.nexusmemory.system.desktop"],
+      [lang === "zh" ? "Rust 核心 Crate" : "Rust Core Crate", info.crate_name || "nexus-memory-system-core"],
+      [lang === "zh" ? "守护进程状态 (nmsd)" : "Daemon Status (nmsd)", info.daemon_running ? (lang === "zh" ? "运行中 (在线)" : "Running (Online)") : (lang === "zh" ? "离线 / 独立模式" : "Offline / Standalone")],
+      [lang === "zh" ? "本地数据目录" : "Data Directory", info.data_dir || "~/.nexus-memory-system"],
+      [lang === "zh" ? "IPC Socket 路径" : "IPC Socket Path", info.socket_path || "~/.nexus-memory-system/run/nmsd.sock"],
+      [lang === "zh" ? "Keychain 服务名" : "Keychain Service", info.keychain_service || "io.nexusmemory.system.vault"],
+      [lang === "zh" ? "LaunchAgent 标签" : "LaunchAgent Label", info.launchagent_label || "io.nexusmemory.system.daemon"],
+      [lang === "zh" ? "CLI 命令入口" : "CLI Commands", (info.cli_commands || ["nexus-memory-system", "nms"]).join(", ")],
+      [lang === "zh" ? "后台与辅助组件" : "Daemon & Helpers", [].concat(info.daemon_commands || [], info.helper_commands || []).join(", ")],
+      [lang === "zh" ? "开源协议" : "License", info.license || "MIT"],
+      [lang === "zh" ? "代码仓库" : "Repository", info.repo_url || "https://github.com/DestroyedTeam/NexusMemory"]
+    ];
+    const host = document.getElementById("about-kv");
+    if (host) {
+      host.innerHTML = rows.map(([k, v]) =>
+        `<div class="about-kv-item"><div class="about-kv-k">${esc(k)}</div><div class="about-kv-v">${esc(v)}</div></div>`
+      ).join("");
+    }
+  }
+
+  function renderSessionList() {
+    const sessions = (state && state.sessions) || [];
+    const mainSessions = sessions.filter((s) => !s.is_subagent);
+    const subSessions = sessions.filter((s) => !!s.is_subagent);
+
+    if (!userChangedScope) {
+      activeScopeFilter = (mainSessions.length > 0 && subSessions.length > 0) ? "main" : "all";
+    }
+
+    document.getElementById("cnt-main").textContent = String(mainSessions.length);
+    document.getElementById("cnt-sub").textContent = String(subSessions.length);
+    document.getElementById("cnt-all").textContent = String(sessions.length);
+    document.querySelectorAll(".seg-inline button").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-scope") === activeScopeFilter ? "true" : "false");
+    });
+
+    const originCounts = {};
+    sessions.forEach((s) => {
+      sessionOrigins(s).forEach((h) => { originCounts[h] = (originCounts[h] || 0) + 1; });
+    });
+    const sortedOrigins = Object.keys(originCounts).sort((a, b) => originCounts[b] - originCounts[a]);
+    const filterHost = document.getElementById("origin-filter-pills");
+    const allOriginsLabel = lang === "zh" ? "全部来源" : "All Origins";
+    filterHost.innerHTML =
+      `<button type="button" class="harness-chip filter-chip" data-origin="" aria-pressed="${activeOriginFilter === "" ? "true" : "false"}">` +
+      `<span class="harness-glyph" style="background:var(--accent);color:var(--accent-fg);">★</span><span>${allOriginsLabel} (${sessions.length})</span></button>` +
+      sortedOrigins.map((h) => {
+        const m = harnessMeta(h);
+        const pressed = activeOriginFilter === h ? "true" : "false";
+        return `<button type="button" class="harness-chip filter-chip" data-origin="${esc(h)}" aria-pressed="${pressed}">` +
+          `<span class="harness-glyph" style="background:${m.bg};">${esc(m.code)}</span>` +
+          `<span>${esc(m.label)} (${originCounts[h]})</span></button>`;
+      }).join("");
+
+    const projectFilter = document.getElementById("search-project").value;
+    const filtered = sessions.filter((s) => {
+      if (activeScopeFilter === "main" && s.is_subagent) return false;
+      if (activeScopeFilter === "subagents" && !s.is_subagent) return false;
+      if (activeOriginFilter && !sessionOrigins(s).includes(activeOriginFilter)) return false;
+      if (projectFilter && s.project_id !== projectFilter) return false;
+      return true;
+    });
+
+    document.getElementById("sessions-visible-pill").textContent =
+      lang === "zh" ? ("显示 " + filtered.length + " / " + sessions.length) : (filtered.length + " of " + sessions.length + " shown");
+    const listEl = document.getElementById("sessions-list");
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="empty">${lang === "zh" ? "当前筛选条件下没有匹配的规范会话。" : "No canonical sessions match the current origin / project filter."}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map((s) => {
+      const title = s.display_title || s.title || s.session_id;
+      const origins = sessionOrigins(s);
+      const mirrors = Array.isArray(s.projected_harnesses) ? s.projected_harnesses : [];
+      const wsName = basename(s.workspace_cwd || "") || s.project_id || "";
+      const isSelected = inspectedSessionId === s.session_id;
+      const preview = s.preview_text && s.preview_text !== title ? s.preview_text : "";
+      const mirrorTitle = mirrors.length > 0 ? ((lang === "zh" ? "已同步镜像: " : "Synced mirrors: ") + mirrors.join(", ")) : "";
+      return `<article class="session-row${isSelected ? " selected" : ""}" data-select-sid="${esc(s.session_id)}">
+        <div class="session-row-top">
+          <div style="min-width:0;flex:1;">
+            <div class="session-title">${esc(title)}</div>
+            ${preview ? `<div class="session-preview">${esc(preview)}</div>` : ""}
+          </div>
+          <div class="actions" style="flex-shrink:0;">
+            ${s.is_locked ? `<span class="pill err">${lang === "zh" ? "写锁中" : "Write-Locked"}</span>` : `<span class="pill ok">${lang === "zh" ? "已解锁" : "Unlocked"}</span>`}
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(s.session_id)}">${lang === "zh" ? "详情" : "Inspect"}</button>
+            <button class="btn primary sm" data-action="fork-session" data-sid="${esc(s.session_id)}">${lang === "zh" ? "分叉" : "Fork"}</button>
+          </div>
+        </div>
+        <div class="session-meta-row">
+          <div class="session-chips">
+            ${origins.map((h) => renderHarnessChip(h)).join("") || `<span class="pill subtle">${lang === "zh" ? "仅规范库" : "canonical only"}</span>`}
+            ${mirrors.length > 0 ? `<span class="pill subtle" title="${esc(mirrorTitle)}">+${mirrors.length} ${lang === "zh" ? "端镜像" : "synced mirrors"}</span>` : ""}
+            ${wsName ? `<span class="pill subtle" title="${esc(s.workspace_cwd || "")}">${esc(wsName)}</span>` : ""}
+            ${s.is_subagent ? `<span class="pill warn">${lang === "zh" ? "子代理" : "Subagent"}</span>` : ""}
+            ${s.relation_kind && s.relation_kind !== "subagent" ? `<span class="pill accent">${esc(s.relation_kind)}</span>` : ""}
+          </div>
+          <div class="session-id-tag">
+            ${esc(s.session_id.slice(0, 18))}${s.session_id.length > 18 ? "…" : ""} · #${esc(s.head_sequence)}${s.updated_at_ms ? " · " + fmtRelTime(s.updated_at_ms) : ""}
+          </div>
+        </div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderResources() {
+    if (!state) return;
+    const filterEl = document.getElementById("resource-filter");
+    const q = (filterEl ? filterEl.value : "").trim().toLowerCase();
+    const matchQ = (txt) => !q || String(txt || "").toLowerCase().includes(q);
+
+    const skills = (state.skills || []).filter((sk) => matchQ(sk.skill_name + " " + sk.description + " " + sk.source_harness));
+    document.getElementById("skills-tbody").innerHTML = skills.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_skills"))}</td></tr>`
+      : skills.map((sk) => `<tr>
+          <td><strong>${esc(sk.skill_name)}</strong><div class="kpi-s">${esc(sk.description)}</div></td>
+          <td><span class="pill subtle">${esc(sk.scope)}</span></td>
+          <td>${renderHarnessChip(sk.source_harness)}</td>
+          <td class="mono">${(sk.files || []).length}</td>
+        </tr>`).join("");
+
+    const mcps = (state.mcp_servers || []).filter((m) => matchQ(m.server_name + " " + (m.command || m.url || "") + " " + m.transport));
+    document.getElementById("mcp-tbody").innerHTML = mcps.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_mcp"))}</td></tr>`
+      : mcps.map((m) => `<tr>
+          <td><strong>${esc(m.server_name)}</strong><div class="mono">${esc(m.command || m.url || "")}</div></td>
+          <td><span class="pill subtle">${esc(m.transport)}</span></td>
+          <td><span class="pill subtle">${esc(m.scope)}</span></td>
+          <td><span class="pill ok">${(m.stripped_secret_keys || []).length} ${lang === "zh" ? "项已脱敏" : "stripped"}</span></td>
+        </tr>`).join("");
+
+    const rules = (state.rules || []).filter((r) => matchQ(r.rule_key + " " + r.source_harness + " " + (r.content_md || "")));
+    document.getElementById("rules-tbody").innerHTML = rules.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_rules"))}</td></tr>`
+      : rules.map((r) => `<tr>
+          <td class="mono">${esc(r.rule_key)}</td>
+          <td><span class="pill subtle">${esc(r.scope)}</span></td>
+          <td>${renderHarnessChip(r.source_harness)}</td>
+          <td class="snippet">${esc((r.content_md || "").slice(0, 120))}</td>
+        </tr>`).join("");
+
+    const plugins = (state.plugins || []).filter((p) => matchQ(p.name + " " + p.plugin_id + " " + p.tier));
+    document.getElementById("plugins-tbody").innerHTML = plugins.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_plugins"))}</td></tr>`
+      : plugins.map((p) => `<tr>
+          <td><strong>${esc(p.name)}</strong><div class="mono">${esc(p.plugin_id)}</div></td>
+          <td><span class="pill subtle">${esc(p.tier)}</span></td>
+          <td>${p.enabled ? `<span class="pill ok">${lang === "zh" ? "已启用" : "Enabled"}</span>` : `<span class="pill warn">${lang === "zh" ? "已禁用" : "Disabled"}</span>`}</td>
+          <td>
+            <button class="btn ${p.enabled ? "warn" : "ok"} sm" data-action="toggle-plugin" data-pid="${esc(p.plugin_id)}" data-next="${p.enabled ? "false" : "true"}">
+              ${p.enabled ? (lang === "zh" ? "禁用" : "Disable") : (lang === "zh" ? "审批启用" : "Approve")}
+            </button>
+          </td>
+        </tr>`).join("");
+  }
+
+  function renderAll() {
+    if (!state) return;
+    const d = state.doctor || {};
+    const info = state.app_info || {};
+    document.getElementById("schema-badge").textContent = "Schema v" + (d.schema_version || 7) + " · FTS5";
+    document.getElementById("kpi-sessions").textContent = String(d.session_count || 0);
+    document.getElementById("kpi-bindings").textContent =
+      lang === "zh"
+        ? ((d.event_count || 0) + " 条事件 · " + (d.binding_count || 0) + " 条多端绑定")
+        : ((d.event_count || 0) + " events · " + (d.binding_count || 0) + " bindings");
+
+    const daemonPill = document.getElementById("daemon-status-pill");
+    if (daemonPill) {
+      daemonPill.className = "pill " + (info.daemon_running ? "ok" : "warn");
+      daemonPill.textContent = info.daemon_running
+        ? (lang === "zh" ? "● nmsd 后台守护运行中" : "● nmsd Daemon Running")
+        : (lang === "zh" ? "○ nmsd 未连接 (本机直读)" : "○ nmsd Standalone Mode");
+    }
+    const meshStrip = document.getElementById("mesh-harnesses-strip");
+    if (meshStrip) {
+      const hs = new Set();
+      (state.session_meshes || []).forEach((m) => (m.harnesses || []).forEach((h) => hs.add(h)));
+      meshStrip.innerHTML = hs.size > 0
+        ? Array.from(hs).map((h) => renderHarnessChip(h)).join(" ")
+        : `<span class="pill subtle">${lang === "zh" ? "未配置实时监听 Mesh" : "No watch mesh registered"}</span>`;
+    }
+
+    const locks = state.active_locks || [];
+    document.getElementById("kpi-locks").textContent = String(locks.length);
+    const navLocks = document.getElementById("nav-locks-cnt");
+    navLocks.textContent = String(locks.length);
+    navLocks.className = "nav-count" + (locks.length > 0 ? " ok" : "");
+
+    const cCount = (state.conflicts || []).length;
+    const kpiC = document.getElementById("kpi-conflicts");
+    kpiC.textContent = String(cCount);
+    kpiC.style.color = cCount > 0 ? "var(--warn)" : "var(--ok)";
+    const tabC = document.getElementById("tab-conflicts-cnt");
+    tabC.textContent = String(cCount);
+    tabC.className = "nav-count" + (cCount > 0 ? " warn" : "");
+
+    const resTotal = (state.skills || []).length + (state.mcp_servers || []).length +
+      (state.rules || []).length + (state.plugins || []).length;
+    document.getElementById("kpi-resources").textContent =
+      (state.skills || []).length + " / " + (state.mcp_servers || []).length + " / " +
+      (state.rules || []).length + " / " + (state.plugins || []).length;
+    document.getElementById("nav-resources-cnt").textContent = String(resTotal);
+    document.getElementById("nav-sessions-cnt").textContent = String((state.sessions || []).length);
+    document.getElementById("nav-schedules-cnt").textContent = String((state.schedules || []).length);
+
+    document.getElementById("kpi-rss").textContent = fmtBytes((d.process_max_rss_kib || 0) * 1024);
+    document.getElementById("kpi-storage-sub").textContent =
+      (lang === "zh" ? "备份 " : "Bak ") + fmtBytes(d.total_backup_bytes || 0) + " · CAS " + fmtBytes(d.total_cas_bytes || 0);
+
+    const sessionTitleMap = {};
+    (state.sessions || []).forEach((s) => {
+      sessionTitleMap[s.session_id] = s.display_title || s.title || s.session_id;
+    });
+
+    renderLiveActivity();
+    renderAbout();
+
+    const defList = state.deferred_projections || [];
+    document.getElementById("deferred-cnt").textContent =
+      lang === "zh" ? (defList.length + " 条待冲刷") : (defList.length + " pending");
+    document.getElementById("deferred-tbody").innerHTML = defList.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_deferred"))}</td></tr>`
+      : defList.map((df) => `<tr>
+          <td><strong>${esc(sessionTitleMap[df.session_id] || df.session_id)}</strong><div class="mono">${esc(df.session_id)}</div> ${renderHarnessChip(df.target_harness)}</td>
+          <td class="mono">${esc(df.target_path)}</td>
+          <td class="mono">#${esc(df.queued_head_sequence)}</td>
+          <td><span class="pill warn">${esc(df.reason)}</span></td>
+        </tr>`).join("");
+
+    document.getElementById("locks-tbody").innerHTML = locks.length === 0
+      ? `<tr><td colspan="5" class="empty">${esc(t("empty_locks"))}</td></tr>`
+      : locks.map((l) => `<tr>
+          <td><strong>${esc(sessionTitleMap[l.session_id] || l.session_id)}</strong><div class="mono">${esc(l.session_id)}</div></td>
+          <td>${renderHarnessChip(l.harness_id)}</td>
+          <td class="mono">${esc(l.actor_id)} (pid=${esc(l.owner_pid)})</td>
+          <td class="mono">#${esc(l.fencing_token)}</td>
+          <td class="actions">
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(l.session_id)}">${lang === "zh" ? "详情" : "Inspect"}</button>
+            <button class="btn sm" data-action="fork-session" data-sid="${esc(l.session_id)}">${lang === "zh" ? "分叉" : "Fork"}</button>
+            <button class="btn danger sm" data-action="force-unlock" data-sid="${esc(l.session_id)}">${lang === "zh" ? "强制解锁" : "Force Unlock"}</button>
+          </td>
+        </tr>`).join("");
+
+    const projs = state.projects || [];
+    document.getElementById("projects-cnt-pill").textContent = String(projs.length);
+    document.getElementById("projects-tbody").innerHTML = projs.length === 0
+      ? `<tr><td colspan="2" class="empty">${esc(t("empty_projects"))}</td></tr>`
+      : projs.map((p) => `<tr>
+          <td><strong>${esc(p.title)}</strong><div class="mono">${esc(p.project_id)}</div></td>
+          <td class="mono">${esc(p.canonical_root_path)}</td>
+        </tr>`).join("");
+
+    const sel = document.getElementById("search-project");
+    const prevSel = sel.value;
+    sel.innerHTML = `<option value="">${lang === "zh" ? "全部项目" : "All Projects"}</option>` +
+      projs.map((p) => `<option value="${esc(p.project_id)}">${esc(p.title)} (${esc(p.project_id)})</option>`).join("");
+    sel.value = prevSel;
+
+    const secs = state.sections || [];
+    document.getElementById("sections-tbody").innerHTML = secs.length === 0
+      ? `<tr><td colspan="3" class="empty">${esc(t("empty_sections"))}</td></tr>`
+      : secs.map((s) => `<tr>
+          <td><strong>${esc(s.name)}</strong><div class="mono">${esc(s.section_id)}</div></td>
+          <td>${renderHarnessChip(s.source_origin)}</td>
+          <td class="mono">${(s.session_ids || []).length} ${lang === "zh" ? "条会话" : "session(s)"}</td>
+        </tr>`).join("");
+
+    renderSessionList();
+    renderResources();
+
+    const conflicts = state.conflicts || [];
+    document.getElementById("conflicts-tbody").innerHTML = conflicts.length === 0
+      ? `<tr><td colspan="4" class="empty">${esc(t("empty_conflicts"))}</td></tr>`
+      : conflicts.map((c) => {
+          let preview = c.raw_payload_json || "";
+          try {
+            const parsed = JSON.parse(c.raw_payload_json || "{}");
+            if (parsed && parsed.divergent_delta_preview) preview = parsed.divergent_delta_preview;
+          } catch (_) {}
+          return `<tr>
+            <td class="mono">${esc(c.conflict_id)}<div>${esc(c.session_id)}</div></td>
+            <td>${renderHarnessChip(c.source_harness)}</td>
+            <td><div><strong>${esc(c.reason)}</strong></div><div class="snippet">${esc(String(preview).slice(0, 240))}</div></td>
+            <td class="actions">
+              <button class="btn primary sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="promote_fork">${lang === "zh" ? "提升为新分叉" : "Promote to Fork"}</button>
+              <button class="btn danger sm" data-action="resolve-conflict" data-cid="${esc(c.conflict_id)}" data-mode="dismiss">${lang === "zh" ? "忽略" : "Dismiss"}</button>
+            </td>
+          </tr>`;
+        }).join("");
+
+    const scheds = state.schedules || [];
+    document.getElementById("schedules-tbody").innerHTML = scheds.length === 0
+      ? `<tr><td colspan="5" class="empty">${esc(t("empty_schedules"))}</td></tr>`
+      : scheds.map((sc) => `<tr>
+          <td><strong>${esc(sc.name)}</strong><div class="mono">${esc(sc.schedule_id)}</div></td>
+          <td class="mono">${esc(sc.trigger_kind)} (${esc(sc.trigger_expr)})</td>
+          <td>${renderHarnessChip(sc.active_executor_harness)}</td>
+          <td>${sc.enabled ? `<span class="pill ok">${lang === "zh" ? "已启用" : "Enabled"}</span>` : `<span class="pill warn">${lang === "zh" ? "已暂停" : "Disabled"}</span>`}</td>
+          <td>
+            <button class="btn ${sc.enabled ? "warn" : "ok"} sm" data-action="toggle-schedule" data-scid="${esc(sc.schedule_id)}" data-exec="${esc(sc.active_executor_harness)}" data-next="${sc.enabled ? "false" : "true"}">
+              ${sc.enabled ? (lang === "zh" ? "暂停" : "Pause") : (lang === "zh" ? "审批并启用" : "Approve & Enable")}
+            </button>
+          </td>
+        </tr>`).join("");
+
+    const runs = state.schedule_runs || [];
+    document.getElementById("runs-count-pill").textContent = runs.length + (lang === "zh" ? " 条记录" : " run(s)");
+    document.getElementById("schedule-runs-tbody").innerHTML = runs.length === 0
+      ? `<tr><td colspan="5" class="empty">${esc(t("empty_runs"))}</td></tr>`
+      : runs.slice(0, 30).map((r) => {
+          const pillCls = r.state === "completed" ? "ok" : (r.state === "failed" ? "err" : "warn");
+          return `<tr>
+            <td class="mono">${esc(r.run_id)}<div>${esc(r.schedule_id)}</div></td>
+            <td class="mono">${esc(r.scheduled_slot_utc)}</td>
+            <td>${renderHarnessChip(r.executor_harness)}</td>
+            <td><span class="pill ${pillCls}">${esc(r.state)}</span></td>
+            <td class="snippet">${esc(String(r.detail || "").slice(0, 180))}</td>
+          </tr>`;
+        }).join("");
+  }
+
+  async function inspectSession(sid, stayOnTab) {
+    const detail = await api("GET", "/api/sessions/" + encodeURIComponent(sid));
+    inspectedSessionId = sid;
+    document.getElementById("sessions-split").classList.add("has-inspector");
+    const box = document.getElementById("session-inspector");
+    box.style.display = "flex";
+
+    const title = detail.display_title || (detail.metadata && detail.metadata.title) || sid;
+    document.getElementById("inspector-title").textContent = title;
+    document.getElementById("inspector-meta").textContent =
+      sid + " · " + (detail.events || []).length + (lang === "zh" ? " 条事件" : " events") +
+      ((detail.metadata && detail.metadata.workspace_cwd) ? (" · " + detail.metadata.workspace_cwd) : "");
+
+    const origins = Array.isArray(detail.origin_bindings) && detail.origin_bindings.length > 0
+      ? detail.origin_bindings
+      : (detail.bindings || []);
+    const mirrors = Array.isArray(detail.projected_harnesses) ? detail.projected_harnesses : [];
+    const provEl = document.getElementById("inspector-provenance");
+    provEl.innerHTML =
+      `<div class="prov-title"><span>${lang === "zh" ? "原始来源" : "Origin Sources"} (${origins.length})</span>` +
+      `${detail.is_subagent ? `<span class="pill warn">${lang === "zh" ? "委托子代理" : "Delegated Subagent"}</span>` : `<span class="pill ok">${lang === "zh" ? "主会话" : "Primary Session"}</span>`}</div>` +
+      `<div class="prov-list">` +
+      (origins.length === 0
+        ? `<div class="empty" style="padding:2px 0;">${lang === "zh" ? "仅规范库（无外部绑定文件）" : "Canonical only (no bound native file)"}</div>`
+        : origins.map((b) => `<div class="prov-item">
+            <div class="prov-item-head">
+              ${renderHarnessChip(b.harness_id)}
+              <span class="mono">${esc(b.native_session_id)}</span>
+            </div>
+            <div class="prov-path">${esc(b.native_locator)}</div>
+          </div>`).join("")) +
+      `</div>` +
+      (mirrors.length > 0
+        ? `<div style="font-size:11px;color:var(--muted);">${lang === "zh" ? "已同步镜像" : "Synced mirrors"} (${mirrors.length}): <span class="mono">${esc(mirrors.join(", "))}</span></div>`
+        : "");
+
+    const tl = document.getElementById("inspector-timeline");
+    const events = detail.events || [];
+    tl.innerHTML = events.length === 0
+      ? `<div class="empty">${lang === "zh" ? "该会话暂无事件记录。" : "No events recorded in this session yet."}</div>`
+      : events.slice(-80).map((ev) => {
+          const role = (ev.payload && ev.payload.role) || ev.event_type;
+          const body = (ev.payload && (ev.payload.text || ev.payload.title)) || JSON.stringify(ev.payload || {});
+          const roleCls = role === "user" ? " role-user" : (role === "assistant" ? " role-assistant" : "");
+          return `<div class="turn${roleCls}">
+            <div class="turn-head"><span>#${esc(ev.sequence)} · <strong>${esc(role)}</strong> · ${esc(ev.actor_id)}</span><span class="mono">${esc(ev.recorded_at)}</span></div>
+            <div class="turn-body">${esc(body)}</div>
+          </div>`;
+        }).join("");
+
+    renderSessionList();
+    if (!stayOnTab) activateTab("panel-sessions");
+  }
+
+  async function doSearch(e) {
+    if (e) e.preventDefault();
+    const q = document.getElementById("search-input").value.trim();
+    const pid = document.getElementById("search-project").value;
+    const box = document.getElementById("search-results");
+    if (!q) {
+      box.innerHTML = "";
+      document.getElementById("search-status").textContent = lang === "zh" ? "就绪" : "Ready";
+      return;
+    }
+    const qs = new URLSearchParams({ q });
+    if (pid) qs.set("project_id", pid);
+    const data = await api("GET", "/api/search?" + qs.toString());
+    const hits = data.hits || [];
+    document.getElementById("search-status").textContent = hits.length + (lang === "zh" ? " 条命中" : " hit(s)");
+    box.innerHTML = hits.length === 0
+      ? `<div class="empty">${lang === "zh" ? "未检索到匹配的规范事件。" : "No matching canonical events found."}</div>`
+      : hits.map((h) => `<div class="hit">
+          <div class="hit-meta">
+            <strong>${esc(h.session_title)}</strong>
+            <span class="mono">${esc(h.session_id)} #${esc(h.sequence)}</span>
+            <span class="pill subtle">${esc(h.role)}</span>
+            <span class="pill ok">${esc(h.match_mode)}</span>
+            <button class="btn sm" data-action="inspect-session" data-sid="${esc(h.session_id)}">${lang === "zh" ? "查看" : "Inspect"}</button>
+          </div>
+          <div class="snippet">${esc(h.snippet)}</div>
+        </div>`).join("");
+  }
+
+  async function runGc() {
+    const res = await api("POST", "/api/gc", {});
+    const r = res.report || {};
+    document.getElementById("gc-summary").innerHTML =
+      `<span class="pill ok">${lang === "zh" ? "维护清理完成" : "GC Completed"}</span> ` +
+      `WAL busy=${esc(r.wal_checkpoint_busy)} · ${lang === "zh" ? "裁剪备份" : "Backups pruned"}=${esc(r.backups_pruned)} · ` +
+      `CAS=${esc(r.cas_blobs_pruned)} · ${lang === "zh" ? "孤立临时文件" : "Orphans deleted"}=${esc(r.orphan_tmps_deleted)} · ` +
+      `${lang === "zh" ? "峰值内存" : "Peak RSS"}=${fmtBytes((r.process_max_rss_kib || 0) * 1024)}`;
+    showToast(lang === "zh" ? "数据库维护清理已完成（WAL 已截断）。" : "Maintenance GC completed cleanly (WAL checkpointed).", false);
+    await refreshStatus();
+  }
+
+  async function runScanResources() {
+    showToast(lang === "zh" ? "正在只读扫描各端 Skills / MCP / 规则 / 插件…" : "Scanning harnesses for Skills, MCP, Rules & Plugins…", false);
+    const res = await api("POST", "/api/resources/scan", {});
+    const r = res.report || {};
+    showToast(
+      lang === "zh"
+        ? `扫描完成：Skills=${r.skills_registered || 0}，MCP=${r.mcp_servers_registered || 0}，规则=${r.rules_registered || 0}，插件=${r.plugins_registered || 0}`
+        : `Scan complete: Skills=${r.skills_registered || 0}, MCP=${r.mcp_servers_registered || 0}, Rules=${r.rules_registered || 0}, Plugins=${r.plugins_registered || 0}`,
+      false
+    );
+    await refreshStatus();
+  }
+
+  async function runWatchTick() {
+    const res = await api("POST", "/api/watch-tick", {});
+    const r = res.report || {};
+    showToast(
+      lang === "zh"
+        ? `即时同步完成 (${res.via || "direct"})：检查绑定=${r.checked_bindings || 0}，新入库=${r.ingested_events || 0}，投影=${r.projected_targets || 0}`
+        : `Sync tick done (${res.via || "direct"}): checked=${r.checked_bindings || 0}, ingested=${r.ingested_events || 0}, projected=${r.projected_targets || 0}`,
+      false
+    );
+    await refreshStatus();
+  }
+
+  async function runConverge() {
+    const res = await api("POST", "/api/converge", {});
+    const r = res.report || {};
+    document.getElementById("cross-gc-summary").innerHTML =
+      `<span class="pill ok">${lang === "zh" ? "状态收敛完成" : "Convergence Completed"}</span> ` +
+      `${lang === "zh" ? "扫描会话" : "Checked"}=${esc(r.sessions_checked || 0)} · ` +
+      `${lang === "zh" ? "归档/移除过期镜像" : "Mirrors converged"}=${esc((r.mirrors_archived || 0) + (r.mirrors_removed || 0))} · ` +
+      `${lang === "zh" ? "T3 已完结排除" : "T3 settled excluded"}=${esc(r.t3_excluded_cleaned || 0)}`;
+    showToast(lang === "zh" ? "权威状态收敛已完成。" : "Authoritative convergence completed.", false);
+    await refreshStatus();
+  }
+
+  async function runCrossGc(dryRun) {
+    if (!dryRun) {
+      const ok = window.confirm(
+        lang === "zh"
+          ? "确认执行跨端冗余清理？该操作仅清理冷/过期与临时会话，活跃会话和 Magpie 托管资源始终受保护。"
+          : "Execute cross-harness GC? Active sessions and Magpie-managed resources remain protected."
+      );
+      if (!ok) return;
+    }
+    const box = document.getElementById("cross-gc-summary");
+    box.innerHTML = `<span class="pill accent">${lang === "zh" ? (dryRun ? "正在计算预演计划…" : "正在执行跨端清理…") : (dryRun ? "Running Dry-Run preview…" : "Executing cross-harness GC…")}</span>`;
+    const res = await api("POST", "/api/gc/cross-harness", { dry_run: dryRun });
+    const r = res.report || {};
+    const perH = (r.harnesses || []).map((h) =>
+      `<div class="activity-op-row"><span><strong>${esc(h.harness)}</strong></span><span>${lang === "zh" ? "保留" : "kept"}=${esc(h.sessions_kept || 0)} · ${lang === "zh" ? "归档" : "archived"}=${esc(h.sessions_archived || 0)} · ${lang === "zh" ? "清理" : "deleted"}=${esc(h.sessions_deleted || 0)} · ${fmtBytes(h.bytes_reclaimed || 0)}</span></div>`
+    ).join("");
+    box.innerHTML =
+      `<div style="margin-bottom:6px;"><span class="pill ${dryRun ? "accent" : "ok"}">${dryRun ? (lang === "zh" ? "预演结果 (未写入磁盘)" : "Dry-Run Preview (0 writes)") : (lang === "zh" ? "跨端清理已完成" : "Cross-Harness GC Executed")}</span> ` +
+      `<strong>${lang === "zh" ? "可回收 / 已释放空间" : "Reclaimable / Reclaimed"}: ${fmtBytes(r.total_bytes_reclaimed || 0)}</strong> · ` +
+      `T3 leaks=${esc((r.t3_ephemeral_leaks_cleaned || []).length)}</div>${perH}`;
+    showToast(
+      lang === "zh"
+        ? (dryRun ? ("跨端清理预演完成：预计释放 " + fmtBytes(r.total_bytes_reclaimed || 0)) : ("跨端清理完成：已释放 " + fmtBytes(r.total_bytes_reclaimed || 0)))
+        : (dryRun ? ("Dry-Run complete: " + fmtBytes(r.total_bytes_reclaimed || 0) + " reclaimable") : ("Cross-Harness GC reclaimed " + fmtBytes(r.total_bytes_reclaimed || 0))),
+      false
+    );
+    await refreshStatus();
+  }
+
+  document.getElementById("search-form").addEventListener("submit", (e) => {
+    doSearch(e).catch((err) => showToast(err.message, true));
+  });
+  document.getElementById("search-project").addEventListener("change", () => renderSessionList());
+  document.getElementById("resource-filter").addEventListener("input", () => renderResources());
+  document.getElementById("btn-search-clear").addEventListener("click", () => {
+    document.getElementById("search-input").value = "";
+    document.getElementById("search-results").innerHTML = "";
+    document.getElementById("search-status").textContent = lang === "zh" ? "就绪" : "Ready";
+  });
+  document.getElementById("btn-refresh").addEventListener("click", () => {
+    refreshStatus(false).then(() => showToast(lang === "zh" ? "已刷新最新状态。" : "Refreshed.", false)).catch((err) => showToast(err.message, true));
+  });
+  document.getElementById("btn-sync-now").addEventListener("click", () => runWatchTick().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-gc-top").addEventListener("click", () => runGc().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-gc-panel").addEventListener("click", () => runGc().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-scan-resources").addEventListener("click", () => runScanResources().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-overview-scan-res").addEventListener("click", () => runScanResources().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-overview-converge").addEventListener("click", () => runConverge().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-converge").addEventListener("click", () => runConverge().catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-cross-gc-preview").addEventListener("click", () => runCrossGc(true).catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-cross-gc-run").addEventListener("click", () => runCrossGc(false).catch((err) => showToast(err.message, true)));
+
+  document.getElementById("btn-flush-deferred").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/deferred/flush", {});
+      const r = res.report || {};
+      showToast(
+        (lang === "zh" ? "延迟队列冲刷：" : "Deferred flush: ") +
+        "flushed=" + (r.flushed || 0) + ", still_deferred=" + (r.still_deferred || 0) + ", failed=" + (r.failed || 0),
+        false
+      );
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btn-dispatch-schedules").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/schedules/dispatch", {});
+      const d = res.dispatch || {};
+      showToast(
+        (lang === "zh" ? "定时调度检查完成：" : "Schedules ticked: ") +
+        "claimed=" + (res.claimed || 0) + ", dispatched=" + (d.dispatched || 0) +
+        ", completed=" + (d.completed || 0) + ", failed=" + (d.failed || 0),
+        false
+      );
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btn-inspector-close").addEventListener("click", () => {
+    inspectedSessionId = null;
+    document.getElementById("session-inspector").style.display = "none";
+    document.getElementById("sessions-split").classList.remove("has-inspector");
+    renderSessionList();
+  });
+  document.getElementById("btn-inspector-fork").addEventListener("click", async () => {
+    if (!inspectedSessionId) return;
+    try {
+      const rep = await api("POST", "/api/sessions/fork", { source_session_id: inspectedSessionId });
+      showToast((lang === "zh" ? "已创建分叉会话：" : "Created fork session: ") + rep.fork.new_session_id, false);
+      await refreshStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("activity-filter-pills").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-act-filter]");
+    if (!btn) return;
+    activeActivityFilter = btn.getAttribute("data-act-filter") || "all";
+    renderLiveActivity();
+  });
+  document.getElementById("origin-filter-pills").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-origin]");
+    if (!btn) return;
+    activeOriginFilter = btn.getAttribute("data-origin") || "";
+    renderSessionList();
+  });
+  document.querySelectorAll(".seg-inline button[data-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      userChangedScope = true;
+      activeScopeFilter = btn.getAttribute("data-scope") || "all";
+      renderSessionList();
+    });
+  });
+
+  document.body.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (btn) {
+      ev.stopPropagation();
+      const action = btn.getAttribute("data-action");
+      try {
+        if (action === "force-unlock") {
+          const sid = btn.getAttribute("data-sid");
+          const res = await api("POST", "/api/locks/force-unlock", { session_id: sid });
+          showToast("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")", false);
+          await refreshStatus();
+        } else if (action === "fork-session") {
+          const sid = btn.getAttribute("data-sid");
+          const res = await api("POST", "/api/sessions/fork", { source_session_id: sid });
+          showToast("Forked " + sid + " -> " + res.fork.new_session_id, false);
+          await refreshStatus();
+        } else if (action === "inspect-session") {
+          await inspectSession(btn.getAttribute("data-sid"));
+        } else if (action === "resolve-conflict") {
+          const cid = btn.getAttribute("data-cid");
+          const mode = btn.getAttribute("data-mode");
+          const res = await api("POST", "/api/conflicts/resolve", { conflict_id: cid, action: mode });
+          const extra = res.resolution.created_fork_session_id ? (" -> fork " + res.resolution.created_fork_session_id) : "";
+          showToast("Conflict " + cid + " resolved (" + mode + ")" + extra, false);
+          await refreshStatus();
+        } else if (action === "toggle-plugin") {
+          const pid = btn.getAttribute("data-pid");
+          const enabled = btn.getAttribute("data-next") === "true";
+          await api("POST", "/api/plugins/approve", { plugin_id: pid, enabled });
+          showToast("Plugin " + pid + " " + (enabled ? "approved" : "disabled"), false);
+          await refreshStatus();
+        } else if (action === "toggle-schedule") {
+          const scid = btn.getAttribute("data-scid");
+          const exec = btn.getAttribute("data-exec");
+          const enabled = btn.getAttribute("data-next") === "true";
+          await api("POST", "/api/schedules/approve", {
+            schedule_id: scid,
+            active_executor_harness: exec,
+            enabled
+          });
+          showToast("Schedule " + scid + " " + (enabled ? "enabled" : "paused"), false);
+          await refreshStatus();
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    const row = ev.target.closest("article[data-select-sid]");
+    if (row) {
+      inspectSession(row.getAttribute("data-select-sid")).catch((err) => showToast(err.message, true));
+    }
+  });
+
+  applyI18n();
+  setupAutoRefresh(getSavedRefreshMode());
+  refreshStatus(false).catch((err) => showToast("Initial load failed: " + err.message, true));
+})();
+</script>
+</body>
+</html>

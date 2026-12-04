@@ -39,36 +39,38 @@ def _init_sample_repo(root: Path, *, version: str = "1.0.0") -> None:
     _git(root, "config", "user.name", "Test Bot")
     _git(root, "config", "user.email", "test@example.com")
 
-    (root / "crates/nexus-core/src").mkdir(parents=True)
+    (root / "crates/nexus-memory-system-core/src").mkdir(parents=True)
     (root / "packaging/linux").mkdir(parents=True)
     (root / "packaging/windows").mkdir(parents=True)
     (root / "packaging/migrate").mkdir(parents=True)
     (root / "src/nexus_memory").mkdir(parents=True)
     (root / "docs").mkdir(parents=True)
 
-    (root / "crates/nexus-core/Cargo.toml").write_text(
-        f'[package]\nname = "nexus-core"\nversion = "{version}"\nedition = "2021"\n',
+    (root / "crates/nexus-memory-system-core/Cargo.toml").write_text(
+        f'[package]\nname = "nexus-memory-system-core"\nversion = "{version}"\nedition = "2021"\n',
         encoding="utf-8",
     )
-    (root / "crates/nexus-core/Cargo.lock").write_text(
+    (root / "crates/nexus-memory-system-core/Cargo.lock").write_text(
         'version = 4\n\n[[package]]\nname = "other"\nversion = "0.1.0"\n\n'
-        f'[[package]]\nname = "nexus-core"\nversion = "{version}"\ndependencies = []\n',
+        f'[[package]]\nname = "nexus-memory-system-core"\nversion = "{version}"\ndependencies = []\n',
         encoding="utf-8",
     )
-    (root / "crates/nexus-core/src/lib.rs").write_text("pub fn ping() {}\n", encoding="utf-8")
-    (root / "packaging/linux/nexus-memory.spec").write_text(
-        f"Name:           nexus-memory\nVersion:        {version}\nRelease:        1%{{?dist}}\n",
+    (root / "crates/nexus-memory-system-core/src/lib.rs").write_text(
+        "pub fn ping() {}\n", encoding="utf-8"
+    )
+    (root / "packaging/linux/nexus-memory-system.spec").write_text(
+        f"Name:           nexus-memory-system\nVersion:        {version}\nRelease:        1%{{?dist}}\n",
         encoding="utf-8",
     )
-    (root / "packaging/windows/nexus-memory.wxs").write_text(
-        f'<?xml version="1.0"?>\n<Wix>\n  <Package Name="Nexus Memory" Version="{version}.0" />\n</Wix>\n',
+    (root / "packaging/windows/nexus-memory-system.wxs").write_text(
+        f'<?xml version="1.0"?>\n<Wix>\n  <Package Name="Nexus Memory System" Version="{version}.0" />\n</Wix>\n',
         encoding="utf-8",
     )
     (root / "packaging/windows/winget.manifest.yaml").write_text(
-        f"PackageIdentifier: DestroyedTeam.NexusMemory\n"
+        f"PackageIdentifier: DestroyedTeam.NexusMemorySystem\n"
         f"PackageVersion: {version}\n"
         f"Installers:\n"
-        f"  - InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v{version}/NexusMemory-Windows-x64.msi\n",
+        f"  - InstallerUrl: https://github.com/DestroyedTeam/NexusMemory/releases/download/v{version}/NexusMemorySystem-Windows-x64.msi\n",
         encoding="utf-8",
     )
     (root / "pyproject.toml").write_text(
@@ -93,7 +95,7 @@ class AutoVersionTests(unittest.TestCase):
         self.assertEqual(AV.format_tag(AV.SemVer(1, 2, 3)), "v1.2.3")
 
     def test_product_paths_cover_both_system_and_migrate_but_skip_docs(self) -> None:
-        self.assertTrue(AV.is_product_path("crates/nexus-core/src/ipc.rs"))
+        self.assertTrue(AV.is_product_path("crates/nexus-memory-system-core/src/ipc.rs"))
         self.assertTrue(AV.is_product_path("src/nexus_memory/adapters.py"))
         self.assertTrue(AV.is_product_path("packaging/migrate/macos/build_macos_app.py"))
         self.assertTrue(AV.is_product_path("packaging/macos/build_macos_app.py"))
@@ -144,7 +146,7 @@ class AutoVersionTests(unittest.TestCase):
             )
 
             # Bugfix in Rust -> bumps ALL 7 System + Migrate manifests to 1.0.1!
-            (repo / "crates/nexus-core/src/lib.rs").write_text(
+            (repo / "crates/nexus-memory-system-core/src/lib.rs").write_text(
                 "pub fn ping() -> u8 { 2 }\n", encoding="utf-8"
             )
             _git(repo, "add", ".")
@@ -159,13 +161,34 @@ class AutoVersionTests(unittest.TestCase):
             self.assertEqual(kv["tag"], "v1.0.1")
             self.assertEqual(kv["files_changed"], "true")
 
-            self.assertIn('version = "1.0.1"', (repo / "crates/nexus-core/Cargo.toml").read_text(encoding="utf-8"))
-            self.assertIn('name = "nexus-core"\nversion = "1.0.1"', (repo / "crates/nexus-core/Cargo.lock").read_text(encoding="utf-8"))
-            self.assertIn('name = "other"\nversion = "0.1.0"', (repo / "crates/nexus-core/Cargo.lock").read_text(encoding="utf-8"))
-            self.assertIn("Version:        1.0.1", (repo / "packaging/linux/nexus-memory.spec").read_text(encoding="utf-8"))
-            self.assertIn('Version="1.0.1.0"', (repo / "packaging/windows/nexus-memory.wxs").read_text(encoding="utf-8"))
-            self.assertIn("PackageVersion: 1.0.1", (repo / "packaging/windows/winget.manifest.yaml").read_text(encoding="utf-8"))
-            self.assertIn("/download/v1.0.1/NexusMemory-Windows-x64.msi", (repo / "packaging/windows/winget.manifest.yaml").read_text(encoding="utf-8"))
+            self.assertIn(
+                'version = "1.0.1"',
+                (repo / "crates/nexus-memory-system-core/Cargo.toml").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'name = "nexus-memory-system-core"\nversion = "1.0.1"',
+                (repo / "crates/nexus-memory-system-core/Cargo.lock").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'name = "other"\nversion = "0.1.0"',
+                (repo / "crates/nexus-memory-system-core/Cargo.lock").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Version:        1.0.1",
+                (repo / "packaging/linux/nexus-memory-system.spec").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'Version="1.0.1.0"',
+                (repo / "packaging/windows/nexus-memory-system.wxs").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "PackageVersion: 1.0.1",
+                (repo / "packaging/windows/winget.manifest.yaml").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "/download/v1.0.1/NexusMemorySystem-Windows-x64.msi",
+                (repo / "packaging/windows/winget.manifest.yaml").read_text(encoding="utf-8"),
+            )
             self.assertIn('version = "1.0.1"', (repo / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertIn('__version__ = "1.0.1"', (repo / "src/nexus_memory/__init__.py").read_text(encoding="utf-8"))
 
@@ -189,8 +212,8 @@ class AutoVersionTests(unittest.TestCase):
             _init_sample_repo(repo, version="1.0.0")
             _git(repo, "tag", "-a", "v1.0.0", "-m", "Unified v1.0.0")
 
-            (repo / "crates/nexus-core/Cargo.toml").write_text(
-                '[package]\nname = "nexus-core"\nversion = "2.0.0"\nedition = "2021"\n',
+            (repo / "crates/nexus-memory-system-core/Cargo.toml").write_text(
+                '[package]\nname = "nexus-memory-system-core"\nversion = "2.0.0"\nedition = "2021"\n',
                 encoding="utf-8",
             )
             _git(repo, "add", ".")
