@@ -1126,10 +1126,18 @@ pub(crate) fn discover_harness_sessions(
                 ) {
                     let mut scheduled_ephemeral: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
-                    if let Ok(mut s_stmt) = ro.prepare(
-                        "SELECT thread_id, COALESCE(session_mode, '')
-                         FROM scheduled_tasks WHERE thread_id IS NOT NULL",
-                    ) {
+                    let s_stmt_res = ro
+                        .prepare(
+                            "SELECT thread_id, COALESCE(thread_mode, '')
+                             FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+                        )
+                        .or_else(|_| {
+                            ro.prepare(
+                                "SELECT thread_id, COALESCE(session_mode, '')
+                                 FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+                            )
+                        });
+                    if let Ok(mut s_stmt) = s_stmt_res {
                         if let Ok(rows) = s_stmt
                             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                         {
@@ -1787,13 +1795,21 @@ pub(crate) fn load_t3_session_lineage(
     };
     let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
 
-    // 0. Read scheduled_tasks ephemeral thread IDs (`fresh_session`)
+    // 0. Read scheduled_tasks ephemeral thread IDs (`fresh_session` via `thread_mode` or legacy `session_mode`)
     let mut scheduled_ephemeral: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    if let Ok(mut s_stmt) = ro.prepare(
-        "SELECT thread_id, COALESCE(session_mode, '')
-         FROM scheduled_tasks WHERE thread_id IS NOT NULL",
-    ) {
+    let s_stmt_res = ro
+        .prepare(
+            "SELECT thread_id, COALESCE(thread_mode, '')
+             FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+        )
+        .or_else(|_| {
+            ro.prepare(
+                "SELECT thread_id, COALESCE(session_mode, '')
+                 FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+            )
+        });
+    if let Ok(mut s_stmt) = s_stmt_res {
         if let Ok(rows) =
             s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         {

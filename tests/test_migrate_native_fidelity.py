@@ -514,7 +514,7 @@ def test_t3code_excludes_settled_archived_delegated_and_scheduled_by_default(tmp
         CREATE TABLE scheduled_tasks (
             task_id TEXT PRIMARY KEY,
             thread_id TEXT,
-            session_mode TEXT
+            thread_mode TEXT
         );
         """
     )
