@@ -313,11 +313,17 @@ def discover_harnesses(
                     try:
                         scheduled_ephemeral: set[str] = set()
                         try:
-                            for stid, smode in con.execute(
-                                "SELECT thread_id, COALESCE(session_mode, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
-                            ):
-                                if not smode or smode == "fresh_session":
-                                    scheduled_ephemeral.add(str(stid))
+                            st_cols = {r[1] for r in con.execute("PRAGMA table_info(scheduled_tasks)")}
+                            mode_col = "thread_mode" if "thread_mode" in st_cols else ("session_mode" if "session_mode" in st_cols else None)
+                            if "thread_id" in st_cols:
+                                q = (
+                                    f"SELECT thread_id, COALESCE({mode_col}, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                                    if mode_col
+                                    else "SELECT thread_id, '' FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                                )
+                                for stid, smode in con.execute(q):
+                                    if not smode or smode == "fresh_session":
+                                        scheduled_ephemeral.add(str(stid))
                         except sqlite3.Error:
                             pass
                         t_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_threads)")}

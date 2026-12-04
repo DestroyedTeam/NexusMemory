@@ -1255,9 +1255,14 @@ def parse_t3code_source(
                 scheduled_ephemeral_tids: set[str] = set()
                 if "scheduled_tasks" in tables:
                     try:
-                        for sr in conn.execute(
-                            "SELECT thread_id, COALESCE(session_mode, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
-                        ):
+                        st_cols = {r[1] for r in conn.execute("PRAGMA table_info(scheduled_tasks)")}
+                        mode_col = "thread_mode" if "thread_mode" in st_cols else ("session_mode" if "session_mode" in st_cols else None)
+                        q = (
+                            f"SELECT thread_id, COALESCE({mode_col}, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                            if mode_col
+                            else "SELECT thread_id, '' FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                        )
+                        for sr in conn.execute(q):
                             mode = str(sr[1] or "")
                             if not mode or mode == "fresh_session":
                                 scheduled_ephemeral_tids.add(str(sr[0]))

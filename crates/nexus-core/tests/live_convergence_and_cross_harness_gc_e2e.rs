@@ -212,7 +212,7 @@ fn init_t3_db(home: &Path) -> Connection {
          CREATE TABLE scheduled_tasks (
             task_id TEXT PRIMARY KEY,
             thread_id TEXT,
-            session_mode TEXT
+            thread_mode TEXT
          );",
     )
     .unwrap();
