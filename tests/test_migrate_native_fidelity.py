@@ -472,3 +472,84 @@ def test_magpie_hub_url_block_detection_and_symlink_refusal(tmp_path: Path) -> N
     (t_cc / "settings.json").symlink_to(inner_cfg)
     with pytest.raises(PermissionError, match="hub-managed symlink"):
         apply_bundle(b_dir, target_root=t_cc, include_mcp=True, apply=True)
+
+
+def test_t3code_excludes_settled_archived_delegated_and_scheduled_by_default(tmp_path: Path) -> None:
+    """Migrate parity: T3 Code settled, archived, delegated, and scheduled fresh_session threads
+    are excluded by default, while active threads stay included and opt-in flags still work."""
+    from nexus_memory.discovery import discover_harnesses
+    from nexus_memory.harnesses_extended import parse_t3code_source
+
+    t3_root = tmp_path / ".t3"
+    db_path = t3_root / "userdata" / "statev2.sqlite"
+    db_path.parent.mkdir(parents=True)
+    ws = tmp_path / "RealRepo"
+    ws.mkdir()
+
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_root TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            title TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            archived_at TEXT,
+            deleted_at TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            role TEXT,
+            created_at TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE scheduled_tasks (
+            task_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            session_mode TEXT
+        );
+        """
+    )
+    conn.execute("INSERT INTO projection_projects VALUES ('p1', 'RealRepo', ?)", (str(ws),))
+    rows = [
+        ("t-active", "Active Session", None, None, json.dumps({"settledAt": None})),
+        ("t-settled", "Settled Temp", None, None, json.dumps({"settledAt": "2026-12-03T12:00:00Z", "settledOverride": "settled"})),
+        ("t-archived", "Archived Temp", "2026-12-03T12:00:00Z", None, json.dumps({"archivedAt": "2026-12-03T12:00:00Z"})),
+        ("thread:delegated-task:abc", "Delegated Sub", None, None, json.dumps({"lineage": {"parentThreadId": "t-active"}})),
+        ("t-sched", "Scheduled Digest", None, None, json.dumps({})),
+    ]
+    for tid, title, arch, deleted, pj in rows:
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'p1', ?, '2026-12-01T00:00:00Z', '2026-12-04T00:00:00Z', ?, ?, ?)",
+            (tid, title, arch, deleted, pj),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'user', '2026-12-04T00:00:00Z', ?)",
+            (f"m-{tid}", tid, json.dumps({"text": f"hello {tid}"})),
+        )
+    conn.execute("INSERT INTO scheduled_tasks VALUES ('st1', 't-sched', 'fresh_session')")
+    conn.commit()
+    conn.close()
+
+    default_graphs = parse_t3code_source(db_path)
+    assert [g.source_id for g in default_graphs] == ["t-active"]
+
+    with_settled = parse_t3code_source(db_path, include_settled=True)
+    assert {g.source_id for g in with_settled} == {"t-active", "t-settled", "t-sched"}
+
+    with_all = parse_t3code_source(db_path, include_subagents=True, include_settled=True, include_archived=True)
+    assert len(with_all) == 5
+
+    disc = discover_harnesses(home=tmp_path)
+    t3_entry = next(h for h in disc["harnesses"] if h["id"] == "t3code")
+    assert t3_entry["session_file_count"] == 1
+    assert t3_entry["subagent_count"] == 1
+

@@ -507,6 +507,10 @@ impl EventStore {
             out
         };
         for ckey in all_cursors {
+            // Preserve virtual resource-watch cursors (`reswatch::<watch_id>`).
+            if ckey.starts_with("reswatch::") {
+                continue;
+            }
             let raw_loc = ckey.split_once("::").map(|(_, r)| r).unwrap_or(&ckey);
             let file_part = raw_loc.split('#').next().unwrap_or(raw_loc);
             if !Path::new(file_part).exists() {
@@ -515,6 +519,12 @@ impl EventStore {
                 watcher_cursors_pruned += 1;
             }
         }
+
+        // Prune stale deferred projections older than `max_echo_guard_age_ms`
+        let _ = self.conn.execute(
+            "DELETE FROM deferred_projections WHERE queued_at_ms < ?1",
+            [echo_cutoff],
+        );
 
         let mut schedule_runs_pruned = 0usize;
         let sched_ids: Vec<String> = {

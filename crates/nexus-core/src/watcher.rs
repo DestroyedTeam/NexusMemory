@@ -53,6 +53,8 @@ pub struct WatchTickReport {
     pub siblings_deferred: usize,
     #[serde(default)]
     pub deferred_flushed: usize,
+    #[serde(default)]
+    pub sessions_converged: usize,
 }
 
 pub(crate) fn prime_binding_cursor_pub(
@@ -382,7 +384,10 @@ impl EventStore {
         crate::fs_notify::dedup_existing_watch_paths(paths)
     }
 
-    fn get_watcher_cursor(&self, cursor_key: &str) -> Result<Option<(i64, i64)>, StoreError> {
+    pub(crate) fn get_watcher_cursor(
+        &self,
+        cursor_key: &str,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
         self.conn
             .query_row(
                 "SELECT last_mtime_ms, last_size_bytes FROM watcher_cursors WHERE locator = ?1",
@@ -664,6 +669,16 @@ impl EventStore {
         if run_full_discovery {
             // 1. Live Resource Plane (Skills + MCP + Rules) watch & cross-harness propagation
             self.run_resource_watch_pass(now_ms, &mut report)?;
+
+            // 1b. Non-append Authoritative Lifecycle Convergence (T3 settled/archived/deleted/delegated
+            //     exclusion + standalone deletion/archive propagation + title & orphan project hygiene)
+            if let Ok(conv_rep) =
+                crate::convergence::run_authoritative_convergence_pass(self, now_ms)
+            {
+                report.sessions_converged = conv_rep.t3_ephemeral_converged
+                    + conv_rep.deleted_sessions_converged
+                    + conv_rep.archived_sessions_converged;
+            }
 
             // 2. Zero-bind Session & Project Mesh Auto-Discovery across all registered clients
             let mesh_rep = self.run_session_mesh_discovery_pass(now_ms, probe)?;

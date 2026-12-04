@@ -5,7 +5,9 @@ use nexus_core::adapter_sdk::{
     remove_adapter_manifest, validate_adapter_manifest,
 };
 use nexus_core::adapters::build_harness_hooks_config;
+use nexus_core::convergence::run_authoritative_convergence_pass;
 use nexus_core::coordinator::{AcquireMode, OsProcessProbe};
+use nexus_core::cross_harness_gc::{run_cross_harness_gc, ColdSessionAction, CrossHarnessGcPolicy};
 use nexus_core::file_ops::{
     execute_batch, execute_single_op, wrap_single_outcome, BatchFileRequest, BatchMode,
     BatchStatus, FileOpKind, FileOpRequest,
@@ -39,7 +41,10 @@ fn print_usage() {
 Subcommands:
   ping                                                      Health-check nexusd daemon
   doctor                                                    Show storage, WAL, CAS, backup, lock & RSS diagnostics
-  gc                                                        Run bounded backup/CAS/WAL/orphan-tmp garbage collection
+  gc [--cross-harness] [--dry-run] [--cold-days 120]        Run storage maintenance or cross-harness session/resource GC
+     [--max-per-project 100] [--max-archived 50] [--archived-days 90] [--cold-action archive|delete]
+     [--no-resources] [--include-external-managed] [--no-vacuum] [--home <dir>] [--db <canonical.sqlite>]
+  converge                                                  Run non-append authoritative lifecycle convergence pass
   locks                                                     List all active exclusive session locks
   sessions [limit]                                          List canonical sessions (newest updated first)
   search <query> [--project-id <id>] [--limit <N>]          FTS5 full-text search (English & CJK) across sessions
@@ -1341,6 +1346,160 @@ fn main() -> ExitCode {
             }
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 eprintln!("bootstrap IPC error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if cmd == "gc" && args.len() > 1 {
+        let mut cross_harness = false;
+        let mut policy = CrossHarnessGcPolicy::default();
+        let mut home_override: Option<PathBuf> = None;
+        let mut db_override: Option<PathBuf> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--cross-harness" | "--all-harnesses" => {
+                    cross_harness = true;
+                    i += 1;
+                }
+                "--dry-run" => {
+                    cross_harness = true;
+                    policy.dry_run = true;
+                    i += 1;
+                }
+                "--cold-days" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    if let Ok(v) = args[i + 1].parse::<u64>() {
+                        policy.session_cold_max_age_days = v;
+                    }
+                    i += 2;
+                }
+                "--max-per-project" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        policy.max_sessions_per_project = v;
+                    }
+                    i += 2;
+                }
+                "--max-archived" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        policy.max_archived_sessions_per_harness = v;
+                    }
+                    i += 2;
+                }
+                "--archived-days" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    if let Ok(v) = args[i + 1].parse::<u64>() {
+                        policy.archived_max_age_days = v;
+                    }
+                    i += 2;
+                }
+                "--cold-action" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    policy.cold_session_action = match args[i + 1].as_str() {
+                        "delete" | "purge" => ColdSessionAction::Delete,
+                        _ => ColdSessionAction::Archive,
+                    };
+                    i += 2;
+                }
+                "--no-resources" => {
+                    cross_harness = true;
+                    policy.gc_resources = false;
+                    i += 1;
+                }
+                "--no-t3-leaks" => {
+                    cross_harness = true;
+                    policy.clean_t3_ephemeral_leaks = false;
+                    i += 1;
+                }
+                "--include-external-managed" => {
+                    cross_harness = true;
+                    policy.respect_external_resource_manager = false;
+                    i += 1;
+                }
+                "--no-vacuum" => {
+                    cross_harness = true;
+                    policy.vacuum_sqlite_stores = false;
+                    i += 1;
+                }
+                "--home" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    home_override = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--db" if i + 1 < args.len() => {
+                    cross_harness = true;
+                    db_override = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                other => {
+                    eprintln!("unknown gc option: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+        if cross_harness {
+            let ipc_req = IpcRequest::RunCrossHarnessGc {
+                policy: policy.clone(),
+                home_root: home_override
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+            // If `--db` wasn't forced, prefer live `nexusd` IPC so single-arbiter serialization holds;
+            // fall back cleanly to local canonical store when `nexusd` isn't running (or `--db` set)!
+            if db_override.is_none() {
+                if let Ok(resp) = send_ipc_unix(&socket_path, &ipc_req) {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    return if matches!(resp, IpcResponse::Error { .. }) {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                }
+            }
+            let db_path = db_override.unwrap_or_else(default_db_path);
+            let home_root = home_override.unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            match EventStore::open(&db_path).and_then(|mut store| {
+                run_cross_harness_gc(&mut store, &home_root, &policy, now_epoch_ms())
+            }) {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("cross-harness gc error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    if cmd == "converge" {
+        if let Ok(resp) = send_ipc_unix(&socket_path, &IpcRequest::RunConvergence) {
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            return if matches!(resp, IpcResponse::Error { .. }) {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+        let db_path = default_db_path();
+        match EventStore::open(&db_path)
+            .and_then(|mut store| run_authoritative_convergence_pass(&mut store, now_epoch_ms()))
+        {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("converge error: {e}");
                 return ExitCode::from(1);
             }
         }

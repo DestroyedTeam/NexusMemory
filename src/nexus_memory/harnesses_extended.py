@@ -1167,6 +1167,8 @@ def parse_t3code_source(
     *,
     limit: int | None = None,
     include_subagents: bool = False,
+    include_settled: bool = False,
+    include_archived: bool = False,
 ) -> list[ConversationGraph]:
     """Read T3 Code `statev2.sqlite` (v2 `orchestration_v2_projection_*` or legacy tables) or thread JSON."""
     from .security import is_ephemeral_scratch_path, is_synthetic_mesh_id
@@ -1175,13 +1177,26 @@ def parse_t3code_source(
     if p.is_dir():
         db = p / "userdata" / "statev2.sqlite"
         if db.is_file():
-            return parse_t3code_source(db, limit=limit, include_subagents=include_subagents)
+            return parse_t3code_source(
+                db,
+                limit=limit,
+                include_subagents=include_subagents,
+                include_settled=include_settled,
+                include_archived=include_archived,
+            )
         out: list[ConversationGraph] = []
         for fp in sorted(p.rglob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
             if fp.name == "settings.json" or "providers" in fp.parts or "scratch" in fp.parts:
                 continue
             try:
-                out.extend(parse_t3code_source(fp, include_subagents=include_subagents))
+                out.extend(
+                    parse_t3code_source(
+                        fp,
+                        include_subagents=include_subagents,
+                        include_settled=include_settled,
+                        include_archived=include_archived,
+                    )
+                )
             except (OSError, json.JSONDecodeError, ValueError):
                 continue
             if limit and len(out) >= limit:
@@ -1237,6 +1252,17 @@ def parse_t3code_source(
                             pj = {}
                         md["_payload"] = pj
                         msg_by_tid.setdefault(str(md["thread_id"]), []).append(md)
+                scheduled_ephemeral_tids: set[str] = set()
+                if "scheduled_tasks" in tables:
+                    try:
+                        for sr in conn.execute(
+                            "SELECT thread_id, COALESCE(session_mode, '') FROM scheduled_tasks WHERE thread_id IS NOT NULL"
+                        ):
+                            mode = str(sr[1] or "")
+                            if not mode or mode == "fresh_session":
+                                scheduled_ephemeral_tids.add(str(sr[0]))
+                    except sqlite3.Error:
+                        pass
                 for tr in conn.execute(
                     "SELECT * FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC"
                 ):
@@ -1254,9 +1280,20 @@ def parse_t3code_source(
                         tp = json.loads(td.get("payload_json") or "{}")
                     except json.JSONDecodeError:
                         tp = {}
+                    is_archived = bool(td.get("archived_at") or tp.get("archivedAt"))
+                    if not include_archived and is_archived:
+                        continue
                     lineage = tp.get("lineage") if isinstance(tp.get("lineage"), dict) else {}
                     parent_tid = lineage.get("parentThreadId")
-                    if not include_subagents and parent_tid:
+                    is_subagent = bool(parent_tid) or tid.startswith(
+                        ("thread:subagent:", "thread:delegated-task:", "thread:mcp:")
+                    )
+                    if not include_subagents and is_subagent:
+                        continue
+                    settled_ov = str(tp.get("settledOverride") or "").strip()
+                    has_settled_at = bool(str(tp.get("settledAt") or "").strip())
+                    is_settled = settled_ov == "settled" or (has_settled_at and settled_ov != "active")
+                    if not include_settled and (is_settled or tid in scheduled_ephemeral_tids):
                         continue
                     proj = projects_by_id.get(str(td.get("project_id") or ""), {})
                     raw_wt = str(tp.get("worktreePath") or "")

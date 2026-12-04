@@ -1124,25 +1124,62 @@ pub(crate) fn discover_harness_sessions(
                     &db_path,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 ) {
+                    let mut scheduled_ephemeral: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Ok(mut s_stmt) = ro.prepare(
+                        "SELECT thread_id, COALESCE(session_mode, '')
+                         FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+                    ) {
+                        if let Ok(rows) = s_stmt
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        {
+                            for (stid, mode) in rows.flatten() {
+                                if mode.is_empty() || mode == "fresh_session" {
+                                    scheduled_ephemeral.insert(stid);
+                                }
+                            }
+                        }
+                    }
                     // Defer initial discovery of T3 Code threads that currently have an active
                     // run in flight so T3 Code commits its resolved `nativeThreadRef.nativeId`
                     // (replacing `pending:...`) before Nexus unifies T3 ↔ Claude/Codex/Antigravity!
-                    let sql_with_runs = "SELECT t.thread_id
+                    // Also exclude settled, archived, deleted, subagent/delegated/mcp, and
+                    // scheduled ephemeral threads so temporary sessions NEVER enter cross-harness sync!
+                    let sql_with_runs =
+                        "SELECT t.thread_id, t.archived_at, COALESCE(t.payload_json, '{}')
                          FROM orchestration_v2_projection_threads t
                          WHERE t.deleted_at IS NULL
+                           AND t.archived_at IS NULL
                            AND NOT EXISTS (
                                SELECT 1 FROM orchestration_v2_projection_runs r
                                WHERE r.thread_id = t.thread_id
                                  AND r.status IN ('running', 'starting', 'queued', 'preparing')
                            )
                          ORDER BY t.thread_id ASC";
-                    let sql_fallback = "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY thread_id ASC";
+                    let sql_fallback = "SELECT thread_id, NULL, '{}' FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY thread_id ASC";
                     let stmt_res = ro
                         .prepare(sql_with_runs)
                         .or_else(|_| ro.prepare(sql_fallback));
                     if let Ok(mut stmt) = stmt_res {
-                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                            for tid in rows.flatten() {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            for (tid, arch_col, pjson) in rows.flatten() {
+                                if classify_t3_thread_exclusion(
+                                    &tid,
+                                    arch_col.as_deref(),
+                                    None,
+                                    &pjson,
+                                    scheduled_ephemeral.contains(&tid),
+                                )
+                                .is_some()
+                                {
+                                    continue;
+                                }
                                 found.push(DiscoveredNativeSession {
                                     harness_id: "t3code".into(),
                                     native_session_id: tid,
@@ -1474,9 +1511,151 @@ pub(crate) struct T3SessionLineage {
     /// `thread:mcp:`, or non-null `lineage.parentThreadId`) that should NOT clutter top-level
     /// standalone harness sidebars!
     pub subagent_t3_ids: std::collections::HashSet<String>,
+    /// T3 Code settled threads (auto-settled or user-settled: `settledAt != null` or `settledOverride == "settled"`)
+    pub settled_t3_ids: std::collections::HashSet<String>,
+    /// T3 Code archived threads (`archived_at IS NOT NULL` or `payload_json.archivedAt != null`)
+    pub archived_t3_ids: std::collections::HashSet<String>,
+    /// T3 Code deleted threads (`deleted_at IS NOT NULL` or `payload_json.deletedAt != null`)
+    pub deleted_t3_ids: std::collections::HashSet<String>,
+    /// T3 Code scheduled ephemeral threads (`scheduled_tasks` with `fresh_session` mode)
+    pub scheduled_ephemeral_t3_ids: std::collections::HashSet<String>,
+    /// Active (non-settled, non-archived, non-deleted, non-subagent, non-scheduled-ephemeral) T3 thread IDs
+    pub active_t3_ids: std::collections::HashSet<String>,
+    /// Reverse map of `native_id -> t3_thread_id` across all drivers for fast hook/GC checks
+    pub native_id_to_t3: std::collections::HashMap<String, String>,
+}
+
+/// Classify whether a T3 Code thread should be excluded from cross-harness sync.
+/// Returns `Some(reason)` for `"deleted" | "archived" | "subagent" | "settled" | "scheduled_ephemeral"`,
+/// or `None` if it is an active, sync-eligible user thread.
+pub(crate) fn classify_t3_thread_exclusion(
+    tid: &str,
+    archived_at_col: Option<&str>,
+    deleted_at_col: Option<&str>,
+    payload_json: &str,
+    is_scheduled_ephemeral: bool,
+) -> Option<&'static str> {
+    let val = serde_json::from_str::<serde_json::Value>(payload_json).ok();
+    let json_non_empty = |key: &str| -> bool {
+        val.as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    if deleted_at_col
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || json_non_empty("deletedAt")
+    {
+        return Some("deleted");
+    }
+    if archived_at_col
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || json_non_empty("archivedAt")
+    {
+        return Some("archived");
+    }
+    let is_subagent_id = tid.starts_with("thread:subagent:")
+        || tid.starts_with("thread:delegated-task:")
+        || tid.starts_with("thread:mcp:");
+    let has_parent = val
+        .as_ref()
+        .and_then(|v| {
+            v.pointer("/lineage/parentThreadId")
+                .or_else(|| v.get("parentThreadId"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+    if is_subagent_id || has_parent {
+        return Some("subagent");
+    }
+    if is_scheduled_ephemeral {
+        return Some("scheduled_ephemeral");
+    }
+    let settled_override = val
+        .as_ref()
+        .and_then(|v| v.get("settledOverride"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim);
+    let has_settled_at = json_non_empty("settledAt");
+    let is_settled = settled_override == Some("settled")
+        || (has_settled_at && settled_override != Some("active"));
+    if is_settled {
+        return Some("settled");
+    }
+    None
 }
 
 impl T3SessionLineage {
+    pub fn excluded_reason_for_t3(&self, t3_tid: &str) -> Option<&'static str> {
+        if self.deleted_t3_ids.contains(t3_tid) {
+            Some("deleted")
+        } else if self.archived_t3_ids.contains(t3_tid) {
+            Some("archived")
+        } else if self.subagent_t3_ids.contains(t3_tid) {
+            Some("subagent")
+        } else if self.scheduled_ephemeral_t3_ids.contains(t3_tid) {
+            Some("scheduled_ephemeral")
+        } else if self.settled_t3_ids.contains(t3_tid) {
+            Some("settled")
+        } else {
+            None
+        }
+    }
+
+    pub fn t3_id_for_provider<'a>(
+        &'a self,
+        harness_id: &str,
+        native_id: &'a str,
+    ) -> Option<&'a str> {
+        if matches!(harness_id, "t3code" | "t3-code") {
+            return Some(native_id);
+        }
+        let norm_h = match harness_id {
+            "codex-cli" | "codex-app" => "codex",
+            "claude-desktop" | "claude-desktop-3p-code" => "claude-code",
+            "gemini" => "gemini-cli",
+            other => other,
+        };
+        self.provider_to_t3
+            .get(&(harness_id.to_string(), native_id.to_string()))
+            .or_else(|| {
+                self.provider_to_t3
+                    .get(&(norm_h.to_string(), native_id.to_string()))
+            })
+            .or_else(|| self.canonical_to_t3.get(native_id))
+            .or_else(|| self.native_id_to_t3.get(native_id))
+            .map(String::as_str)
+    }
+
+    pub fn excluded_reason_for_provider(
+        &self,
+        harness_id: &str,
+        native_id: &str,
+    ) -> Option<&'static str> {
+        let t3_tid = self.t3_id_for_provider(harness_id, native_id)?;
+        self.excluded_reason_for_t3(t3_tid)
+    }
+
+    /// True if `native_or_canon_id` belongs to an active (non-settled, non-archived, non-deleted,
+    /// non-subagent) T3 Code thread — protected unconditionally from GC pruning!
+    pub fn is_protected_active_session(&self, native_or_canon_id: &str) -> bool {
+        if self.active_t3_ids.contains(native_or_canon_id) {
+            return true;
+        }
+        if let Some(t3_tid) = self
+            .canonical_to_t3
+            .get(native_or_canon_id)
+            .or_else(|| self.native_id_to_t3.get(native_or_canon_id))
+        {
+            return self.active_t3_ids.contains(t3_tid);
+        }
+        false
+    }
+
     pub fn preferred_native_id_for_harness(
         &self,
         canon_sid: &str,
@@ -1505,6 +1684,24 @@ impl T3SessionLineage {
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
     }
+}
+
+/// Fast read-only lookup for live hooks (`nexus-hook` / `IngestJsonl`) so delegated/settled/archived/deleted
+/// T3 Code provider runs are never bound into Nexus Memory in the first place.
+pub(crate) fn lookup_t3_excluded_reason_for_native(
+    home_root: &Path,
+    harness_id: &str,
+    native_id: &str,
+) -> Option<&'static str> {
+    let db_path = home_root
+        .join(".t3")
+        .join("userdata")
+        .join("statev2.sqlite");
+    if !db_path.is_file() || native_id.trim().is_empty() {
+        return None;
+    }
+    let lineage = load_t3_session_lineage(home_root, &std::collections::HashSet::new());
+    lineage.excluded_reason_for_provider(harness_id, native_id)
 }
 
 fn collect_existing_standalone_ids(
@@ -1590,14 +1787,31 @@ pub(crate) fn load_t3_session_lineage(
     };
     let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
 
-    // 1. Read thread IDs, human-readable titles, and subagent/delegated-task lineage
+    // 0. Read scheduled_tasks ephemeral thread IDs (`fresh_session`)
+    let mut scheduled_ephemeral: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if let Ok(mut s_stmt) = ro.prepare(
+        "SELECT thread_id, COALESCE(session_mode, '')
+         FROM scheduled_tasks WHERE thread_id IS NOT NULL",
+    ) {
+        if let Ok(rows) =
+            s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (stid, mode) in rows.flatten() {
+                if mode.is_empty() || mode == "fresh_session" {
+                    scheduled_ephemeral.insert(stid);
+                }
+            }
+        }
+    }
+
+    // 1. Read ALL thread IDs (including settled, archived, and deleted!) so we can both
+    //    unify active sessions AND exclude/converge settled, archived, deleted, or ephemeral ones.
     let mut uuid5_t3_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let thread_sql_full = "SELECT thread_id, COALESCE(title, ''), COALESCE(payload_json, '{}')
-                           FROM orchestration_v2_projection_threads
-                           WHERE deleted_at IS NULL";
-    let thread_sql_fb = "SELECT thread_id, COALESCE(title, ''), '{}'
-                         FROM orchestration_v2_projection_threads
-                         WHERE deleted_at IS NULL";
+    let thread_sql_full = "SELECT thread_id, COALESCE(title, ''), archived_at, deleted_at, COALESCE(payload_json, '{}')
+                           FROM orchestration_v2_projection_threads";
+    let thread_sql_fb = "SELECT thread_id, COALESCE(title, ''), NULL, deleted_at, '{}'
+                         FROM orchestration_v2_projection_threads";
     let t_stmt_res = ro
         .prepare(thread_sql_full)
         .or_else(|_| ro.prepare(thread_sql_fb));
@@ -1606,24 +1820,37 @@ pub(crate) fn load_t3_session_lineage(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         }) {
-            for (tid, title, pjson) in rows.flatten() {
-                let is_subagent_id = tid.starts_with("thread:subagent:")
-                    || tid.starts_with("thread:delegated-task:")
-                    || tid.starts_with("thread:mcp:");
-                let has_parent = serde_json::from_str::<serde_json::Value>(&pjson)
-                    .ok()
-                    .and_then(|v| {
-                        v.pointer("/lineage/parentThreadId")
-                            .or_else(|| v.get("parentThreadId"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(|s| !s.trim().is_empty())
-                    })
-                    .unwrap_or(false);
-                if is_subagent_id || has_parent {
-                    lineage.subagent_t3_ids.insert(tid.clone());
+            for (tid, title, arch_col, del_col, pjson) in rows.flatten() {
+                match classify_t3_thread_exclusion(
+                    &tid,
+                    arch_col.as_deref(),
+                    del_col.as_deref(),
+                    &pjson,
+                    scheduled_ephemeral.contains(&tid),
+                ) {
+                    Some("deleted") => {
+                        lineage.deleted_t3_ids.insert(tid.clone());
+                    }
+                    Some("archived") => {
+                        lineage.archived_t3_ids.insert(tid.clone());
+                    }
+                    Some("subagent") => {
+                        lineage.subagent_t3_ids.insert(tid.clone());
+                    }
+                    Some("scheduled_ephemeral") => {
+                        lineage.scheduled_ephemeral_t3_ids.insert(tid.clone());
+                    }
+                    Some("settled") => {
+                        lineage.settled_t3_ids.insert(tid.clone());
+                    }
+                    _ => {
+                        lineage.active_t3_ids.insert(tid.clone());
+                    }
                 }
                 let clean_t = title.trim();
                 if !clean_t.is_empty() && !is_valid_uuid(clean_t) {
@@ -1676,6 +1903,10 @@ pub(crate) fn load_t3_session_lineage(
                 };
                 let key = (harness.to_string(), native_id.to_string());
                 lineage.provider_to_t3.insert(key.clone(), t3_tid.clone());
+                lineage
+                    .native_id_to_t3
+                    .entry(native_id.to_string())
+                    .or_insert_with(|| t3_tid.clone());
                 let entry = lineage.t3_to_providers.entry(t3_tid).or_default();
                 if !entry.contains(&key) {
                     entry.push(key);
@@ -2205,6 +2436,15 @@ impl EventStore {
             });
 
             for item in all_discovered {
+                // Skip ANY T3 Code settled, archived, deleted, delegated/subagent/mcp, or
+                // scheduled-ephemeral session — EVEN if already bound earlier by `nexus-hook`!
+                // Lifecycle convergence will cleanly detach/clean it instead of propagating siblings.
+                if lineage
+                    .excluded_reason_for_provider(&item.harness_id, &item.native_session_id)
+                    .is_some()
+                {
+                    continue;
+                }
                 if self.is_native_session_bound(&item.harness_id, &item.native_session_id)? {
                     if let Ok(canon_sid) =
                         self.resolve_canonical_session_id(&item.harness_id, &item.native_session_id)
@@ -2323,15 +2563,12 @@ impl EventStore {
                 }
 
                 let item_t3_tid = lineage
-                    .provider_to_t3
-                    .get(&(item.harness_id.clone(), item.native_session_id.clone()))
-                    .cloned();
-                // Skip T3 Code delegated subagent / MCP helper threads so they never clutter
-                // top-level standalone Antigravity / Codex / Claude / Gemini sidebars!
+                    .t3_id_for_provider(&item.harness_id, &item.native_session_id)
+                    .map(ToString::to_string);
                 if item_t3_tid
                     .as_deref()
-                    .map(|t3| lineage.subagent_t3_ids.contains(t3))
-                    .unwrap_or(false)
+                    .and_then(|t3| lineage.excluded_reason_for_t3(t3))
+                    .is_some()
                 {
                     continue;
                 }

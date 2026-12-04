@@ -57,6 +57,11 @@ scripts/nexus_cli.sh sessions 30
 scripts/nexus_cli.sh search "FTS5"
 scripts/nexus_cli.sh locks
 scripts/nexus_cli.sh fork <session_id> --title "Parallel Experiment"
+
+# 4. Non-Append Authoritative Convergence & Cross-Harness GC (Magpie-Safe by Default)
+scripts/nexus_cli.sh converge
+scripts/nexus_cli.sh gc --cross-harness --dry-run
+scripts/nexus_cli.sh gc --cross-harness --cold-days 120 --max-per-project 100 --max-archived 50 --archived-days 90
 ```
 
 ## Safety Rules
