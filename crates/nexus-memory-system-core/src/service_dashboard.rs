@@ -547,17 +547,19 @@ fn compute_dashboard_version_sig(store: &EventStore) -> Value {
     let conflicts_cnt = query_i64("SELECT COUNT(*) FROM quarantined_conflicts");
     let runs_cnt = query_i64("SELECT COUNT(*) FROM schedule_runs");
     let def_cnt = query_i64("SELECT COUNT(*) FROM deferred_projections");
-    let fops_updated: i64 = store
+    let fops_sig: String = store
         .conn
         .query_row(
-            "SELECT updated_at_ms FROM coordinator_meta WHERE meta_key = ?1",
+            "SELECT length(COALESCE(text_value, '')) || ':' || COALESCE(substr(text_value, 1, 96), '')
+             FROM coordinator_meta
+             WHERE meta_key = ?1",
             [crate::file_ops::RECENT_FILE_OPS_META_KEY],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .unwrap_or_else(|_| "0".to_string());
 
     let sig = format!(
-        "{data_ver}:{sessions_cnt}:{sessions_max}:{events_cnt}:{locks_cnt}:{backups_cnt}:{backups_max}:{echo_cnt}:{echo_max}:{res_cnt}:{conflicts_cnt}:{runs_cnt}:{def_cnt}:{fops_updated}"
+        "{data_ver}:{sessions_cnt}:{sessions_max}:{events_cnt}:{locks_cnt}:{backups_cnt}:{backups_max}:{echo_cnt}:{echo_max}:{res_cnt}:{conflicts_cnt}:{runs_cnt}:{def_cnt}:{fops_sig}"
     );
     json!({
         "version_sig": sig,

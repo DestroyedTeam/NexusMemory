@@ -352,7 +352,7 @@
     backdrop-filter: blur(20px) saturate(160%);
     -webkit-backdrop-filter: blur(20px) saturate(160%);
   }
-  .topbar-title-group { min-width: 0; }
+  .topbar-title-group { min-width: 0; flex: 1 1 220px; }
   .topbar-h1 {
     margin: 0;
     font-size: 16px;
@@ -361,32 +361,43 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    white-space: nowrap;
   }
+  .topbar-h1 .pill.subtle { display: none; }
+  @media (min-width: 1680px) { .topbar-h1 .pill.subtle { display: inline-flex; } }
   .topbar-sub {
     font-size: 12px;
     color: var(--muted);
-    margin-top: 1px;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .toolbar {
     display: flex;
     align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 6px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
   }
   .quick-jump {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: 6px;
+    padding: 6px 9px;
     border-radius: 8px;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--muted);
     font-size: 12px;
     cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
     transition: border-color 140ms var(--ease-out), color 140ms var(--ease-out);
   }
+  .quick-jump svg { width: 14px; height: 14px; flex-shrink: 0; }
   .quick-jump:hover { border-color: var(--border-strong); color: var(--text); }
+  button.btn svg { width: 14px; height: 14px; flex-shrink: 0; }
   .kbd {
     font-family: var(--font-mono);
     font-size: 10.5px;
@@ -564,12 +575,30 @@
 
   /* Tables */
   .table-wrap { overflow-x: auto; }
+  .table-wrap.scroll-y { max-height: 420px; overflow-y: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td {
     text-align: left;
     padding: 10px 10px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
+  }
+  .cell-wrap {
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .res-desc {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 3px;
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: normal;
+    word-break: break-word;
   }
   th {
     font-size: 10.5px;
@@ -1567,54 +1596,52 @@
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2 data-i18n="res_skills_title">Skills Registry</h2>
-              <span class="pill subtle" data-i18n="res_skills_pill">CoW / Regular Files</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th data-i18n="th_skill">Skill</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_source">Source</th><th data-i18n="th_files">Files</th></tr></thead>
-                <tbody id="skills-tbody"></tbody>
-              </table>
-            </div>
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="res_skills_title">Skills Registry</h2>
+            <span class="pill subtle" data-i18n="res_skills_pill">CoW / Regular Files</span>
           </div>
-          <div class="card">
-            <div class="card-head">
-              <h2 data-i18n="res_mcp_title">Sanitized MCP Registry</h2>
-              <span class="pill ok" data-i18n="res_mcp_pill">Zero Plaintext Secrets</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th data-i18n="th_server">Server</th><th data-i18n="th_transport">Transport</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_secrets">Secrets</th></tr></thead>
-                <tbody id="mcp-tbody"></tbody>
-              </table>
-            </div>
+          <div class="table-wrap scroll-y">
+            <table>
+              <thead><tr><th style="width:56%;" data-i18n="th_skill">Skill</th><th style="width:12%;" data-i18n="th_scope">Scope</th><th style="width:22%;" data-i18n="th_source">Source</th><th style="width:10%;" data-i18n="th_files">Files</th></tr></thead>
+              <tbody id="skills-tbody"></tbody>
+            </table>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head"><h2 data-i18n="res_rules_title">Rules &amp; Instructions Registry</h2></div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th data-i18n="th_rule_key">Rule Key</th><th data-i18n="th_scope">Scope</th><th data-i18n="th_source">Source</th><th data-i18n="th_preview">Preview</th></tr></thead>
-                <tbody id="rules-tbody"></tbody>
-              </table>
-            </div>
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="res_mcp_title">Sanitized MCP Registry</h2>
+            <span class="pill ok" data-i18n="res_mcp_pill">Zero Plaintext Secrets</span>
           </div>
-          <div class="card">
-            <div class="card-head">
-              <h2 data-i18n="res_plugins_title">Plugins Governance (P1 / P2 / P3)</h2>
-              <span class="pill warn" data-i18n="res_plugins_pill">P2/P3 require approval</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th data-i18n="th_plugin">Plugin</th><th data-i18n="th_tier">Tier</th><th data-i18n="th_status">Status</th><th data-i18n="th_action">Action</th></tr></thead>
-                <tbody id="plugins-tbody"></tbody>
-              </table>
-            </div>
+          <div class="table-wrap scroll-y">
+            <table>
+              <thead><tr><th style="width:56%;" data-i18n="th_server">Server</th><th style="width:14%;" data-i18n="th_transport">Transport</th><th style="width:12%;" data-i18n="th_scope">Scope</th><th style="width:18%;" data-i18n="th_secrets">Secrets</th></tr></thead>
+              <tbody id="mcp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2 data-i18n="res_rules_title">Rules &amp; Instructions Registry</h2></div>
+          <div class="table-wrap scroll-y">
+            <table>
+              <thead><tr><th style="width:22%;" data-i18n="th_rule_key">Rule Key</th><th style="width:10%;" data-i18n="th_scope">Scope</th><th style="width:18%;" data-i18n="th_source">Source</th><th style="width:50%;" data-i18n="th_preview">Preview</th></tr></thead>
+              <tbody id="rules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="res_plugins_title">Plugins Governance (P1 / P2 / P3)</h2>
+            <span class="pill warn" data-i18n="res_plugins_pill">P2/P3 require approval</span>
+          </div>
+          <div class="table-wrap scroll-y">
+            <table>
+              <thead><tr><th style="width:48%;" data-i18n="th_plugin">Plugin</th><th style="width:16%;" data-i18n="th_tier">Tier</th><th style="width:16%;" data-i18n="th_status">Status</th><th style="width:20%;" data-i18n="th_action">Action</th></tr></thead>
+              <tbody id="plugins-tbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -1798,7 +1825,7 @@
       btn_search_short: "Search…",
       btn_sync_now: "Sync Now",
       btn_refresh: "Refresh",
-      btn_gc_top: "Maintenance GC",
+      btn_gc_top: "Run GC",
       btn_scan_res: "Scan Resources",
       btn_scan_res_now: "Scan Harnesses Now",
       btn_converge: "Run Convergence",
@@ -1945,7 +1972,7 @@
       nav_about: "关于",
       sec_localhost: "仅限 127.0.0.1 本机访问",
       sec_sub: "零明文密钥 · 本机 SQLite WAL",
-      theme_auto: "跟随系统",
+      theme_auto: "自动",
       theme_light: "浅色",
       theme_dark: "深色",
       ref_auto: "变更自动刷新",
@@ -1954,10 +1981,10 @@
       ref_15s: "每 15 秒",
       ref_30s: "每 30 秒",
       ref_off: "仅手动刷新",
-      btn_search_short: "检索会话…",
+      btn_search_short: "检索…",
       btn_sync_now: "立即同步",
       btn_refresh: "刷新",
-      btn_gc_top: "数据库维护清理",
+      btn_gc_top: "清理 GC",
       btn_scan_res: "扫描各端资源",
       btn_scan_res_now: "立即扫描各端资源",
       btn_converge: "执行状态收敛",
@@ -2654,7 +2681,7 @@
     document.getElementById("skills-tbody").innerHTML = skills.length === 0
       ? `<tr><td colspan="4" class="empty">${esc(t("empty_skills"))}</td></tr>`
       : skills.map((sk) => `<tr>
-          <td><strong>${esc(sk.skill_name)}</strong><div class="kpi-s">${esc(sk.description)}</div></td>
+          <td class="cell-wrap"><strong>${esc(sk.skill_name)}</strong>${sk.description ? `<div class="res-desc">${esc(sk.description)}</div>` : ""}</td>
           <td><span class="pill subtle">${esc(sk.scope)}</span></td>
           <td>${renderHarnessChip(sk.source_harness)}</td>
           <td class="mono">${(sk.files || []).length}</td>
@@ -2664,7 +2691,7 @@
     document.getElementById("mcp-tbody").innerHTML = mcps.length === 0
       ? `<tr><td colspan="4" class="empty">${esc(t("empty_mcp"))}</td></tr>`
       : mcps.map((m) => `<tr>
-          <td><strong>${esc(m.server_name)}</strong><div class="mono">${esc(m.command || m.url || "")}</div></td>
+          <td class="cell-wrap"><strong>${esc(m.server_name)}</strong><div class="mono cell-wrap">${esc(m.command || m.url || "")}</div></td>
           <td><span class="pill subtle">${esc(m.transport)}</span></td>
           <td><span class="pill subtle">${esc(m.scope)}</span></td>
           <td><span class="pill ok">${(m.stripped_secret_keys || []).length} ${lang === "zh" ? "项已脱敏" : "stripped"}</span></td>
@@ -2724,9 +2751,12 @@
 
     const locks = state.active_locks || [];
     document.getElementById("kpi-locks").textContent = String(locks.length);
+    const la = state.live_activity || {};
+    const liveTotal = (la.file_ops || []).length + (la.projected_writes || []).length +
+      (la.recent_backups || []).length + (la.recent_turns || []).length;
     const navLocks = document.getElementById("nav-locks-cnt");
-    navLocks.textContent = String(locks.length);
-    navLocks.className = "nav-count" + (locks.length > 0 ? " ok" : "");
+    navLocks.textContent = String(locks.length > 0 ? locks.length : liveTotal);
+    navLocks.className = "nav-count" + (locks.length > 0 ? " warn" : (liveTotal > 0 ? " ok" : ""));
 
     const cCount = (state.conflicts || []).length;
     const kpiC = document.getElementById("kpi-conflicts");

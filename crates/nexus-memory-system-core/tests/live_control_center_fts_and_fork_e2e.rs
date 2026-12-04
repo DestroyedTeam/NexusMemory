@@ -1020,7 +1020,7 @@ fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resourc
     fs::create_dir_all(&ext_skill_src).unwrap();
     fs::write(
         ext_skill_src.join("SKILL.md"),
-        "---\nname: uios-demo\ndescription: Demo UIOS skill\n---\n# UIOS Demo\n",
+        "---\nname: uios-demo\ndescription: >\n  Demo UIOS folded\n  multi-line skill\n---\n# UIOS Demo\n",
     )
     .unwrap();
     let magpie_skills = fake_home.join(".config/magpie/library/skills");
@@ -1042,7 +1042,7 @@ fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resourc
         fs::create_dir_all(&claude_skill).unwrap();
         fs::write(
             claude_skill.join("SKILL.md"),
-            "---\nname: uios-demo\ndescription: Demo UIOS skill\n---\n# UIOS Demo\n",
+            "---\nname: uios-demo\ndescription: >\n  Demo UIOS folded\n  multi-line skill\n---\n# UIOS Demo\n",
         )
         .unwrap();
     }
@@ -1136,7 +1136,7 @@ fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resourc
     let db_clone = db.clone();
     let token_clone = token.to_string();
     let srv = thread::spawn(move || {
-        let _ = serve_dashboard_on_listener(&db_clone, listener, &token_clone, Some(6));
+        let _ = serve_dashboard_on_listener(&db_clone, listener, &token_clone, Some(7));
     });
 
     // 1. GET /
@@ -1248,10 +1248,48 @@ fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resourc
     );
     assert!(h5.contains("200 OK"));
     let v2: Value = serde_json::from_str(&b5).unwrap();
+    let sig2 = v2["version_sig"].as_str().unwrap().to_string();
+    assert_ne!(sig2, sig1, "version_sig must change after resource scan!");
+
+    // 5b. Record another sessionless file-op directly in SQLite and verify version_sig changes immediately!
+    {
+        let mut store = EventStore::open(&db).unwrap();
+        let sks = store.list_skills(None, None).unwrap();
+        let uios = sks
+            .iter()
+            .find(|s| s.skill_name == "uios-demo")
+            .expect("uios-demo skill registered");
+        assert_eq!(uios.description, "Demo UIOS folded multi-line skill");
+        let op2: nexus_memory_system_core::file_ops::FileOpRequest =
+            serde_json::from_value(json!({
+                "op": "create",
+                "path": "notes/second.txt",
+                "content": "second live file write",
+                "create_parents": true
+            }))
+            .unwrap();
+        let out2 = nexus_memory_system_core::file_ops::execute_single_op(&ws, &op2, false);
+        let rep2 = nexus_memory_system_core::file_ops::wrap_single_outcome(&ws, false, out2);
+        nexus_memory_system_core::file_ops::record_file_ops_audit_event(
+            &mut store,
+            "",
+            "cli:file_op:test2",
+            &rep2,
+        )
+        .unwrap();
+    }
+    let (h5b, b5b) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h5b.contains("200 OK"));
+    let v3: Value = serde_json::from_str(&b5b).unwrap();
     assert_ne!(
-        v2["version_sig"].as_str().unwrap(),
-        sig1,
-        "version_sig must change after resource scan!"
+        v3["version_sig"].as_str().unwrap(),
+        sig2,
+        "version_sig must change immediately after a sessionless file-op!"
     );
 
     // 6. POST /api/watch-tick
