@@ -50,11 +50,37 @@ import Cocoa
 import WebKit
 import Darwin
 
+final class DraggableWindow: NSWindow {
+    var lastLeftMouseDown: NSEvent?
+    var sidebarWidth: CGFloat = 254
+    var isControlCenter: Bool = true
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            lastLeftMouseDown = event
+            if let content = self.contentView {
+                let pt = content.convert(event.locationInWindow, from: nil)
+                let topY = content.bounds.height - pt.y
+                // Direct native drag on left sidebar header strip (x >= 78 preserves traffic lights!)
+                if isControlCenter && content.bounds.width > 900 && pt.x >= 78 && pt.x <= sidebarWidth && topY >= 0 && topY <= 54 {
+                    if event.clickCount == 2 {
+                        self.performZoom(nil)
+                        return
+                    }
+                    self.performDrag(with: event)
+                    return
+                }
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
-    var window: NSWindow?
+    var window: DraggableWindow?
     var webView: WKWebView?
-    var windowBackdropView: NSVisualEffectView?
     var sidebarGlassView: NSView?
+    var appearanceObservation: NSKeyValueObservation?
     var isLiquidGlassActive: Bool = false
     var isControlCenterMode: Bool = true
     var statusItem: NSStatusItem?
@@ -348,12 +374,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         showWindow(url: url, title: "Nexus Memory — Offline Migration Console (v0.0.1)")
     }
 
+    private func isWindowDark(_ w: NSWindow) -> Bool {
+        let best = w.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return best == .darkAqua
+    }
+
+    private func syncGlassAndCanvasColors() {
+        guard let w = window else { return }
+        let dark = isWindowDark(w)
+        // Unified window canvas matching CSS `--canvas` so the 10px floating glass margin has zero visual seam!
+        w.backgroundColor = dark
+            ? NSColor(srgbRed: 0.051, green: 0.067, blue: 0.102, alpha: 1.0)
+            : NSColor(srgbRed: 0.957, green: 0.965, blue: 0.980, alpha: 1.0)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = sidebarGlassView as? NSGlassEffectView {
+            glass.tintColor = dark
+                ? NSColor(srgbRed: 0.075, green: 0.105, blue: 0.165, alpha: 0.62)
+                : NSColor(srgbRed: 0.965, green: 0.978, blue: 1.0, alpha: 0.70)
+        }
+        #endif
+    }
+
     private func makeSidebarGlassView(frame: NSRect) -> NSView {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
             glass.style = .regular
-            glass.cornerRadius = 16
+            glass.cornerRadius = 14
             self.isLiquidGlassActive = true
             return glass
         }
@@ -363,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         vfx.blendingMode = .behindWindow
         vfx.state = .followsWindowActiveState
         vfx.wantsLayer = true
-        vfx.layer?.cornerRadius = 16
+        vfx.layer?.cornerRadius = 14
         vfx.layer?.masksToBounds = true
         self.isLiquidGlassActive = false
         return vfx
@@ -375,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let show = isControlCenterMode && b.width > 900
         glass.isHidden = !show
         if show {
-            glass.frame = NSRect(x: 8, y: 8, width: 236, height: max(0, b.height - 16))
+            glass.frame = NSRect(x: 10, y: 10, width: 234, height: max(0, b.height - 20))
         }
     }
 
@@ -393,35 +440,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         default:
             w.appearance = nil
         }
+        syncGlassAndCanvasColors()
     }
 
     private func showWindow(url: URL, title: String) {
         isControlCenterMode = (liveDashboardURL != nil && url == liveDashboardURL)
+        window?.isControlCenter = isControlCenterMode
         if window == nil {
             let rect = NSRect(x: 0, y: 0, width: 1260, height: 820)
             let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-            let w = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            let w = DraggableWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            w.isControlCenter = isControlCenterMode
             w.title = title
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
             w.isMovableByWindowBackground = true
             w.minSize = NSSize(width: 980, height: 640)
-            w.isOpaque = false
-            w.backgroundColor = .clear
             w.appearance = nil
             w.delegate = self
+
+            let tb = NSToolbar(identifier: NSToolbar.Identifier("nms.unified"))
+            w.toolbar = tb
+            if #available(macOS 11.0, *) {
+                w.toolbarStyle = .unified
+            }
             w.center()
 
             let content = w.contentView!
-            let backdrop = NSVisualEffectView(frame: content.bounds)
-            backdrop.autoresizingMask = [.width, .height]
-            backdrop.material = .underWindowBackground
-            backdrop.blendingMode = .behindWindow
-            backdrop.state = .followsWindowActiveState
-            content.addSubview(backdrop)
-            self.windowBackdropView = backdrop
-
-            let glass = makeSidebarGlassView(frame: NSRect(x: 8, y: 8, width: 236, height: max(0, content.bounds.height - 16)))
+            let glass = makeSidebarGlassView(frame: NSRect(x: 10, y: 10, width: 234, height: max(0, content.bounds.height - 20)))
             content.addSubview(glass)
             self.sidebarGlassView = glass
 
@@ -438,6 +484,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             content.addSubview(wv)
             self.window = w
             self.webView = wv
+
+            self.appearanceObservation = w.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    self?.syncGlassAndCanvasColors()
+                }
+            }
+            syncGlassAndCanvasColors()
         }
         layoutSidebarGlass()
         window?.title = title
@@ -496,6 +549,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if action == "theme" {
             let mode = (body["mode"] as? String) ?? "system"
             applyWindowAppearance(mode)
+            return
+        }
+        if action == "startDrag" {
+            if let win = window, let ev = (win.lastLeftMouseDown ?? NSApp.currentEvent) {
+                win.performDrag(with: ev)
+            }
+            return
+        }
+        if action == "toggleZoom" {
+            window?.performZoom(nil)
             return
         }
         if action == "openExternal" {
