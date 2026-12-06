@@ -5,9 +5,10 @@
 //!   local paths, OS usernames, hostnames, or API keys/tokens.
 //! - **Double-layer redaction**: runs `resources::redact_text` plus linear scrubbing of
 //!   `$HOME`, `$USER`, `/Users/<seg>`, `/home/<seg>`, `C:\Users\<seg>`, and email addresses.
-//! - **Strict deduplication & cooldown**: deterministic 16-hex SHA-256 fingerprint per
-//!   `(kind, harness_id, error_category, app_version)`, local cooldown gate (default 24h),
-//!   and pre-flight `gh issue list --search` check so duplicate issues are never spammed.
+//! - **Strict deduplication & cooldown**: version-independent 16-hex SHA-256 fingerprint per
+//!   `(kind, harness_id, error_category)` so patch upgrades never spam duplicate issues, local
+//!   cooldown gate (default 24h), and pre-flight `gh issue list --search` check against both the
+//!   fingerprint tag and canonical root-cause title prefix.
 //! - **Zero IPC stall**: background daemon auto-reporting dispatches on a detached worker
 //!   thread and drains results back into `coordinator_meta` on heartbeat.
 
@@ -285,18 +286,21 @@ pub fn sanitize_public_text(input: &str) -> String {
     out.chars().take(1200).collect()
 }
 
+/// Compute a deterministic, **version-independent** 16-hex fingerprint for an anomaly root cause
+/// `(kind, harness_id, error_category)`. `_app_version` is intentionally excluded so patch upgrades
+/// never file duplicate GitHub issues for the same ongoing root cause (the live app version is
+/// still recorded in the issue Markdown body).
 pub fn compute_incident_fingerprint(
     kind: &str,
     harness_id: &str,
     error_category: &str,
-    app_version: &str,
+    _app_version: &str,
 ) -> String {
     let raw = format!(
-        "nms-wd-v1|{}|{}|{}|{}",
+        "nms-wd-v2|{}|{}|{}",
         kind.trim(),
         allowlisted_harness_slug(harness_id),
-        error_category.trim(),
-        app_version.trim()
+        error_category.trim()
     );
     sha256_hex(raw.as_bytes())[..16].to_string()
 }
@@ -399,13 +403,21 @@ pub fn build_redacted_issue_markdown(
     (sanitize_public_text(&title), body)
 }
 
-fn find_existing_open_issue_url(repo: &str, fp: &str) -> Option<String> {
-    let gh_bin = resolve_gh_cli_path()?;
-    let query = format!("\"[nms-fp:{fp}]\" in:body,title");
-    let out = Command::new(&gh_bin)
+fn query_open_issue_url(gh_bin: &Path, repo: &str, search_query: &str) -> Option<String> {
+    let out = Command::new(gh_bin)
         .args([
-            "issue", "list", "--repo", repo, "--state", "open", "--search", &query, "--json",
-            "url", "--limit", "1",
+            "issue",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--search",
+            search_query,
+            "--json",
+            "url",
+            "--limit",
+            "1",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -421,6 +433,23 @@ fn find_existing_open_issue_url(repo: &str, fp: &str) -> Option<String> {
         .get("url")?
         .as_str()
         .map(ToString::to_string)
+}
+
+fn find_existing_open_issue_url(repo: &str, incident: &WatchdogIncident) -> Option<String> {
+    let gh_bin = resolve_gh_cli_path()?;
+    // 1. Exact fingerprint tag match (v2 or legacy v1)
+    let fp_query = format!("\"[nms-fp:{}]\" in:body,title", incident.fingerprint);
+    if let Some(url) = query_open_issue_url(&gh_bin, repo, &fp_query) {
+        return Some(url);
+    }
+    // 2. Canonical root-cause title prefix match so an already-open issue from an older
+    //    fingerprint format is NEVER duplicated across upgrades.
+    let root_cause_prefix = format!(
+        "[Watchdog] {} ({}/{})",
+        incident.kind, incident.harness_id, incident.error_category
+    );
+    let title_query = format!("\"{root_cause_prefix}\" in:title");
+    query_open_issue_url(&gh_bin, repo, &title_query)
 }
 
 /// Submit a strictly redacted issue via `gh issue create` (deduplicating against open issues first).
@@ -444,7 +473,7 @@ pub fn submit_github_issue_via_gh(
         };
     }
 
-    if let Some(existing_url) = find_existing_open_issue_url(repo, &incident.fingerprint) {
+    if let Some(existing_url) = find_existing_open_issue_url(repo, incident) {
         return WatchdogReportOutcome {
             dry_run: false,
             reported: true,
@@ -625,12 +654,57 @@ impl EventStore {
         let clean_summary = sanitize_public_text(summary);
         let mut list = self.load_watchdog_incidents();
 
-        let updated = if let Some(existing) = list.iter_mut().find(|i| i.fingerprint == fp) {
+        // Collapse any legacy versioned duplicates sharing the exact `(kind, harness_id, error_category)`
+        // root cause so upgrades preserve cooldowns and issue URLs instead of leaving stale rows.
+        let mut matching_indices: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                i.fingerprint == fp
+                    || (i.resolved_at_ms.is_none()
+                        && i.kind == kind
+                        && i.harness_id == h_slug
+                        && i.error_category == error_category)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let updated = if let Some(primary_idx) = matching_indices.first().copied() {
+            let mut merged_first_seen = list[primary_idx].first_seen_ms;
+            let mut merged_last_reported = list[primary_idx].last_reported_at_ms;
+            let mut merged_issue_url = list[primary_idx].issue_url.clone();
+            let mut merged_occurrences = list[primary_idx].occurrences;
+
+            for &dup_idx in matching_indices.iter().skip(1) {
+                let dup = &list[dup_idx];
+                merged_first_seen = merged_first_seen.min(dup.first_seen_ms);
+                merged_occurrences = merged_occurrences.saturating_add(dup.occurrences);
+                if dup.last_reported_at_ms > merged_last_reported {
+                    merged_last_reported = dup.last_reported_at_ms;
+                    if dup.issue_url.is_some() {
+                        merged_issue_url = dup.issue_url.clone();
+                    }
+                } else if merged_issue_url.is_none() && dup.issue_url.is_some() {
+                    merged_issue_url = dup.issue_url.clone();
+                }
+            }
+
+            // Remove secondary duplicates in reverse index order before updating primary
+            matching_indices.sort_unstable();
+            for dup_idx in matching_indices.into_iter().skip(1).rev() {
+                list.remove(dup_idx);
+            }
+
+            let existing = &mut list[primary_idx];
+            existing.fingerprint = fp;
             existing.severity = severity.to_string();
             existing.summary = clean_summary;
             existing.metrics = metrics;
-            existing.occurrences = existing.occurrences.saturating_add(1);
+            existing.occurrences = merged_occurrences.saturating_add(1);
+            existing.first_seen_ms = merged_first_seen;
             existing.last_seen_ms = now_ms;
+            existing.last_reported_at_ms = merged_last_reported;
+            existing.issue_url = merged_issue_url;
             existing.resolved_at_ms = None;
             existing.clone()
         } else {
@@ -832,6 +906,12 @@ pub struct RuntimeWatchdogMonitor {
     tick_error_streak: u32,
     high_latency_streak: u32,
     binding_error_streaks: HashMap<(String, String), u32>,
+    clean_binding_tick_streak: u32,
+    resolved_stale_tick_err: bool,
+    resolved_stale_latency: bool,
+    resolved_stale_binding_skip: bool,
+    resolved_stale_rss: bool,
+    resolved_stale_cpu: bool,
     high_rss_streak: u32,
     high_cpu_streak: u32,
     prev_cpu_ms: u64,
@@ -854,6 +934,12 @@ impl RuntimeWatchdogMonitor {
             tick_error_streak: 0,
             high_latency_streak: 0,
             binding_error_streaks: HashMap::new(),
+            clean_binding_tick_streak: 0,
+            resolved_stale_tick_err: false,
+            resolved_stale_latency: false,
+            resolved_stale_binding_skip: false,
+            resolved_stale_rss: false,
+            resolved_stale_cpu: false,
             high_rss_streak: 0,
             high_cpu_streak: 0,
             prev_cpu_ms: crate::storage_gc::current_process_cpu_time_ms(),
@@ -893,6 +979,7 @@ impl RuntimeWatchdogMonitor {
 
         match result {
             Err(err) => {
+                self.resolved_stale_tick_err = false;
                 self.tick_error_streak = self.tick_error_streak.saturating_add(1);
                 if self.tick_error_streak >= 3 {
                     let cat = classify_store_error(err);
@@ -916,8 +1003,9 @@ impl RuntimeWatchdogMonitor {
                 }
             }
             Ok(rep) => {
-                if self.tick_error_streak > 0 {
+                if self.tick_error_streak > 0 || !self.resolved_stale_tick_err {
                     self.tick_error_streak = 0;
+                    self.resolved_stale_tick_err = true;
                     let _ = store.resolve_watchdog_incidents_by_kind("watch_tick_error", now_ms);
                 }
 
@@ -928,6 +1016,7 @@ impl RuntimeWatchdogMonitor {
                     cfg.high_tick_ms
                 };
                 if elapsed_ms >= lat_thresh {
+                    self.resolved_stale_latency = false;
                     self.high_latency_streak = self.high_latency_streak.saturating_add(1);
                     if self.high_latency_streak >= 5 {
                         let mut m = BTreeMap::new();
@@ -950,20 +1039,30 @@ impl RuntimeWatchdogMonitor {
                             self.maybe_spawn_auto_report(&cfg, &inc, now_ms);
                         }
                     }
-                } else if self.high_latency_streak > 0 {
+                } else if self.high_latency_streak > 0 || !self.resolved_stale_latency {
                     self.high_latency_streak = 0;
+                    self.resolved_stale_latency = true;
                     let _ =
                         store.resolve_watchdog_incidents_by_kind("sustained_tick_latency", now_ms);
                 }
 
-                // Track repeated per-binding ingest errors
+                // Track repeated per-binding ingest errors (and auto-resolve stale persisted
+                // incidents after 3 consecutive clean ticks even across daemon restarts/upgrades).
                 if rep.binding_error_samples.is_empty() {
-                    if !self.binding_error_streaks.is_empty() {
+                    self.clean_binding_tick_streak =
+                        self.clean_binding_tick_streak.saturating_add(1);
+                    if !self.binding_error_streaks.is_empty()
+                        || (!self.resolved_stale_binding_skip
+                            && self.clean_binding_tick_streak >= 3)
+                    {
                         self.binding_error_streaks.clear();
+                        self.resolved_stale_binding_skip = true;
                         let _ = store
                             .resolve_watchdog_incidents_by_kind("repeated_binding_skip", now_ms);
                     }
                 } else {
+                    self.clean_binding_tick_streak = 0;
+                    self.resolved_stale_binding_skip = false;
                     let mut seen_this_tick: HashSet<(String, String)> = HashSet::new();
                     for (h, cat) in &rep.binding_error_samples {
                         let key = (allowlisted_harness_slug(h), cat.clone());
@@ -1007,6 +1106,7 @@ impl RuntimeWatchdogMonitor {
         let cur_rss_kib = crate::storage_gc::current_process_rss_kib();
         let rss_thresh_kib = cfg.high_rss_mib.saturating_mul(1024);
         if cur_rss_kib >= rss_thresh_kib {
+            self.resolved_stale_rss = false;
             self.high_rss_streak = self.high_rss_streak.saturating_add(1);
             if self.high_rss_streak >= 3 {
                 let mut m = BTreeMap::new();
@@ -1030,8 +1130,9 @@ impl RuntimeWatchdogMonitor {
                     self.maybe_spawn_auto_report(&cfg, &inc, now_ms);
                 }
             }
-        } else if self.high_rss_streak > 0 {
+        } else if self.high_rss_streak > 0 || !self.resolved_stale_rss {
             self.high_rss_streak = 0;
+            self.resolved_stale_rss = true;
             let _ = store.resolve_watchdog_incidents_by_kind("sustained_high_rss", now_ms);
         }
 
@@ -1043,6 +1144,7 @@ impl RuntimeWatchdogMonitor {
         self.prev_wall = Instant::now();
         let cpu_pct = cpu_delta_ms.saturating_mul(100) / wall_ms;
         if wall_ms >= 5_000 && cpu_pct >= cfg.high_cpu_pct {
+            self.resolved_stale_cpu = false;
             self.high_cpu_streak = self.high_cpu_streak.saturating_add(1);
             if self.high_cpu_streak >= 3 {
                 let mut m = BTreeMap::new();
@@ -1064,8 +1166,9 @@ impl RuntimeWatchdogMonitor {
                     self.maybe_spawn_auto_report(&cfg, &inc, now_ms);
                 }
             }
-        } else if self.high_cpu_streak > 0 {
+        } else if self.high_cpu_streak > 0 || !self.resolved_stale_cpu {
             self.high_cpu_streak = 0;
+            self.resolved_stale_cpu = true;
             let _ = store.resolve_watchdog_incidents_by_kind("sustained_high_cpu", now_ms);
         }
 
@@ -1194,5 +1297,123 @@ mod tests {
         assert!(!is_valid_github_repo("DestroyedTeam/NexusMemory/extra"));
         assert!(!is_valid_github_repo("bad repo/name"));
         assert!(!is_valid_github_repo("--flag/name"));
+    }
+
+    #[test]
+    fn fingerprint_is_version_independent_and_collapses_legacy_duplicates() {
+        let fp0 = compute_incident_fingerprint(
+            "repeated_binding_skip",
+            "antigravity-acp",
+            "conflict_error",
+            "1.5.0",
+        );
+        let fp1 = compute_incident_fingerprint(
+            "repeated_binding_skip",
+            "antigravity-acp",
+            "conflict_error",
+            "1.5.1",
+        );
+        let fp2 = compute_incident_fingerprint(
+            "repeated_binding_skip",
+            "antigravity-acp",
+            "conflict_error",
+            "1.5.2",
+        );
+        assert_eq!(fp0, fp1);
+        assert_eq!(fp1, fp2);
+
+        let mut store = EventStore::open_in_memory().unwrap();
+        // Seed two legacy v1 versioned unresolved rows for the same root cause
+        let legacy = vec![
+            WatchdogIncident {
+                fingerprint: "f1472d5909e9c596".into(),
+                kind: "repeated_binding_skip".into(),
+                severity: "error".into(),
+                harness_id: "antigravity-acp".into(),
+                error_category: "conflict_error".into(),
+                summary: "legacy v1.5.1".into(),
+                metrics: BTreeMap::new(),
+                occurrences: 100,
+                first_seen_ms: 1_000,
+                last_seen_ms: 2_000,
+                last_reported_at_ms: Some(1_500),
+                issue_url: Some("https://github.com/DestroyedTeam/NexusMemory/issues/14".into()),
+                resolved_at_ms: None,
+            },
+            WatchdogIncident {
+                fingerprint: "7c44bb8434304801".into(),
+                kind: "repeated_binding_skip".into(),
+                severity: "error".into(),
+                harness_id: "antigravity-acp".into(),
+                error_category: "conflict_error".into(),
+                summary: "legacy v1.5.0".into(),
+                metrics: BTreeMap::new(),
+                occurrences: 50,
+                first_seen_ms: 500,
+                last_seen_ms: 1_800,
+                last_reported_at_ms: None,
+                issue_url: None,
+                resolved_at_ms: None,
+            },
+        ];
+        store
+            .set_coordinator_meta_text(
+                WATCHDOG_INCIDENTS_META_KEY,
+                &serde_json::to_string(&legacy).unwrap(),
+            )
+            .unwrap();
+
+        let collapsed = store
+            .record_watchdog_incident(
+                "repeated_binding_skip",
+                "error",
+                "antigravity-acp",
+                "conflict_error",
+                "latest summary",
+                BTreeMap::new(),
+                3_000,
+            )
+            .unwrap();
+        let all = store.load_watchdog_incidents();
+        assert_eq!(all.len(), 1, "legacy duplicates must collapse into one");
+        assert_eq!(collapsed.fingerprint, fp0);
+        assert_eq!(collapsed.first_seen_ms, 500);
+        assert_eq!(collapsed.occurrences, 151);
+        assert_eq!(collapsed.last_reported_at_ms, Some(1_500));
+        assert_eq!(
+            collapsed.issue_url.as_deref(),
+            Some("https://github.com/DestroyedTeam/NexusMemory/issues/14")
+        );
+    }
+
+    #[test]
+    fn runtime_watchdog_resolves_stale_persisted_incidents_after_restart() {
+        let mut store = EventStore::open_in_memory().unwrap();
+        store
+            .record_watchdog_incident(
+                "repeated_binding_skip",
+                "error",
+                "antigravity-acp",
+                "conflict_error",
+                "persisted before restart",
+                BTreeMap::new(),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(store.watchdog_status().active_anomaly_count, 1);
+
+        // Fresh monitor simulates a daemon restart after deploying a fix
+        let mut mon = RuntimeWatchdogMonitor::new();
+        let clean = Ok(WatchTickReport::default());
+        mon.observe_watch_tick_result(&mut store, 20, false, &clean, 2_000);
+        mon.observe_watch_tick_result(&mut store, 20, false, &clean, 3_000);
+        assert_eq!(store.watchdog_status().active_anomaly_count, 1);
+        mon.observe_watch_tick_result(&mut store, 20, false, &clean, 4_000);
+        let st = store.watchdog_status();
+        assert_eq!(
+            st.active_anomaly_count, 0,
+            "3 clean ticks after restart must auto-resolve stale repeated_binding_skip"
+        );
+        assert!(st.incidents[0].resolved_at_ms.is_some());
     }
 }
