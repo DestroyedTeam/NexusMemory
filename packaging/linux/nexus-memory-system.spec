@@ -1,5 +1,5 @@
 Name:           nexus-memory-system
-Version:        1.5.1
+Version:        1.5.2
 Release:        1%{?dist}
 Summary:        Local-first zero-AI live sync & lock coordinator engine for AI coding Harnesses
 
