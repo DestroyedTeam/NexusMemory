@@ -219,12 +219,68 @@
     margin: 8px 0 8px 8px;
     height: calc(100% - 16px);
     border-radius: 16px;
-    padding: 46px 14px 14px;
+    padding: 48px 14px 14px;
     background: transparent;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
     border: 1px solid var(--glass-rim);
-    box-shadow: inset 0 1px 0 var(--glass-specular), 0 8px 24px rgba(0, 0, 0, 0.14);
+    box-shadow: inset 0 1px 0 var(--glass-specular);
+  }
+  /* NSGlassEffectView already renders Apple's optical specular rim — avoid double hairline! */
+  html[data-macos-glass="liquid-glass"] .sidebar {
+    border-color: transparent;
+    box-shadow: none;
+  }
+  html[data-macos-app="true"] .sidebar .security-card,
+  html[data-macos-app="true"] .sidebar .lang-seg,
+  html[data-macos-app="true"] .sidebar .theme-seg {
+    background: rgba(15, 23, 42, 0.26);
+    border-color: rgba(255, 255, 255, 0.10);
+  }
+  html[data-macos-app="true"] .sidebar .nav-count {
+    background: rgba(15, 23, 42, 0.30);
+  }
+  html[data-macos-app="true"] .sidebar .tab-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  html[data-macos-app="true"] .sidebar .theme-opt[aria-pressed="true"],
+  html[data-macos-app="true"] .sidebar .lang-opt[aria-pressed="true"] {
+    background: rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+  @media (prefers-color-scheme: light) {
+    html[data-macos-app="true"][data-theme="system"] .sidebar .security-card,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .lang-seg,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .theme-seg {
+      background: rgba(255, 255, 255, 0.42);
+      border-color: rgba(15, 23, 42, 0.08);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .nav-count {
+      background: rgba(15, 23, 42, 0.08);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .tab-btn:hover {
+      background: rgba(15, 23, 42, 0.06);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .theme-opt[aria-pressed="true"],
+    html[data-macos-app="true"][data-theme="system"] .sidebar .lang-opt[aria-pressed="true"] {
+      background: rgba(255, 255, 255, 0.85);
+    }
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .security-card,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .lang-seg,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .theme-seg {
+    background: rgba(255, 255, 255, 0.42);
+    border-color: rgba(15, 23, 42, 0.08);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .nav-count {
+    background: rgba(15, 23, 42, 0.08);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .tab-btn:hover {
+    background: rgba(15, 23, 42, 0.06);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .theme-opt[aria-pressed="true"],
+  html[data-macos-app="true"][data-theme="light"] .sidebar .lang-opt[aria-pressed="true"] {
+    background: rgba(255, 255, 255, 0.85);
   }
   html[data-macos-app="true"] .sidebar::before {
     content: "";

@@ -301,16 +301,41 @@ pub fn compute_incident_fingerprint(
     sha256_hex(raw.as_bytes())[..16].to_string()
 }
 
-pub fn is_gh_cli_available() -> bool {
+/// Resolve `gh` CLI executable from `PATH` or standard macOS/Linux/Homebrew locations
+/// (needed when `nmsd` is launched inside a macOS `.app` bundle where LaunchServices
+/// strips `/opt/homebrew/bin` and `/usr/local/bin` from `PATH`).
+pub fn resolve_gh_cli_path() -> Option<std::path::PathBuf> {
     let bin_name = if cfg!(windows) { "gh.exe" } else { "gh" };
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            if dir.join(bin_name).is_file() {
-                return true;
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }
-    false
+    #[cfg(not(windows))]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            let cand = Path::new(dir).join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let cand = std::path::PathBuf::from(home)
+                .join(".local/bin")
+                .join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_gh_cli_available() -> bool {
+    resolve_gh_cli_path().is_some()
 }
 
 pub fn build_redacted_issue_markdown(
@@ -375,8 +400,9 @@ pub fn build_redacted_issue_markdown(
 }
 
 fn find_existing_open_issue_url(repo: &str, fp: &str) -> Option<String> {
+    let gh_bin = resolve_gh_cli_path()?;
     let query = format!("\"[nms-fp:{fp}]\" in:body,title");
-    let out = Command::new("gh")
+    let out = Command::new(&gh_bin)
         .args([
             "issue", "list", "--repo", repo, "--state", "open", "--search", &query, "--json",
             "url", "--limit", "1",
@@ -432,9 +458,23 @@ pub fn submit_github_issue_via_gh(
         };
     }
 
+    let Some(gh_bin) = resolve_gh_cli_path() else {
+        return WatchdogReportOutcome {
+            dry_run: false,
+            reported: false,
+            deduplicated_existing: false,
+            repo: repo.to_string(),
+            fingerprint: incident.fingerprint.clone(),
+            title,
+            body,
+            issue_url: None,
+            error: Some("gh CLI not found in PATH or standard install directories".into()),
+        };
+    };
+
     // Try with `auto-feedback` label first; if repo lacks label, retry without `--label`.
     let run_create = |with_label: bool| {
-        let mut cmd = Command::new("gh");
+        let mut cmd = Command::new(&gh_bin);
         cmd.args([
             "issue", "create", "--repo", repo, "--title", &title, "--body", &body,
         ]);
