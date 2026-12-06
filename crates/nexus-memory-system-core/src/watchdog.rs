@@ -302,14 +302,15 @@ pub fn compute_incident_fingerprint(
 }
 
 pub fn is_gh_cli_available() -> bool {
-    Command::new("gh")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let bin_name = if cfg!(windows) { "gh.exe" } else { "gh" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join(bin_name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn build_redacted_issue_markdown(
