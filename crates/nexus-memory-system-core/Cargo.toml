@@ -1,6 +1,6 @@
 [package]
 name = "nexus-memory-system-core"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2021"
 description = "Nexus Memory System live session platform: canonical SQLite WAL EventStore, FIFO lock coordinator, FTS5 search, fork & conflict quarantine, kernel kqueue/inotify watcher, 22-harness auto-discovery mesh, live Skills/MCP/Rules/Plugin plane, bounded GC/CAS, OS Vault + nms-mcp-broker multiplexer, nms-acp-proxy, Mode A WebDAV VFS, Pre-Flight Schema & GUI Guards, zero-downtime onboard/snapshot/detach, declarative Adapter SDK, and hardened local Control Center"
 license = "MIT"
