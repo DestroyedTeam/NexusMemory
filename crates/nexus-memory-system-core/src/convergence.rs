@@ -804,7 +804,9 @@ fn probe_binding_native_lifecycle(
                 )
                 .optional()
             {
-                Ok(None) => Some(NativeLifecycleAction::Delete),
+                Ok(None) if !Path::new(&binding.native_locator).is_file() => {
+                    Some(NativeLifecycleAction::Delete)
+                }
                 Ok(Some(arch)) if arch != 0 => Some(NativeLifecycleAction::Archive),
                 _ => None,
             }

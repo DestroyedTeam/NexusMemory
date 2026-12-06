@@ -1457,6 +1457,14 @@ impl EventStore {
             )?;
         }
 
+        // Track `prev_head_seq` & existing `projected_sequence` BEFORE appending so we only mark
+        // this binding caught up when it was not already lagging behind earlier sibling events.
+        let prev_head_seq = self.session_head_sequence(session_id)?;
+        let existing_proj_seq = self
+            .get_binding(session_id, harness_id)?
+            .map(|b| b.projected_sequence)
+            .unwrap_or(0);
+
         let mut appended = 0usize;
         if let Some(lid) = lease_id {
             let (actor_id, fencing_token): (String, String) = self
@@ -1505,10 +1513,10 @@ impl EventStore {
         let head_seq = self.session_head_sequence(session_id)?;
 
         // Only advance `projected_sequence` to `head_seq` when this harness actually authored
-        // new canonical events (`appended > 0`). If a lagging sibling file was merely touched
-        // or upgraded (e.g. Gemini `.json -> .jsonl`) with 0 new deltas, leave `projected_sequence`
-        // untouched so eager sibling catch-up still projects missing turns to it!
-        if appended > 0 {
+        // new canonical events (`appended > 0`) AND was not lagging behind earlier sibling turns.
+        // If a lagging sibling file was merely touched or authored a turn while missing earlier
+        // events, leave `projected_sequence` untouched so eager sibling catch-up projects them!
+        if appended > 0 && (existing_proj_seq == 0 || existing_proj_seq >= prev_head_seq) {
             self.conn.execute(
                 "UPDATE harness_session_bindings
                  SET native_locator = ?1,
@@ -1536,6 +1544,19 @@ impl EventStore {
             )?;
         }
 
+        // Advance any existing `preserve:*` baseline for THIS harness when the user directly
+        // authored new native turns in it (`appended > 0`) so a future projection from a sibling
+        // harness appends AFTER these native turns instead of truncating back to the old watermark!
+        if appended > 0 {
+            self.advance_preserve_watermark_after_native_ingest(
+                harness_id,
+                native_session_id,
+                locator,
+                new_offset,
+                head_seq,
+            );
+        }
+
         Ok(IngestReport {
             session_id: session_id.into(),
             harness_id: harness_id.into(),
@@ -1545,6 +1566,147 @@ impl EventStore {
             head_sequence: head_seq,
             echo_suppressed: false,
         })
+    }
+
+    fn advance_preserve_watermark_after_native_ingest(
+        &mut self,
+        harness_id: &str,
+        native_session_id: &str,
+        locator: &str,
+        new_offset: u64,
+        head_seq: u64,
+    ) {
+        match harness_id {
+            "claude-code" => {
+                let key = format!("preserve:cc:{locator}");
+                if let Ok(Some(raw)) = self.get_coordinator_meta_text(&key) {
+                    if raw != "none" {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                            let prev_len =
+                                v.get("base_byte_len").and_then(Value::as_u64).unwrap_or(0);
+                            if new_offset > prev_len {
+                                v["base_byte_len"] = Value::from(new_offset);
+                                v["base_canonical_seq"] = Value::from(head_seq);
+                                // Scan only the newly appended bytes for the latest `uuid`.
+                                if let Ok((_, tail, _)) =
+                                    crate::adapters::read_tail_chunk_from_offset(
+                                        Path::new(locator),
+                                        prev_len,
+                                        crate::adapters::MAX_INGEST_DELTA_BYTES,
+                                    )
+                                {
+                                    let txt = String::from_utf8_lossy(&tail);
+                                    for ln in txt.lines().rev() {
+                                        if let Ok(rec) = serde_json::from_str::<Value>(ln.trim()) {
+                                            if let Some(u) = rec
+                                                .get("uuid")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                v["last_uuid"] = Value::String(u.to_string());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Ok(enc) = serde_json::to_string(&v) {
+                                    let _ = self.set_coordinator_meta_text(&key, &enc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "codex" | "codex-cli" | "codex-app" => {
+                let key = format!("preserve:codex:{native_session_id}");
+                if let Ok(Some(raw)) = self.get_coordinator_meta_text(&key) {
+                    if raw != "none" {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                            let prev_len =
+                                v.get("base_file_len").and_then(Value::as_u64).unwrap_or(0);
+                            if new_offset > prev_len {
+                                v["base_file_len"] = Value::from(new_offset);
+                                let prev_nb = v
+                                    .get("base_next_byte_offset")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                v["base_next_byte_offset"] =
+                                    Value::from(prev_nb.max(new_offset as i64));
+                                v["base_canonical_seq"] = Value::from(head_seq);
+                                // Also pick up any higher ordinal from `thread_history_1.sqlite` if present.
+                                if let Some(chome) = crate::mesh_sync::infer_extra_home_from_locator(
+                                    harness_id, locator,
+                                ) {
+                                    let hist_db = chome.join("thread_history_1.sqlite");
+                                    if hist_db.is_file() {
+                                        if let Ok(ro) = Connection::open_with_flags(
+                                            &hist_db,
+                                            OpenFlags::SQLITE_OPEN_READ_ONLY
+                                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                                        ) {
+                                            let _ = ro.busy_timeout(
+                                                std::time::Duration::from_millis(200),
+                                            );
+                                            let t_max: i64 = ro
+                                                .query_row(
+                                                    "SELECT COALESCE(MAX(rollout_end_ordinal), -1) FROM thread_turns WHERE thread_id = ?1",
+                                                    [native_session_id],
+                                                    |r| r.get(0),
+                                                )
+                                                .unwrap_or(-1);
+                                            let i_max: i64 = ro
+                                                .query_row(
+                                                    "SELECT COALESCE(MAX(rollout_ordinal), -1) FROM thread_items WHERE thread_id = ?1",
+                                                    [native_session_id],
+                                                    |r| r.get(0),
+                                                )
+                                                .unwrap_or(-1);
+                                            let max_o = t_max.max(i_max);
+                                            if max_o >= 0 {
+                                                let prev_o = v
+                                                    .get("base_max_ordinal")
+                                                    .and_then(Value::as_i64)
+                                                    .unwrap_or(-1);
+                                                if max_o > prev_o {
+                                                    v["base_max_ordinal"] = Value::from(max_o);
+                                                    v["base_next_ordinal"] = Value::from(max_o + 1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Ok(enc) = serde_json::to_string(&v) {
+                                    let _ = self.set_coordinator_meta_text(&key, &enc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "antigravity"
+                if Path::new(locator).extension().and_then(|e| e.to_str()) == Some("db")
+                    && new_offset > 0 =>
+            {
+                let key = format!("preserve:ag:{locator}");
+                if let Ok(Some(raw)) = self.get_coordinator_meta_text(&key) {
+                    if raw != "none" {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                            let new_max_idx = (new_offset as i64) - 1;
+                            let prev_idx =
+                                v.get("base_max_idx").and_then(Value::as_i64).unwrap_or(-1);
+                            if new_max_idx > prev_idx {
+                                v["base_max_idx"] = Value::from(new_max_idx);
+                                v["base_canonical_seq"] = Value::from(head_seq);
+                                if let Ok(enc) = serde_json::to_string(&v) {
+                                    let _ = self.set_coordinator_meta_text(&key, &enc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn check_echo_guard(
@@ -2361,25 +2523,89 @@ impl EventStore {
                 now_ms,
             )?,
         };
-        // `ingest_byte_offset` stores `(last_ingested_step_idx + 1)` for SQLite `conversations/<uuid>.db`
-        let after_idx = if binding.ingest_byte_offset == 0 {
+        // When upgrading an existing legacy `brain/.../transcript.jsonl` binding (whose
+        // `ingest_byte_offset` was a byte count!) onto Antigravity 2.x `conversations/<uuid>.db`
+        // (whose cursor is `last_ingested_step_idx + 1`), reset to full-prefix comparison so we
+        // NEVER treat a multi-megabyte byte offset as a step index and NEVER duplicate existing turns!
+        let upgrading_from_transcript = Path::new(&binding.native_locator)
+            .extension()
+            .and_then(|e| e.to_str())
+            != Some("db");
+        let after_idx = if upgrading_from_transcript || binding.ingest_byte_offset == 0 {
             -1i64
         } else {
             (binding.ingest_byte_offset as i64) - 1
         };
-        let (turns, max_idx) = crate::antigravity_native::read_antigravity_conv_db_turns(
+        let (raw_turns, max_idx) = crate::antigravity_native::read_antigravity_conv_db_turns(
             conv_db_path,
             after_idx,
             now_ms,
         )?;
         let new_cursor = if max_idx >= 0 {
             (max_idx + 1) as u64
+        } else if upgrading_from_transcript {
+            0
         } else {
             binding.ingest_byte_offset
         };
 
+        // If upgrading from `transcript.jsonl`, skip the already-synced prefix cleanly by
+        // normalized `(role, text)` so ONLY genuinely new Antigravity 2.x turns are appended!
+        let turns = if upgrading_from_transcript {
+            let existing_events = self.list_session(session_id)?;
+            let existing_turns: Vec<(String, String)> = existing_events
+                .iter()
+                .filter(|e| e.event_type == "message.appended")
+                .filter_map(|e| {
+                    let role = e.payload.get("role").and_then(Value::as_str)?;
+                    if !matches!(role, "user" | "assistant") {
+                        return None;
+                    }
+                    let txt = e
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if txt.is_empty() {
+                        return None;
+                    }
+                    Some((role.to_string(), txt.to_string()))
+                })
+                .collect();
+            let mut matched = 0usize;
+            if !existing_turns.is_empty() {
+                let mut ex_pos = 0usize;
+                for t in &raw_turns {
+                    let nt = t.text.trim();
+                    if let Some(rel) = existing_turns[ex_pos..]
+                        .iter()
+                        .position(|(r, et)| r == &t.role && et == nt)
+                    {
+                        ex_pos += rel + 1;
+                        matched += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            raw_turns.into_iter().skip(matched).collect()
+        } else {
+            raw_turns
+        };
+
         let mut drafts = Vec::new();
         if turns.is_empty() {
+            if upgrading_from_transcript && new_cursor > 0 {
+                let _ = self.conn.execute(
+                    "UPDATE harness_session_bindings
+                     SET native_locator = ?1,
+                         ingest_byte_offset = ?2,
+                         updated_at_ms = ?3
+                     WHERE session_id = ?4 AND harness_id = ?5",
+                    params![&locator, new_cursor as i64, now_ms, session_id, harness_id],
+                );
+            }
             let head_seq = self.session_head_sequence(session_id)?;
             return Ok(IngestReport {
                 session_id: session_id.into(),
@@ -3129,16 +3355,23 @@ impl EventStore {
         }
 
         let digest = sha256_hex(&payload_bytes);
-        let locator = if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
-            target_path.to_string_lossy().into_owned()
-        } else {
-            transcript_path.to_string_lossy().into_owned()
-        };
-        let ingest_cursor = if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
-            total_step_count
-        } else {
-            payload_bytes.len() as u64
-        };
+        let projected_conv_db = ag_root_opt
+            .as_ref()
+            .map(|r| r.join("conversations").join(format!("{native_conv_id}.db")))
+            .filter(|p| p.is_file());
+        let (locator, ingest_cursor) =
+            if target_path.extension().and_then(|e| e.to_str()) == Some("db") {
+                (target_path.to_string_lossy().into_owned(), total_step_count)
+            } else if let Some(ref cdb) = projected_conv_db {
+                // Antigravity 2.x writes all new user/assistant turns into `conversations/<uuid>.db`
+                // (not `brain/.../transcript.jsonl`), so bind `.db` for true bidirectional tailing!
+                (cdb.to_string_lossy().into_owned(), total_step_count)
+            } else {
+                (
+                    transcript_path.to_string_lossy().into_owned(),
+                    payload_bytes.len() as u64,
+                )
+            };
         self.record_projection_state(
             session_id,
             "antigravity",

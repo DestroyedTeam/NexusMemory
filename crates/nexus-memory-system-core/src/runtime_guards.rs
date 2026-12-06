@@ -464,7 +464,10 @@ fn target_sqlite_path_for_guard(
         "antigravity" => {
             let mut cur = target_path.parent();
             while let Some(d) = cur {
-                if d.file_name().and_then(|n| n.to_str()) == Some("brain") {
+                if matches!(
+                    d.file_name().and_then(|n| n.to_str()),
+                    Some("brain" | "conversations")
+                ) {
                     if let Some(ag_root) = d.parent() {
                         let db = ag_root.join("conversation_summaries.db");
                         if db.is_file() {
@@ -753,6 +756,11 @@ impl EventStore {
                     projected_sequence, ..
                 }) => {
                     report.flushed += 1;
+                    if let Ok(Some(fresh_b)) =
+                        self.get_binding(&item.session_id, &item.target_harness)
+                    {
+                        crate::watcher::prime_binding_cursor_pub(self, &fresh_b, now_ms);
+                    }
                     report.details.push(format!(
                         "flushed {} -> seq #{}",
                         item.defer_id, projected_sequence

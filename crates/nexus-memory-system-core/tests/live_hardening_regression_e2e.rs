@@ -314,7 +314,8 @@ fn bug16_bug17_locked_turn_delays_sibling_projection_no_false_quarantine_and_str
     )
     .unwrap();
 
-    let mut store = EventStore::open(dir.join("canonical.sqlite")).unwrap();
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
     let now = 1_796_210_000_000i64;
     let sid = "sess-lock-16";
     store
@@ -503,7 +504,8 @@ fn bug18_inflight_t3_run_deferred_from_orphan_mesh_discovery_and_unifies_with_ho
         )
         .unwrap();
 
-    let mut store = EventStore::open(dir.join("canonical.sqlite")).unwrap();
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
     let now = 1_796_210_000_000i64;
     store
         .register_session_watch_mesh(
@@ -738,7 +740,8 @@ fn bug20_bug21_bug22_non_destructive_hook_merge_mcp_dedup_and_recent_mtime_mesh_
     )
     .unwrap();
 
-    let mut store = EventStore::open(dir.join("canonical.sqlite")).unwrap();
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
     let now = 1_796_210_000_000i64;
 
     // 1. Bug #20 + Upgrade Migration: legacy `nexus-hook` entries are cleanly upgraded to `nms-hook`
@@ -1154,7 +1157,8 @@ fn bug27_shared_db_cursor_and_opencode_never_false_quarantine_on_unrelated_sessi
     fs::create_dir_all(claude_a.parent().unwrap()).unwrap();
 
     // Seed Session A and Session B into canonical store and project both to shared Cursor `state.vscdb` + OpenCode!
-    let mut store = EventStore::open(dir.join("canonical.sqlite")).unwrap();
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
     let now = 1_796_230_000_000i64;
     for (sid, txt) in [("sess-a", "Alpha task"), ("sess-b", "Beta unrelated task")] {
         let mut p1 = BTreeMap::new();
@@ -1336,6 +1340,383 @@ fn bug27_shared_db_cursor_and_opencode_never_false_quarantine_on_unrelated_sessi
     let conflicts = store.list_quarantined_conflicts("sess-a").unwrap();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].source_harness, "cursor");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug28_to_32_midline_offset_self_heal_codex_segmented_id_antigravity_db_upgrade_and_project_isolation_e2e(
+) {
+    let dir = fresh_tmp_dir("bug28-sync-freeze-fixes");
+    let home = dir.join("home");
+    let ws_a = dir.join("my_first_repo");
+    let ws_b = dir.join("second_repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
+    let now = 1_796_540_000_000i64;
+    // Simulate legacy v1.4.1 clobbered `"default"` project row pointing at `ws_a` before upgrade!
+    let ws_a_canon =
+        nexus_memory_system_core::adapters::canonicalize_workspace_cwd(&ws_a.to_string_lossy());
+    store
+        .upsert_project("default", &ws_a_canon, "my_first_repo", None, now - 10_000)
+        .unwrap();
+
+    // ── 1. Codex segmented `<thread_id>_<segment_id>.jsonl` uses `session_meta.session_id`,
+    //       NEVER splits into a ghost `<segment_id>` session, and convergence NEVER falsely
+    //       deletes it when `state_5.sqlite` lacks the row while the `.jsonl` still exists! ──
+    let real_id = "01a060c7-ea47-7462-a68c-7630dc1c2ad1";
+    let seg_id = "01a06fe9-9aa0-7e60-952c-1d1a6084511f";
+    let codex_dir = home.join(".codex/sessions/2026/12/06");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let seg_file = codex_dir.join(format!(
+        "rollout-2026-12-06T07-00-00-{real_id}_{seg_id}.jsonl"
+    ));
+    let line1 = json!({
+        "timestamp": "2026-12-06T07:00:00Z",
+        "type": "session_meta",
+        "payload": {
+            "session_id": real_id,
+            "id": real_id,
+            "cwd": ws_a.to_string_lossy()
+        }
+    })
+    .to_string();
+    let line2 = json!({
+        "timestamp": "2026-12-06T07:00:01Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hello from segmented Codex rollout"}]
+        }
+    })
+    .to_string();
+    fs::write(&seg_file, format!("{line1}\n{line2}\n")).unwrap();
+
+    // Seed a second workspace session under Claude Code (`ws_b`) to verify distinct per-workspace
+    // `project_id`s when mesh uses `project_id = "default"` AND `_` -> `-` Claude dir encoding!
+    let cc_sid_b = "93326f4f-5f98-452f-9c4e-dd86d6895a66";
+    let cc_dir_b = home.join(".claude/projects").join(
+        nexus_memory_system_core::adapters_tier1::claude_project_directory_name(
+            &ws_b.to_string_lossy(),
+        ),
+    );
+    fs::create_dir_all(&cc_dir_b).unwrap();
+    let cc_file_b = cc_dir_b.join(format!("{cc_sid_b}.jsonl"));
+    fs::write(
+        &cc_file_b,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-b-1",
+                "sessionId": cc_sid_b,
+                "cwd": ws_b.to_string_lossy(),
+                "timestamp": "2026-12-06T07:01:00Z",
+                "message": {"role": "user", "content": "Hello from repo B"}
+            })
+        ),
+    )
+    .unwrap();
+
+    store
+        .register_session_watch_mesh(
+            "mesh-default",
+            &home,
+            None,
+            "default",
+            &["codex".into(), "claude-code".into(), "antigravity".into()],
+            true,
+            now,
+        )
+        .unwrap();
+
+    let disc = store
+        .run_session_mesh_discovery_pass(now + 10, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(disc.new_sessions_discovered, 2);
+
+    // Must discover `real_id` (NEVER ghost `seg_id`!)
+    assert!(store.session_metadata(real_id).unwrap().is_some());
+    assert!(
+        store.session_metadata(seg_id).unwrap().is_none(),
+        "Segmented Codex filename must NEVER spawn ghost trailing-UUID session"
+    );
+
+    // Verify Claude Code projection for `my_first_repo` converted `_` -> `-`!
+    let cc_bind_a = store
+        .get_binding(real_id, "claude-code")
+        .unwrap()
+        .expect("claude-code sibling projected for real_id");
+    assert!(
+        !cc_bind_a.native_locator.contains("my_first_repo"),
+        "Claude Code project dir must convert `_` to `-`, got: {}",
+        cc_bind_a.native_locator
+    );
+    assert!(
+        cc_bind_a.native_locator.contains("my-first-repo"),
+        "Expected my-first-repo in Claude locator: {}",
+        cc_bind_a.native_locator
+    );
+
+    // Verify distinct per-workspace `project_id`s (neither clobbers a shared `"default"` row!)
+    let meta_a = store.session_metadata(real_id).unwrap().unwrap();
+    let meta_b = store.session_metadata(cc_sid_b).unwrap().unwrap();
+    assert_ne!(
+        meta_a.project_id, meta_b.project_id,
+        "Distinct repositories must receive distinct project_ids"
+    );
+    assert_ne!(meta_a.project_id.as_deref(), Some("default"));
+    assert_ne!(meta_b.project_id.as_deref(), Some("default"));
+
+    // Seed empty Codex `state_5.sqlite` (no row for `real_id`) and run convergence ->
+    // MUST NOT delete `real_id` because `seg_file` is still present on disk!
+    let state5 = home.join(".codex/state_5.sqlite");
+    {
+        let c5 = rusqlite::Connection::open(&state5).unwrap();
+        c5.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER DEFAULT 0);",
+        )
+        .unwrap();
+    }
+    let conv = nexus_memory_system_core::convergence::run_authoritative_convergence_pass(
+        &mut store,
+        now + 20,
+    )
+    .unwrap();
+    assert_eq!(
+        conv.deleted_sessions_converged, 0,
+        "Convergence must NOT delete active Codex session when rollout file still exists on disk"
+    );
+    assert!(store.session_metadata(real_id).unwrap().is_some());
+
+    // ── 2. Mid-line byte offset self-healing + per-binding error isolation in `watcher.rs` ──
+    // Corrupt `real_id`'s Codex `ingest_byte_offset` to land MID-LINE inside line2 (just like byte 911037!),
+    // AND append a brand-new line3 to BOTH `seg_file` (real_id) and `cc_file_b` (cc_sid_b)!
+    let mid_offset = (line1.len() + 1 + 15) as i64;
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE harness_session_bindings SET ingest_byte_offset = ?1 WHERE session_id = ?2 AND harness_id = 'codex'",
+                rusqlite::params![mid_offset, real_id],
+            )
+            .unwrap();
+    }
+    let line3 = json!({
+        "timestamp": "2026-12-06T07:05:00Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Recovered cleanly after mid-line offset!"}]
+        }
+    })
+    .to_string();
+    fs::write(&seg_file, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+    // Also plant a broken binding alphabetically BEFORE `cc_sid_b` whose SQLite file is corrupt
+    // to prove `watcher.rs` isolates single-binding errors and still ingests `cc_sid_b`!
+    let broken_db = dir.join("broken_ag.db");
+    fs::write(&broken_db, b"NOT_A_VALID_SQLITE_FILE_CORRUPT_BYTES").unwrap();
+    store
+        .bind_harness_session(
+            "00000000-0000-4000-8000-000000000001",
+            "antigravity",
+            "00000000-0000-4000-8000-000000000001",
+            &broken_db.to_string_lossy(),
+            "cow_mirror",
+            now + 25,
+        )
+        .unwrap();
+
+    // Append a new turn to `cc_file_b`
+    let mut cc_b_content = fs::read_to_string(&cc_file_b).unwrap();
+    cc_b_content.push_str(&format!(
+        "{}\n",
+        json!({
+            "type": "assistant",
+            "uuid": "a-b-2",
+            "sessionId": cc_sid_b,
+            "cwd": ws_b.to_string_lossy(),
+            "timestamp": "2026-12-06T07:05:10Z",
+            "message": {"role": "assistant", "content": "Repo B never starved by broken binding!"}
+        })
+    ));
+    fs::write(&cc_file_b, cc_b_content).unwrap();
+
+    let tick = store
+        .run_watch_tick(true, now + 30_000, &AlwaysAliveProbe)
+        .unwrap();
+    assert!(
+        tick.events_appended >= 2,
+        "Both self-healed Codex session AND Repo B Claude session must ingest cleanly: {tick:?}"
+    );
+    let evs_a = store.list_session(real_id).unwrap();
+    assert!(
+        evs_a.iter().any(|e| e
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Recovered cleanly after mid-line offset")),
+        "Mid-line offset must self-heal to next newline and ingest line3!"
+    );
+    let evs_b = store.list_session(cc_sid_b).unwrap();
+    assert!(
+        evs_b.iter().any(|e| e
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Repo B never starved")),
+        "Broken binding must NEVER starve subsequent sessions in watcher loop!"
+    );
+
+    // ── 3. Antigravity 2.x `.db` bidirectional upgrade + streaming empty step_type=15 non-skip ──
+    // Verify `project_to_antigravity` bound `conversations/<uuid>.db` directly, AND simulate an
+    // existing legacy `transcript.jsonl` binding with byte offset `999_999` upgrading cleanly!
+    let ag_conv_db = home
+        .join(".gemini/antigravity/conversations")
+        .join(format!("{cc_sid_b}.db"));
+    assert!(
+        ag_conv_db.is_file(),
+        "Projected Antigravity 2.x conv DB must exist at {}",
+        ag_conv_db.display()
+    );
+    let ag_transcript = home
+        .join(".gemini/antigravity/brain")
+        .join(cc_sid_b)
+        .join(".system_generated/logs/transcript.jsonl");
+    // Downgrade binding locator back to legacy `transcript.jsonl` + huge byte offset to test live upgrade!
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE harness_session_bindings
+                 SET native_locator = ?1, ingest_byte_offset = 999999
+                 WHERE session_id = ?2 AND harness_id = 'antigravity'",
+                rusqlite::params![ag_transcript.to_string_lossy().as_ref(), cc_sid_b],
+            )
+            .unwrap();
+    }
+
+    // Insert a brand-new user turn (idx=50) + an in-progress EMPTY streaming assistant row (idx=51) into `.db`!
+    {
+        let agc = rusqlite::Connection::open(&ag_conv_db).unwrap();
+        let (u_meta, u_pb) = nexus_memory_system_core::antigravity_native::encode_user_step_blobs(
+            "Brand new Antigravity 2.x user turn",
+            "step-u-50",
+            now + 40_000,
+        );
+        // Empty planner payload (simulating streaming-in-progress before final text arrives!)
+        agc.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (50, 14, ?1, ?2)",
+            rusqlite::params![&u_meta, &u_pb],
+        )
+        .unwrap();
+        agc.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (51, 15, X'', X'')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let _ = store
+        .run_watch_tick(true, now + 45_000, &AlwaysAliveProbe)
+        .unwrap();
+    let evs_b_after_u = store.list_session(cc_sid_b).unwrap();
+    assert!(
+        evs_b_after_u.iter().any(|e| e
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Brand new Antigravity 2.x user turn")),
+        "Legacy transcript.jsonl Antigravity binding must auto-upgrade to `.db` and ingest new user turn!"
+    );
+    let ag_b_mid = store.get_binding(cc_sid_b, "antigravity").unwrap().unwrap();
+    assert!(
+        ag_b_mid.native_locator.ends_with(".db"),
+        "Antigravity binding must upgrade locator to .db, got: {}",
+        ag_b_mid.native_locator
+    );
+    assert_eq!(
+        ag_b_mid.ingest_byte_offset, 51,
+        "Empty streaming step idx=51 must NOT advance cursor past 51!"
+    );
+
+    // Now Antigravity flushes the final text into idx=51 in-place!
+    {
+        let agc = rusqlite::Connection::open(&ag_conv_db).unwrap();
+        let (a_meta, a_pb) =
+            nexus_memory_system_core::antigravity_native::encode_planner_step_blobs(
+                "Final streamed Antigravity 2.x reply!",
+                "step-a-51",
+                now + 50_000,
+            );
+        agc.execute(
+            "UPDATE steps SET metadata = ?1, step_payload = ?2 WHERE idx = 51",
+            rusqlite::params![&a_meta, &a_pb],
+        )
+        .unwrap();
+    }
+    let _ = store
+        .run_watch_tick(true, now + 55_000, &AlwaysAliveProbe)
+        .unwrap();
+    let evs_b_final = store.list_session(cc_sid_b).unwrap();
+    assert!(
+        evs_b_final.iter().any(|e| e
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Final streamed Antigravity 2.x reply!")),
+        "In-place completed streaming reply at idx=51 must be ingested cleanly!"
+    );
+
+    // ── 4. Re-activation of a previously `settled_excluded` session on fresh native turn ──
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE sessions SET status = 'settled_excluded' WHERE session_id = ?1",
+                [cc_sid_b],
+            )
+            .unwrap();
+    }
+    let mut cc_b_reactivate = fs::read_to_string(&cc_file_b).unwrap();
+    cc_b_reactivate.push_str(&format!(
+        "{}\n",
+        json!({
+            "type": "user",
+            "uuid": "u-b-reactivate",
+            "sessionId": cc_sid_b,
+            "cwd": ws_b.to_string_lossy(),
+            "timestamp": "2026-12-06T07:08:00Z",
+            "message": {"role": "user", "content": "Reactivating settled session!"}
+        })
+    ));
+    fs::write(&cc_file_b, cc_b_reactivate).unwrap();
+    let _ = store
+        .run_watch_tick(true, now + 65_000, &AlwaysAliveProbe)
+        .unwrap();
+    let reactivated_status: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT status FROM sessions WHERE session_id = ?1",
+            [cc_sid_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reactivated_status, "active",
+        "Appending new turns to a previously settled_excluded session must reactivate it to 'active'!"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

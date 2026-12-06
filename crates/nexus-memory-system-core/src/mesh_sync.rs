@@ -218,6 +218,7 @@ pub fn derive_sibling_target_paths(
 ) -> Option<(PathBuf, Option<PathBuf>)> {
     let safe_id = sanitize_single_segment(native_session_id, "session");
     let enc_cwd = encode_cwd_segment(cwd);
+    let claude_enc_cwd = crate::adapters_tier1::claude_project_directory_name(cwd);
     match target_harness {
         "claude-code" => {
             let projects_dir = home_root.join(".claude").join("projects");
@@ -225,7 +226,7 @@ pub fn derive_sibling_target_paths(
             if let Some(existing_cc) = find_existing_claude_jsonl(&projects_dir, &file_name) {
                 return Some((existing_cc, None));
             }
-            Some((projects_dir.join(&enc_cwd).join(&file_name), None))
+            Some((projects_dir.join(&claude_enc_cwd).join(&file_name), None))
         }
         "claude-desktop" | "claude-desktop-3p-code" => {
             let projects_dir = home_root.join(".claude").join("projects");
@@ -234,7 +235,7 @@ pub fn derive_sibling_target_paths(
                 return Some((existing_cc, Some(home_root.to_path_buf())));
             }
             Some((
-                projects_dir.join(&enc_cwd).join(&file_name),
+                projects_dir.join(&claude_enc_cwd).join(&file_name),
                 Some(home_root.to_path_buf()),
             ))
         }
@@ -263,11 +264,14 @@ pub fn derive_sibling_target_paths(
                         .optional()
                     {
                         let p = PathBuf::from(&rp);
+                        let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
                         let sessions_dir = codex_home.join("sessions");
                         let canon_sessions = fs::canonicalize(&sessions_dir)
                             .unwrap_or_else(|_| sessions_dir.clone());
                         if rp.ends_with(".jsonl")
-                            && (p.starts_with(&sessions_dir) || p.starts_with(&canon_sessions))
+                            && (p.starts_with(&sessions_dir)
+                                || p.starts_with(&canon_sessions)
+                                || p_canon.starts_with(&canon_sessions))
                         {
                             return Some((p, Some(codex_home)));
                         }
@@ -677,9 +681,13 @@ fn claude_jsonl_is_sidechain(path: &Path, home_root: &Path) -> bool {
     false
 }
 
-fn codex_rollout_is_subagent_or_scratch(path: &Path, home_root: &Path) -> bool {
+/// Inspect the first 3 lines of a Codex `rollout-*.jsonl` file in a single open:
+/// returns `(is_subagent_or_scratch, authoritative_session_meta_id)`.
+/// Reading `session_meta.payload.session_id` (or `id`) prevents segmented rollout files like
+/// `rollout-...-<thread_id>_<segment_id>.jsonl` from splitting into ghost duplicate sessions!
+fn inspect_codex_rollout_meta(path: &Path, home_root: &Path) -> (bool, Option<String>) {
     let Ok(f) = fs::File::open(path) else {
-        return false;
+        return (false, None);
     };
     use std::io::{BufRead, BufReader};
     let reader = BufReader::new(f);
@@ -696,21 +704,29 @@ fn codex_rollout_is_subagent_or_scratch(path: &Path, home_root: &Path) -> bool {
                         .map(|s| !s.trim().is_empty())
                         .unwrap_or(false)
                     {
-                        return true;
+                        return (true, None);
                     }
                     if p.get("cwd")
                         .and_then(|s| s.as_str())
                         .map(|c| is_ephemeral_workspace_for_home(c, home_root))
                         .unwrap_or(false)
                     {
-                        return true;
+                        return (true, None);
                     }
+                    let meta_sid = p
+                        .get("session_id")
+                        .or_else(|| p.get("id"))
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("mesh-"))
+                        .map(ToString::to_string);
+                    return (false, meta_sid);
                 }
-                return false;
+                return (false, None);
             }
         }
     }
-    false
+    (false, None)
 }
 
 pub(crate) fn discover_harness_sessions(
@@ -817,31 +833,64 @@ pub(crate) fn discover_harness_sessions(
                 "jsonl",
                 &mut files,
             );
+            let mut codex_best_by_id: std::collections::BTreeMap<String, (u128, u64, PathBuf)> =
+                std::collections::BTreeMap::new();
             for f in files {
                 if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
                     if stem.contains("mesh-") {
                         continue;
                     }
-                    if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
+                    let Ok(meta) = fs::metadata(&f) else {
+                        continue;
+                    };
+                    let f_len = meta.len();
+                    if f_len == 0 {
                         continue;
                     }
-                    if codex_rollout_is_subagent_or_scratch(&f, home_root) {
+                    let (is_skip, meta_sid) = inspect_codex_rollout_meta(&f, home_root);
+                    if is_skip {
                         continue;
                     }
-                    let nid = if stem.len() >= 36 && is_valid_uuid(&stem[stem.len() - 36..]) {
-                        &stem[stem.len() - 36..]
+                    let nid = if let Some(msid) = meta_sid {
+                        msid
+                    } else if stem.len() >= 73
+                        && stem.as_bytes()[stem.len() - 37] == b'_'
+                        && is_valid_uuid(&stem[stem.len() - 73..stem.len() - 37])
+                        && is_valid_uuid(&stem[stem.len() - 36..])
+                    {
+                        // Segmented rollout filename `<thread_id>_<segment_id>.jsonl` -> keep `<thread_id>`!
+                        stem[stem.len() - 73..stem.len() - 37].to_string()
+                    } else if stem.len() >= 36 && is_valid_uuid(&stem[stem.len() - 36..]) {
+                        stem[stem.len() - 36..].to_string()
                     } else {
-                        stem.strip_prefix("rollout-").unwrap_or(stem)
+                        stem.strip_prefix("rollout-").unwrap_or(stem).to_string()
                     };
                     if nid.starts_with("mesh-") {
                         continue;
                     }
-                    found.push(DiscoveredNativeSession {
-                        harness_id: "codex".into(),
-                        native_session_id: nid.to_string(),
-                        native_locator: f,
-                    });
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let replace = match codex_best_by_id.get(&nid) {
+                        None => true,
+                        Some((prev_m, prev_len, _)) => {
+                            mtime_ns > *prev_m || (mtime_ns == *prev_m && f_len > *prev_len)
+                        }
+                    };
+                    if replace {
+                        codex_best_by_id.insert(nid, (mtime_ns, f_len, f));
+                    }
                 }
+            }
+            for (nid, (_, _, f)) in codex_best_by_id {
+                found.push(DiscoveredNativeSession {
+                    harness_id: "codex".into(),
+                    native_session_id: nid,
+                    native_locator: f,
+                });
             }
         }
         "antigravity" => {
@@ -859,8 +908,7 @@ pub(crate) fn discover_harness_sessions(
                     let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
                     let sql = "SELECT conversation_id, COALESCE(workspace_uris, '')
                                FROM conversation_summaries
-                               WHERE raw_summary IS NOT NULL
-                                 AND COALESCE(parent_conversation_id, '') = ''
+                               WHERE COALESCE(parent_conversation_id, '') = ''
                                  AND conversation_id NOT LIKE 'mesh-%'
                                  AND COALESCE(killed, 0) = 0
                                ORDER BY last_modified_time DESC";
@@ -959,8 +1007,7 @@ pub(crate) fn discover_harness_sessions(
                     let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
                     let sql = "SELECT conversation_id, COALESCE(workspace_uris, '')
                                FROM conversation_summaries
-                               WHERE raw_summary IS NOT NULL
-                                 AND COALESCE(parent_conversation_id, '') = ''
+                               WHERE COALESCE(parent_conversation_id, '') = ''
                                  AND conversation_id NOT LIKE 'mesh-%'
                                  AND COALESCE(killed, 0) = 0
                                ORDER BY last_modified_time DESC";
@@ -2182,15 +2229,77 @@ impl EventStore {
             }
         };
         let proj_slug = project_slug_from_cwd(&ws_cwd, &mesh.project_id);
-        let proj_id = if !mesh.project_id.trim().is_empty() {
+        let canon_home_str = canonicalize_workspace_cwd(&mesh.home_root);
+        let ws_is_real_project = !ws_cwd.trim().is_empty()
+            && ws_cwd != "."
+            && ws_cwd != mesh.home_root
+            && ws_cwd != canon_home_str;
+        let proj_id = if !mesh.project_id.trim().is_empty()
+            && !mesh.project_id.eq_ignore_ascii_case("default")
+        {
             mesh.project_id.clone()
+        } else if ws_is_real_project {
+            // Look up an existing `projects` row matching `canonical_root_path == ws_cwd` first.
+            // If legacy v1.4.1 clobbered the catch-all `"default"` row with this repo's path,
+            // relocate `"default"` back to `canon_home_str` so `UNIQUE(canonical_root_path)`
+            // never blocks assigning a clean deterministic per-workspace UUIDv5!
+            let existing_pid: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT project_id FROM projects WHERE canonical_root_path = ?1 LIMIT 1",
+                    [&ws_cwd],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            match existing_pid {
+                Some(pid) if !pid.eq_ignore_ascii_case("default") => pid,
+                Some(_) => {
+                    let fallback_default_root = if self
+                        .conn
+                        .query_row(
+                            "SELECT 1 FROM projects WHERE canonical_root_path = ?1 AND project_id != 'default' LIMIT 1",
+                            [&canon_home_str],
+                            |_| Ok(1i64),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        canon_home_str.clone()
+                    } else {
+                        "default://workspace".to_string()
+                    };
+                    let _ = self.conn.execute(
+                        "UPDATE projects SET canonical_root_path = ?1, title = 'default', updated_at_ms = ?2
+                         WHERE project_id = 'default'",
+                        params![fallback_default_root, now_ms],
+                    );
+                    uuid5_namespace_url(&format!("nms-project:{ws_cwd}"))
+                }
+                None => uuid5_namespace_url(&format!("nms-project:{ws_cwd}")),
+            }
+        } else if !mesh.project_id.trim().is_empty() {
+            self.conn
+                .query_row(
+                    "SELECT project_id FROM projects WHERE canonical_root_path = ?1 LIMIT 1",
+                    [&ws_cwd],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| mesh.project_id.clone())
         } else {
             proj_slug.clone()
         };
         if meta
             .as_ref()
             .and_then(|m| m.project_id.as_deref())
-            .is_none()
+            .map(|p| p.is_empty() || (p == "default" && proj_id != "default"))
+            .unwrap_or(true)
             || meta
                 .as_ref()
                 .and_then(|m| m.workspace_cwd.as_deref())
@@ -2465,13 +2574,19 @@ impl EventStore {
                     if let Ok(canon_sid) =
                         self.resolve_canonical_session_id(&item.harness_id, &item.native_session_id)
                     {
-                        // Gemini CLI 0.71+ upgrades resumed `.json` sessions to sibling `.jsonl`
-                        // files sharing the SAME `sessionId` — rebind locator in-place instead of
-                        // ignoring the upgraded `.jsonl` transcript!
-                        if item.harness_id == "gemini-cli"
+                        // Codex segmented rollouts (`<id1>_<id2>.jsonl`) or Gemini CLI `.json -> .jsonl`
+                        // can move a session onto a newer transcript path sharing the SAME native ID —
+                        // rebind `native_locator` cleanly in-place!
+                        let should_rebind_locator = (item.harness_id == "gemini-cli"
                             && item.native_locator.extension().and_then(|e| e.to_str())
-                                == Some("jsonl")
-                        {
+                                == Some("jsonl"))
+                            || (item.harness_id == "codex"
+                                && item.native_locator.extension().and_then(|e| e.to_str())
+                                    == Some("jsonl"))
+                            || (item.harness_id == "antigravity"
+                                && item.native_locator.extension().and_then(|e| e.to_str())
+                                    == Some("db"));
+                        if should_rebind_locator {
                             if let Ok(Some(existing)) =
                                 self.get_binding(&canon_sid, &item.harness_id)
                             {
@@ -2488,76 +2603,75 @@ impl EventStore {
                                 }
                             }
                         }
-                        if mesh_has_t3 {
-                            // Before creating missing mesh siblings on an already-bound session (e.g.
-                            // Claude Code bound first by `nexus-hook Stop`), pre-attach any linked
-                            // T3 Code ↔ provider counterpart onto the SAME canonical session so we
-                            // NEVER spawn a duplicate sibling thread or file!
-                            if item.harness_id == "t3code" {
-                                if let Some(peers) =
-                                    lineage.t3_to_providers.get(&item.native_session_id)
-                                {
-                                    for (ph, pnid) in peers {
-                                        if self.get_binding(&canon_sid, ph)?.is_none() {
-                                            if let Some(ploc) =
-                                                by_key.get(&(ph.clone(), pnid.clone()))
-                                            {
-                                                let bind_mode = if ph == "antigravity-acp" {
-                                                    "read_only_source"
-                                                } else {
-                                                    "cow_mirror"
-                                                };
-                                                let _ = self.bind_harness_session(
-                                                    &canon_sid,
-                                                    ph,
-                                                    pnid,
-                                                    &ploc.to_string_lossy(),
-                                                    bind_mode,
-                                                    now_ms,
+                        // Unify ALL non-`t3code` provider peers (e.g. `antigravity-acp` <-> `codex`
+                        // <-> `claude-code`) belonging to the SAME T3 Code thread onto ONE canonical
+                        // session even when `mesh_has_t3 == false` (strictly read-only on `statev2.sqlite`!).
+                        if let Some(t3_tid) = if item.harness_id == "t3code" {
+                            Some(item.native_session_id.clone())
+                        } else {
+                            lineage
+                                .provider_to_t3
+                                .get(&(item.harness_id.clone(), item.native_session_id.clone()))
+                                .cloned()
+                        } {
+                            if let Some(peers) = lineage.t3_to_providers.get(&t3_tid) {
+                                for (ph, pnid) in peers {
+                                    if ph == &item.harness_id {
+                                        continue;
+                                    }
+                                    if self.get_binding(&canon_sid, ph)?.is_none() {
+                                        if let Some(ploc) = by_key.get(&(ph.clone(), pnid.clone()))
+                                        {
+                                            let bind_mode = if ph == "antigravity-acp" {
+                                                "read_only_source"
+                                            } else {
+                                                "cow_mirror"
+                                            };
+                                            let _ = self.bind_harness_session(
+                                                &canon_sid,
+                                                ph,
+                                                pnid,
+                                                &ploc.to_string_lossy(),
+                                                bind_mode,
+                                                now_ms,
+                                            );
+                                            let _ = self.ingest_jsonl_delta(
+                                                &canon_sid, ph, pnid, ploc, None, now_ms, probe,
+                                            );
+                                            if let Some(pb) = self.get_binding(&canon_sid, ph)? {
+                                                crate::watcher::prime_binding_cursor_pub(
+                                                    self, &pb, now_ms,
                                                 );
-                                                let _ = self.ingest_jsonl_delta(
-                                                    &canon_sid, ph, pnid, ploc, None, now_ms, probe,
-                                                );
-                                                if let Some(pb) =
-                                                    self.get_binding(&canon_sid, ph)?
-                                                {
-                                                    crate::watcher::prime_binding_cursor_pub(
-                                                        self, &pb, now_ms,
-                                                    );
-                                                }
                                             }
                                         }
                                     }
                                 }
-                            } else if let Some(t3_tid) = lineage
-                                .provider_to_t3
-                                .get(&(item.harness_id.clone(), item.native_session_id.clone()))
+                            }
+                            if mesh_has_t3
+                                && item.harness_id != "t3code"
+                                && t3_db_path.is_file()
+                                && self.get_binding(&canon_sid, "t3code")?.is_none()
                             {
-                                if t3_db_path.is_file()
-                                    && self.get_binding(&canon_sid, "t3code")?.is_none()
-                                {
-                                    let t3_loc =
-                                        format!("{}#thread={t3_tid}", t3_db_path.display());
-                                    let _ = self.bind_harness_session(
-                                        &canon_sid,
-                                        "t3code",
-                                        t3_tid,
-                                        &t3_loc,
-                                        "cow_mirror",
-                                        now_ms,
-                                    );
-                                    let _ = self.ingest_jsonl_delta(
-                                        &canon_sid,
-                                        "t3code",
-                                        t3_tid,
-                                        &t3_db_path,
-                                        None,
-                                        now_ms,
-                                        probe,
-                                    );
-                                    if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
-                                        crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
-                                    }
+                                let t3_loc = format!("{}#thread={t3_tid}", t3_db_path.display());
+                                let _ = self.bind_harness_session(
+                                    &canon_sid,
+                                    "t3code",
+                                    &t3_tid,
+                                    &t3_loc,
+                                    "cow_mirror",
+                                    now_ms,
+                                );
+                                let _ = self.ingest_jsonl_delta(
+                                    &canon_sid,
+                                    "t3code",
+                                    &t3_tid,
+                                    &t3_db_path,
+                                    None,
+                                    now_ms,
+                                    probe,
+                                );
+                                if let Some(tb) = self.get_binding(&canon_sid, "t3code")? {
+                                    crate::watcher::prime_binding_cursor_pub(self, &tb, now_ms);
                                 }
                             }
                         }
