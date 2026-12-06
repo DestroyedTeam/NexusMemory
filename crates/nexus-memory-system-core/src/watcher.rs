@@ -118,6 +118,80 @@ fn dir_stat_signature(dir: &Path) -> (i64, i64) {
     (max_mtime, total_size)
 }
 
+/// Resolve sibling Antigravity 2.x `conversations/<uuid>.db` for a legacy `brain/<uuid>/.../transcript.jsonl`
+/// binding when the `.db` exists on disk so Antigravity 2.x writes are tailed bidirectionally!
+fn antigravity_upgrade_conv_db(binding: &HarnessBinding) -> Option<PathBuf> {
+    if !matches!(
+        binding.harness_id.as_str(),
+        "antigravity" | "antigravity-acp"
+    ) {
+        return None;
+    }
+    let p = Path::new(&binding.native_locator);
+    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+        return None;
+    }
+    let mut cur = p.parent();
+    while let Some(d) = cur {
+        if d.file_name().and_then(|n| n.to_str()) == Some("brain") {
+            let ag_root = d.parent()?;
+            let cdb = ag_root
+                .join("conversations")
+                .join(format!("{}.db", binding.native_session_id));
+            if cdb.is_file() {
+                return Some(cdb);
+            }
+            break;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn stat_sqlite_with_wal(db_path: &Path) -> Option<(i64, i64)> {
+    let (mut max_mtime, mut total_size) = file_mtime_and_size(db_path)?;
+    let wal_name = format!(
+        "{}-wal",
+        db_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    if let Some((wm, ws)) = file_mtime_and_size(&db_path.with_file_name(wal_name)) {
+        max_mtime = max_mtime.max(wm);
+        total_size = total_size.saturating_add(ws);
+    }
+    Some((max_mtime, total_size))
+}
+
+fn stat_binding_locator_antigravity(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)> {
+    let p = PathBuf::from(&binding.native_locator);
+    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+        let (m, s) = stat_sqlite_with_wal(&p)?;
+        return Some((p, m, s));
+    }
+    if let Some(conv_db) = antigravity_upgrade_conv_db(binding) {
+        if let Some((m, s)) = stat_sqlite_with_wal(&conv_db) {
+            return Some((conv_db, m, s));
+        }
+    }
+    let (_, tfile) = resolve_antigravity_paths(&p);
+    let (m, s) = file_mtime_and_size(&tfile)?;
+    Some((tfile, m, s))
+}
+
+fn resolve_projection_workspace_cwd(raw: Option<String>) -> String {
+    let Some(s) = raw.filter(|v| !v.trim().is_empty() && v != ".") else {
+        return String::new();
+    };
+    let resolved = crate::adapters::resolve_git_worktree_main_root(&s);
+    if resolved.is_empty() {
+        s
+    } else {
+        resolved
+    }
+}
+
 fn stat_binding_locator(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)> {
     match binding.harness_id.as_str() {
         "t3code" | "t3-code" | "cursor" | "warp-oz" => {
@@ -186,27 +260,7 @@ fn stat_binding_locator(binding: &HarnessBinding) -> Option<(PathBuf, i64, i64)>
             }
             Some((p, max_mtime, total_size))
         }
-        "antigravity" | "antigravity-acp" => {
-            let p = PathBuf::from(&binding.native_locator);
-            if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                let (mut max_mtime, mut total_size) = file_mtime_and_size(&p)?;
-                let wal_name = format!(
-                    "{}-wal",
-                    p.file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                );
-                if let Some((wm, ws)) = file_mtime_and_size(&p.with_file_name(wal_name)) {
-                    max_mtime = max_mtime.max(wm);
-                    total_size = total_size.saturating_add(ws);
-                }
-                Some((p, max_mtime, total_size))
-            } else {
-                let (_, tfile) = resolve_antigravity_paths(&p);
-                let (m, s) = file_mtime_and_size(&tfile)?;
-                Some((tfile, m, s))
-            }
-        }
+        "antigravity" | "antigravity-acp" => stat_binding_locator_antigravity(binding),
         "claude-desktop-3p-chat" | "claude-desktop-3p-cowork" => {
             let (audit, _) = resolve_3p_local_agent_paths(Path::new(&binding.native_locator));
             let (m, s) = file_mtime_and_size(&audit)?;
@@ -240,15 +294,35 @@ impl EventStore {
                         paths.push(parent.to_path_buf());
                     }
                 }
+                if matches!(b.harness_id.as_str(), "t3code" | "t3-code") {
+                    let wal_name = format!(
+                        "{}-wal",
+                        p.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    );
+                    let wal = p.with_file_name(wal_name);
+                    if wal.exists() {
+                        paths.push(wal);
+                    }
+                }
                 if matches!(b.harness_id.as_str(), "antigravity" | "antigravity-acp") {
-                    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                    let db_target = if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                        Some(p.clone())
+                    } else {
+                        antigravity_upgrade_conv_db(&b)
+                    };
+                    if let Some(dbp) = db_target {
+                        if dbp.exists() {
+                            paths.push(dbp.clone());
+                        }
                         let wal_name = format!(
                             "{}-wal",
-                            p.file_name()
+                            dbp.file_name()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_default()
                         );
-                        let wal = p.with_file_name(wal_name);
+                        let wal = dbp.with_file_name(wal_name);
                         if wal.exists() {
                             paths.push(wal);
                         }
@@ -737,10 +811,12 @@ impl EventStore {
             }
 
             // Streaming O(1)-RAM echo-guard check on single-file bindings BEFORE checking foreign locks
+            // (Skip SQLite `.db` files because WAL/checkpoints alter file bytes independently of turns.)
             if !matches!(
                 binding.harness_id.as_str(),
                 "t3code" | "t3-code" | "opencode" | "cursor" | "warp-oz"
-            ) && stat_path.is_file()
+            ) && stat_path.extension().and_then(|e| e.to_str()) != Some("db")
+                && stat_path.is_file()
             {
                 let locator_str = stat_path.to_string_lossy().into_owned();
                 let echo_hit: Option<(String, i64)> = self
@@ -782,18 +858,40 @@ impl EventStore {
 
             if let Some(ref holder) = active_lease {
                 if holder.harness_id != binding.harness_id {
-                    // T3 Code is a multi-thread SQLite orchestrator whose runs execute Claude Code,
-                    // Codex, or Antigravity under the hood. When one of its paired underlying
-                    // harnesses holds the active write lock on this session, `statev2.sqlite-wal`
-                    // movement is either T3's own orchestration of that same turn or unrelated
-                    // threads sharing `statev2.sqlite` — NOT a foreign conflict! Wait until the
-                    // lock releases before inspecting `t3code` again.
-                    if matches!(binding.harness_id.as_str(), "t3code" | "t3-code")
-                        && matches!(
-                            holder.harness_id.as_str(),
-                            "claude-code" | "codex" | "codex-cli" | "codex-app" | "antigravity"
-                        )
-                    {
+                    // Paired orchestrators / shared-file twins must NEVER falsely quarantine each other:
+                    // - `t3code` <-> (`claude-code`, `codex`, `antigravity`, `antigravity-acp`)
+                    // - `claude-code` <-> (`claude-desktop`, `claude-desktop-3p-code`) sharing one `.jsonl`
+                    let is_paired_co_writer =
+                        (matches!(binding.harness_id.as_str(), "t3code" | "t3-code")
+                            && matches!(
+                                holder.harness_id.as_str(),
+                                "claude-code"
+                                    | "codex"
+                                    | "codex-cli"
+                                    | "codex-app"
+                                    | "antigravity"
+                                    | "antigravity-acp"
+                            ))
+                            || (matches!(holder.harness_id.as_str(), "t3code" | "t3-code")
+                                && matches!(
+                                    binding.harness_id.as_str(),
+                                    "claude-code"
+                                        | "codex"
+                                        | "codex-cli"
+                                        | "codex-app"
+                                        | "antigravity"
+                                        | "antigravity-acp"
+                                ))
+                            || (binding.harness_id == "claude-code"
+                                && matches!(
+                                    holder.harness_id.as_str(),
+                                    "claude-desktop" | "claude-desktop-3p-code"
+                                ))
+                            || (matches!(
+                                binding.harness_id.as_str(),
+                                "claude-desktop" | "claude-desktop-3p-code"
+                            ) && holder.harness_id == "claude-code");
+                    if is_paired_co_writer {
                         continue;
                     }
                     // Verify that THIS SPECIFIC session actually has an unseen non-echo mutation
@@ -843,9 +941,10 @@ impl EventStore {
                                 | "goose"
                         )
                     {
-                        if let Ok(tail) = crate::adapters::read_tail_from_offset(
+                        if let Ok((_, tail, _)) = crate::adapters::read_tail_chunk_from_offset(
                             &stat_path,
                             binding.ingest_byte_offset,
+                            16 * 1024,
                         ) {
                             let delta_txt = String::from_utf8_lossy(&tail);
                             let preview: String = delta_txt.chars().take(4096).collect();
@@ -879,13 +978,20 @@ impl EventStore {
             let ingest_target_path = if matches!(
                 binding.harness_id.as_str(),
                 "t3code" | "t3-code" | "cursor" | "warp-oz"
-            ) {
+            ) || (matches!(
+                binding.harness_id.as_str(),
+                "antigravity" | "antigravity-acp"
+            ) && stat_path.extension().and_then(|e| e.to_str())
+                == Some("db"))
+            {
                 stat_path.clone()
             } else {
                 PathBuf::from(&binding.native_locator)
             };
 
-            let rep = self.ingest_jsonl_delta(
+            // Strictly isolate per-binding ingest errors so ONE malformed/missing/locked binding
+            // can NEVER abort the watch tick and starve all remaining sessions & deferred flushes!
+            let rep = match self.ingest_jsonl_delta(
                 &binding.session_id,
                 &binding.harness_id,
                 &binding.native_session_id,
@@ -893,8 +999,52 @@ impl EventStore {
                 matching_lease_id,
                 now_ms,
                 probe,
-            )?;
-            self.save_watcher_cursor(&cursor_key, "session", mtime_ms, size_bytes, now_ms)?;
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!(
+                        "[nmsd] watcher skipped binding {} ({}): {err}",
+                        binding.session_id, binding.harness_id
+                    );
+                    continue;
+                }
+            };
+
+            // For byte-offset JSONL files, only mark `watcher_cursors` caught up when we actually
+            // reached `size_bytes` (or suppressed an echo) so 16 MiB chunked streaming and
+            // half-written trailing lines continue draining cleanly on subsequent ticks!
+            let is_byte_offset_jsonl =
+                matches!(
+                    binding.harness_id.as_str(),
+                    "claude-code"
+                        | "codex"
+                        | "codex-cli"
+                        | "codex-app"
+                        | "pi"
+                        | "workbuddy"
+                        | "claude-desktop-3p-chat"
+                        | "claude-desktop-3p-cowork"
+                ) || (matches!(
+                    binding.harness_id.as_str(),
+                    "antigravity" | "antigravity-acp"
+                ) && ingest_target_path.extension().and_then(|e| e.to_str()) != Some("db"));
+            let cursor_key_to_save = if rep.native_locator != binding.native_locator {
+                format!("{}::{}", binding.harness_id, rep.native_locator)
+            } else {
+                cursor_key.clone()
+            };
+            if !is_byte_offset_jsonl
+                || rep.echo_suppressed
+                || rep.new_byte_offset >= (size_bytes.max(0) as u64)
+            {
+                self.save_watcher_cursor(
+                    &cursor_key_to_save,
+                    "session",
+                    mtime_ms,
+                    size_bytes,
+                    now_ms,
+                )?;
+            }
 
             if rep.echo_suppressed {
                 report.echo_skipped += 1;
@@ -909,10 +1059,10 @@ impl EventStore {
                 // and eliminates redundant per-chunk writes — siblings project cleanly on release).
                 // Also NEVER write to `read_only_source` bindings (e.g. T3 embedded `antigravity-acp`).
                 if eager_sync_siblings && active_lease.is_none() {
-                    let ws = self
-                        .session_metadata(&binding.session_id)?
-                        .and_then(|m| m.workspace_cwd)
-                        .unwrap_or_else(|| ".".into());
+                    let ws = resolve_projection_workspace_cwd(
+                        self.session_metadata(&binding.session_id)?
+                            .and_then(|m| m.workspace_cwd),
+                    );
                     let siblings = self.list_session_bindings(&binding.session_id)?;
                     for sib in siblings {
                         if sib.harness_id == binding.harness_id
@@ -1067,10 +1217,10 @@ impl EventStore {
                 )? {
                     continue;
                 }
-                let ws = self
-                    .session_metadata(&sib.session_id)?
-                    .and_then(|m| m.workspace_cwd)
-                    .unwrap_or_else(|| ".".into());
+                let ws = resolve_projection_workspace_cwd(
+                    self.session_metadata(&sib.session_id)?
+                        .and_then(|m| m.workspace_cwd),
+                );
                 let extra_home = infer_extra_home_from_locator(&sib.harness_id, raw_loc);
                 match self.project_harness_session_guarded(
                     &sib.session_id,

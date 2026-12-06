@@ -1011,40 +1011,52 @@ impl EventStore {
             start_offset = 0;
         }
 
-        // True O(delta) seek-and-tail: read ONLY bytes strictly after `start_offset`!
-        let delta_bytes = if file_len > start_offset {
-            read_tail_from_offset(&resolved_file, start_offset)?
+        // True bounded O(delta) seek-and-tail: aligns any mid-line offset cleanly to the next `\n`,
+        // caps RAM allocation per tick to `MAX_INGEST_DELTA_BYTES` (16 MiB) so GB-scale rollouts
+        // NEVER OOM or freeze `nmsd`, and defers any incomplete trailing line without `\n`.
+        let (effective_start, delta_bytes, new_offset) = if file_len > start_offset {
+            read_tail_chunk_from_offset(&resolved_file, start_offset, MAX_INGEST_DELTA_BYTES)?
         } else {
-            Vec::new()
+            (start_offset, Vec::new(), start_offset)
         };
 
-        // Only consume up to the last complete `\n` so half-written lines are deferred cleanly
-        let complete_len = match delta_bytes.iter().rposition(|&b| b == b'\n') {
-            Some(idx) => idx + 1,
-            None => {
-                let head_seq = self.session_head_sequence(session_id)?;
-                return Ok(IngestReport {
-                    session_id: session_id.into(),
-                    harness_id: harness_id.into(),
-                    native_locator: locator,
-                    events_appended: 0,
-                    new_byte_offset: start_offset,
-                    head_sequence: head_seq,
-                    echo_suppressed: false,
-                });
+        if delta_bytes.is_empty() {
+            if new_offset > start_offset {
+                // Advanced past a corrupted mid-line fragment or >16 MiB single-line blob so
+                // future ticks never re-read or wedge on it.
+                let _ = self.conn.execute(
+                    "UPDATE harness_session_bindings
+                     SET native_locator = ?1,
+                         ingest_byte_offset = ?2,
+                         updated_at_ms = ?3
+                     WHERE session_id = ?4 AND harness_id = ?5",
+                    params![&locator, new_offset as i64, now_ms, session_id, harness_id],
+                );
             }
-        };
+            let head_seq = self.session_head_sequence(session_id)?;
+            return Ok(IngestReport {
+                session_id: session_id.into(),
+                harness_id: harness_id.into(),
+                native_locator: locator,
+                events_appended: 0,
+                new_byte_offset: new_offset,
+                head_sequence: head_seq,
+                echo_suppressed: false,
+            });
+        }
 
-        let complete_slice = &delta_bytes[..complete_len];
-        let new_offset = start_offset + (complete_len as u64);
-        let start_offset_usize = start_offset as usize;
+        let complete_slice = &delta_bytes[..];
+        let start_offset_usize = effective_start as usize;
 
         let drafts = match harness_id {
-            "claude-code" => {
-                parse_claude_code_lines(session_id, complete_slice, start_offset_usize, now_ms)?
-            }
+            "claude-code" => parse_claude_code_lines_tolerant(
+                session_id,
+                complete_slice,
+                start_offset_usize,
+                now_ms,
+            ),
             "codex" | "codex-cli" | "codex-app" => {
-                parse_codex_lines(session_id, complete_slice, start_offset_usize, now_ms)?
+                parse_codex_lines_tolerant(session_id, complete_slice, start_offset_usize, now_ms)
             }
             "antigravity" => crate::adapters_tier1::parse_antigravity_lines(
                 session_id,
@@ -2412,6 +2424,25 @@ pub(crate) fn parse_claude_code_lines(
     base_offset: usize,
     now_ms: i64,
 ) -> Result<Vec<EventDraft>, StoreError> {
+    parse_claude_code_lines_inner(session_id, bytes, base_offset, now_ms, false)
+}
+
+pub(crate) fn parse_claude_code_lines_tolerant(
+    session_id: &str,
+    bytes: &[u8],
+    base_offset: usize,
+    now_ms: i64,
+) -> Vec<EventDraft> {
+    parse_claude_code_lines_inner(session_id, bytes, base_offset, now_ms, true).unwrap_or_default()
+}
+
+fn parse_claude_code_lines_inner(
+    session_id: &str,
+    bytes: &[u8],
+    base_offset: usize,
+    now_ms: i64,
+    skip_malformed: bool,
+) -> Result<Vec<EventDraft>, StoreError> {
     let text = String::from_utf8_lossy(bytes);
     let mut drafts = Vec::new();
     let mut cursor = base_offset;
@@ -2422,11 +2453,17 @@ pub(crate) fn parse_claude_code_lines(
         if trimmed.is_empty() {
             continue;
         }
-        let rec: Value = serde_json::from_str(trimmed).map_err(|e| {
-            StoreError::State(format!(
-                "invalid Claude Code JSONL at byte {line_offset}: {e}"
-            ))
-        })?;
+        let rec: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                if skip_malformed {
+                    continue;
+                }
+                return Err(StoreError::State(format!(
+                    "invalid Claude Code JSONL at byte {line_offset}: {e}"
+                )));
+            }
+        };
         let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
         if rtype == "custom-title" {
             if let Some(title) = rec.get("customTitle").and_then(Value::as_str) {
@@ -2617,6 +2654,25 @@ pub(crate) fn parse_codex_lines(
     base_offset: usize,
     now_ms: i64,
 ) -> Result<Vec<EventDraft>, StoreError> {
+    parse_codex_lines_inner(session_id, bytes, base_offset, now_ms, false)
+}
+
+pub(crate) fn parse_codex_lines_tolerant(
+    session_id: &str,
+    bytes: &[u8],
+    base_offset: usize,
+    now_ms: i64,
+) -> Vec<EventDraft> {
+    parse_codex_lines_inner(session_id, bytes, base_offset, now_ms, true).unwrap_or_default()
+}
+
+fn parse_codex_lines_inner(
+    session_id: &str,
+    bytes: &[u8],
+    base_offset: usize,
+    now_ms: i64,
+    skip_malformed: bool,
+) -> Result<Vec<EventDraft>, StoreError> {
     let text = String::from_utf8_lossy(bytes);
     let mut drafts = Vec::new();
     let mut cursor = base_offset;
@@ -2627,9 +2683,17 @@ pub(crate) fn parse_codex_lines(
         if trimmed.is_empty() {
             continue;
         }
-        let rec: Value = serde_json::from_str(trimmed).map_err(|e| {
-            StoreError::State(format!("invalid Codex JSONL at byte {line_offset}: {e}"))
-        })?;
+        let rec: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                if skip_malformed {
+                    continue;
+                }
+                return Err(StoreError::State(format!(
+                    "invalid Codex JSONL at byte {line_offset}: {e}"
+                )));
+            }
+        };
         let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
         let ts = normalize_rfc3339_or_now(rec.get("timestamp").and_then(Value::as_str), now_ms);
         let payload_obj = rec.get("payload").unwrap_or(&Value::Null);
@@ -3212,14 +3276,118 @@ pub(crate) fn upsert_codex_thread_history(
     Ok(true)
 }
 
-/// Read only trailing bytes from a file starting at `offset` (utility for fast tailers).
+/// Maximum bytes read into RAM during a single incremental JSONL ingest tick (16 MiB).
+/// Prevents GB-scale rollout files from causing OOM or multi-minute main-loop stalls.
+pub const MAX_INGEST_DELTA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded, line-boundary-safe delta reader for JSONL transcripts.
+/// Returns `(effective_start_offset, complete_newline_terminated_bytes, next_byte_offset)`:
+/// - If `offset > file_len`, resets to `0`.
+/// - If `0 < offset < file_len` and the preceding byte is NOT `\n` (mid-line cursor corruption),
+///   streams forward in 64 KiB chunks to align cleanly onto the next `\n`-bounded line.
+/// - Reads at most `max_bytes` into RAM; if a single line exceeds `max_bytes` before EOF, skips
+///   past that oversized line cleanly in 64 KiB chunks so the tailer never wedges.
+/// - Preserves half-line deferral at EOF when the trailing bytes do not yet end with `\n`.
+pub fn read_tail_chunk_from_offset(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<(u64, Vec<u8>, u64), std::io::Error> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut pos = if offset <= len { offset } else { 0 };
+    if pos >= len {
+        return Ok((pos, Vec::new(), pos));
+    }
+
+    // 1. Mid-line cursor self-healing: verify the byte immediately before `pos` is `\n`.
+    if pos > 0 {
+        f.seek(SeekFrom::Start(pos - 1))?;
+        let mut prev = [0u8; 1];
+        f.read_exact(&mut prev)?;
+        if prev[0] != b'\n' {
+            let mut scan_buf = [0u8; 64 * 1024];
+            let mut cur = pos;
+            let mut aligned = None;
+            while cur < len {
+                let n = f.read(&mut scan_buf)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(nl_idx) = scan_buf[..n].iter().position(|&b| b == b'\n') {
+                    aligned = Some(cur + (nl_idx as u64) + 1);
+                    break;
+                }
+                cur += n as u64;
+            }
+            match aligned {
+                Some(next_line) => pos = next_line,
+                None => {
+                    // Still writing the same incomplete line at EOF — defer safely.
+                    return Ok((pos, Vec::new(), pos));
+                }
+            }
+        }
+    }
+
+    if pos >= len {
+        return Ok((pos, Vec::new(), pos));
+    }
+
+    // 2. Bounded read up to `max_bytes`.
+    let cap = ((len - pos) as usize).min(max_bytes.max(4096));
+    f.seek(SeekFrom::Start(pos))?;
+    let mut buf = vec![0u8; cap];
+    let mut filled = 0usize;
+    while filled < cap {
+        let n = f.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+
+    if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+        let complete_len = last_nl + 1;
+        buf.truncate(complete_len);
+        let next_pos = pos + (complete_len as u64);
+        return Ok((pos, buf, next_pos));
+    }
+
+    // No `\n` in the read window: either a genuine incomplete trailing line at EOF, OR a single
+    // oversized JSONL line (> `max_bytes`) in the middle of the file.
+    if pos + (filled as u64) >= len {
+        return Ok((pos, Vec::new(), pos));
+    }
+
+    // Stream past the single oversized line in 64 KiB chunks until `\n` (bounded O(1) RAM).
+    let mut cur = pos + (filled as u64);
+    let mut scan_buf = [0u8; 64 * 1024];
+    while cur < len {
+        let n = f.read(&mut scan_buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(nl_idx) = scan_buf[..n].iter().position(|&b| b == b'\n') {
+            let next_pos = cur + (nl_idx as u64) + 1;
+            return Ok((pos, Vec::new(), next_pos));
+        }
+        cur += n as u64;
+    }
+    // Single oversized line still lacks `\n` at EOF — defer cleanly.
+    Ok((pos, Vec::new(), pos))
+}
+
+/// Read only trailing bytes from a file starting at `offset` (bounded to `MAX_INGEST_DELTA_BYTES`).
 pub fn read_tail_from_offset(path: &Path, offset: u64) -> Result<Vec<u8>, std::io::Error> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     let pos = if offset <= len { offset } else { 0 };
     f.seek(SeekFrom::Start(pos))?;
-    let mut buf = Vec::with_capacity((len - pos) as usize);
-    f.read_to_end(&mut buf)?;
+    let to_read = ((len - pos) as usize).min(MAX_INGEST_DELTA_BYTES);
+    let mut buf = Vec::with_capacity(to_read);
+    f.take(to_read as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
 

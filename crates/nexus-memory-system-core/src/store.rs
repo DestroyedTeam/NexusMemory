@@ -746,7 +746,7 @@ impl EventStore {
              ON CONFLICT(session_id) DO UPDATE SET
                 head_sequence = excluded.head_sequence,
                 head_hash = excluded.head_hash,
-                status = CASE WHEN excluded.status = 'archived' THEN 'archived' ELSE sessions.status END,
+                status = CASE WHEN excluded.status = 'archived' THEN 'archived' WHEN sessions.status = 'settled_excluded' THEN 'active' ELSE sessions.status END,
                 project_id = COALESCE(excluded.project_id, sessions.project_id),
                 parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                 root_session_id = CASE WHEN sessions.root_session_id = sessions.session_id AND excluded.root_session_id != excluded.session_id THEN excluded.root_session_id ELSE sessions.root_session_id END,

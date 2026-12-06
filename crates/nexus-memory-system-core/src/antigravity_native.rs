@@ -486,9 +486,6 @@ pub fn read_antigravity_conv_db_turns(
     let mut max_idx = after_step_idx;
     for row in rows {
         let (idx, step_type, meta_opt, payload_opt) = row?;
-        if idx > max_idx {
-            max_idx = idx;
-        }
         let Some(payload_bytes) = payload_opt else {
             continue;
         };
@@ -513,6 +510,9 @@ pub fn read_antigravity_conv_db_turns(
                     if let Some(txt) = raw_text {
                         let cleaned = clean_antigravity_user_text(&txt);
                         if !cleaned.is_empty() {
+                            if idx > max_idx {
+                                max_idx = idx;
+                            }
                             turns.push(AntigravityDecodedTurn {
                                 step_idx: idx,
                                 role: "user".into(),
@@ -526,12 +526,17 @@ pub fn read_antigravity_conv_db_turns(
         } else if step_type == 15 {
             if let Some(pr_bytes) = pb_first_bytes(&top_fields, 20) {
                 if let Ok(pr_fields) = decode_pb_fields(pr_bytes) {
-                    // Prefer final answer text (field 1 or field 8); skip pure thinking steps (field 3 only)
+                    // Prefer final answer text (field 1 or field 8); skip pure thinking /
+                    // in-progress streaming steps WITHOUT advancing `max_idx` past them so
+                    // once Antigravity flushes the final text in-place, the next poll ingests it!
                     let raw_text =
                         pb_first_str(&pr_fields, 1).or_else(|| pb_first_str(&pr_fields, 8));
                     if let Some(txt) = raw_text {
                         let cleaned = txt.trim().to_string();
                         if !cleaned.is_empty() {
+                            if idx > max_idx {
+                                max_idx = idx;
+                            }
                             turns.push(AntigravityDecodedTurn {
                                 step_idx: idx,
                                 role: "assistant".into(),
