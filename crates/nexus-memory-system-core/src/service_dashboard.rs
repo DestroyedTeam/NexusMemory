@@ -557,9 +557,22 @@ fn compute_dashboard_version_sig(store: &EventStore) -> Value {
             |r| r.get(0),
         )
         .unwrap_or_else(|_| "0".to_string());
+    let wd_sig: String = store
+        .conn
+        .query_row(
+            "SELECT COALESCE(SUM(length(COALESCE(text_value, ''))), 0) || ':' || COALESCE(GROUP_CONCAT(substr(COALESCE(text_value, ''), 1, 32)), '')
+             FROM coordinator_meta
+             WHERE meta_key IN (?1, ?2)",
+            [
+                crate::watchdog::WATCHDOG_CONFIG_META_KEY,
+                crate::watchdog::WATCHDOG_INCIDENTS_META_KEY,
+            ],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "0".to_string());
 
     let sig = format!(
-        "{data_ver}:{sessions_cnt}:{sessions_max}:{events_cnt}:{locks_cnt}:{backups_cnt}:{backups_max}:{echo_cnt}:{echo_max}:{res_cnt}:{conflicts_cnt}:{runs_cnt}:{def_cnt}:{fops_sig}"
+        "{data_ver}:{sessions_cnt}:{sessions_max}:{events_cnt}:{locks_cnt}:{backups_cnt}:{backups_max}:{echo_cnt}:{echo_max}:{res_cnt}:{conflicts_cnt}:{runs_cnt}:{def_cnt}:{fops_sig}:{wd_sig}"
     );
     json!({
         "version_sig": sig,
@@ -636,6 +649,7 @@ fn render_dashboard_snapshot_with_context(
     let session_meshes = store.list_session_watch_meshes()?;
     let deferred_projections = store.list_deferred_projections()?;
     let live_activity = collect_live_activity(store, &sessions);
+    let watchdog = store.watchdog_status();
     let version_info = compute_dashboard_version_sig(store);
     let app_info = build_app_info(db_dir);
 
@@ -659,7 +673,8 @@ fn render_dashboard_snapshot_with_context(
         "resource_watch_roots": watch_roots,
         "session_meshes": session_meshes,
         "deferred_projections": deferred_projections,
-        "live_activity": live_activity
+        "live_activity": live_activity,
+        "watchdog": watchdog
     });
 
     Ok((render_dashboard_html(auth_token), api_json))
@@ -1116,6 +1131,86 @@ fn handle_dashboard_route(
                 Ok(report) => {
                     json_response("200 OK", &json!({ "via": "direct", "report": report }))
                 }
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("GET", "/api/feedback/status") => {
+            let status = store.watchdog_status();
+            json_response("200 OK", &json!({ "watchdog": status }))
+        }
+        ("POST", "/api/feedback/config") => {
+            let body: Value = match serde_json::from_slice(req_body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_response(
+                        "400 Bad Request",
+                        &json!({ "error": "invalid JSON body" }),
+                    );
+                }
+            };
+            let mut cfg = store.load_watchdog_config();
+            if let Some(repo) = body.get("repo").and_then(Value::as_str) {
+                cfg.repo = repo.trim().to_string();
+            }
+            if let Some(en) = body.get("auto_report_enabled").and_then(Value::as_bool) {
+                cfg.auto_report_enabled = en;
+            }
+            if let Some(cd) = body.get("cooldown_secs").and_then(Value::as_u64) {
+                cfg.cooldown_secs = cd;
+            }
+            if let Some(dh) = body.get("deferred_stuck_hours").and_then(Value::as_u64) {
+                cfg.deferred_stuck_hours = dh;
+            }
+            if let Some(rss) = body.get("high_rss_mib").and_then(Value::as_u64) {
+                cfg.high_rss_mib = rss;
+            }
+            if let Some(cpu) = body.get("high_cpu_pct").and_then(Value::as_u64) {
+                cfg.high_cpu_pct = cpu;
+            }
+            if let Some(ms) = body.get("high_tick_ms").and_then(Value::as_u64) {
+                cfg.high_tick_ms = ms;
+            }
+            match store.save_watchdog_config(&cfg) {
+                Ok(saved) => json_response("200 OK", &json!({ "config": saved })),
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("POST", "/api/feedback/report") => {
+            let body: Value = serde_json::from_slice(req_body).unwrap_or_else(|_| json!({}));
+            let fp = body.get("fingerprint").and_then(Value::as_str);
+            let note = body.get("user_note").and_then(Value::as_str);
+            let dry_run = body.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            match store.render_or_submit_feedback_report(fp, note, dry_run, now_epoch_ms()) {
+                Ok(outcome) => json_response("200 OK", &json!({ "outcome": outcome })),
+                Err(e) => error_json_response(e),
+            }
+        }
+        ("POST", "/api/feedback/resolve") => {
+            let body: Value = match serde_json::from_slice(req_body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_response(
+                        "400 Bad Request",
+                        &json!({ "error": "invalid JSON body" }),
+                    );
+                }
+            };
+            let Some(fp) = body
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_response(
+                    "400 Bad Request",
+                    &json!({ "error": "missing fingerprint" }),
+                );
+            };
+            match store.resolve_watchdog_incident(fp, now_epoch_ms()) {
+                Ok(resolved) => json_response(
+                    "200 OK",
+                    &json!({ "fingerprint": fp, "resolved": resolved }),
+                ),
                 Err(e) => error_json_response(e),
             }
         }

@@ -1306,3 +1306,169 @@ fn control_center_live_activity_version_sig_bilingual_about_and_readonly_resourc
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn watchdog_redacted_feedback_api_and_liquid_glass_scroll_isolation_e2e() {
+    let root = tmp_dir("watchdog-feedback-ui");
+    let db = root.join("canonical.sqlite");
+    let now = 1_796_550_000_000i64;
+    let fp = {
+        let mut store = EventStore::open(&db).unwrap();
+        let mut metrics = std::collections::BTreeMap::new();
+        metrics.insert("stuck_count".into(), 3);
+        metrics.insert("oldest_age_hours".into(), 5);
+        let inc = store
+            .record_watchdog_incident(
+                "deferred_stuck_gui_closed",
+                "error",
+                "antigravity",
+                "deferred_starvation",
+                "Stuck at /Users/alice/private/db.sqlite with sk-ant-api03-secretsecretsecret1234567890 and alice@example.com",
+                metrics,
+                now,
+            )
+            .unwrap();
+        assert!(
+            !inc.summary.contains("alice"),
+            "Summary leaked username: {}",
+            inc.summary
+        );
+        assert!(
+            !inc.summary.contains("sk-ant-"),
+            "Summary leaked token: {}",
+            inc.summary
+        );
+        inc.fingerprint
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "tok-watchdog-e2e";
+    let db_clone = db.clone();
+    let token_clone = token.to_string();
+    let srv = thread::spawn(move || {
+        let _ = serve_dashboard_on_listener(&db_clone, listener, &token_clone, Some(6));
+    });
+
+    // 1. GET / — verify decoupled scroll panes, Liquid Glass CSS, modal, watchdog card, zero var(--mono)
+    let (h1, html) = send_raw_http(
+        port,
+        &format!(
+            "GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h1.contains("200 OK"));
+    assert!(html.contains("overscroll-behavior: contain"));
+    assert!(html.contains("html[data-macos-app=\"true\"] .sidebar"));
+    assert!(html.contains("id=\"card-watchdog\""));
+    assert!(html.contains("id=\"wd-auto-toggle\""));
+    assert!(html.contains("id=\"nms-modal\""));
+    assert!(
+        !html.contains("var(--mono)"),
+        "Broken var(--mono) must not remain!"
+    );
+
+    // 2. GET /api/feedback/status
+    let (h2, b2) = send_raw_http(
+        port,
+        &format!(
+            "GET /api/feedback/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(h2.contains("200 OK"), "status head: {h2}");
+    let st: Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(st["watchdog"]["active_anomaly_count"], 1);
+    assert_eq!(
+        st["watchdog"]["config"]["repo"],
+        "DestroyedTeam/NexusMemory"
+    );
+    assert_eq!(st["watchdog"]["config"]["auto_report_enabled"], false);
+
+    // 3. POST /api/feedback/config (reject malicious repo slug)
+    let bad_cfg = serde_json::to_string(&json!({ "repo": "--inject/bad" })).unwrap();
+    let (h3, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/feedback/config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_cfg.len(),
+            bad_cfg
+        ),
+    );
+    assert!(
+        h3.contains("400") || h3.contains("409") || h3.contains("422"),
+        "Expected rejection for bad repo: {h3}"
+    );
+
+    // 4. POST /api/feedback/config (valid enable)
+    let ok_cfg = serde_json::to_string(&json!({
+        "repo": "DestroyedTeam/NexusMemory",
+        "auto_report_enabled": true,
+        "cooldown_secs": 3600
+    }))
+    .unwrap();
+    let (h4, b4) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/feedback/config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_cfg.len(),
+            ok_cfg
+        ),
+    );
+    assert!(h4.contains("200 OK"), "ok_cfg failed: {h4}\n{b4}");
+    let c4: Value = serde_json::from_str(&b4).unwrap();
+    assert_eq!(c4["config"]["auto_report_enabled"], true);
+
+    // 5. POST /api/feedback/report (dry_run: true, verify strict redaction of user_note & body!)
+    let rep_req = serde_json::to_string(&json!({
+        "fingerprint": fp,
+        "user_note": "Seen on /Users/bob/secret and ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+        "dry_run": true
+    }))
+    .unwrap();
+    let (h5, b5) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/feedback/report HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rep_req.len(),
+            rep_req
+        ),
+    );
+    assert!(h5.contains("200 OK"), "report dry_run failed: {h5}\n{b5}");
+    let r5: Value = serde_json::from_str(&b5).unwrap();
+    assert_eq!(r5["outcome"]["dry_run"], true);
+    let body_md = r5["outcome"]["body"].as_str().unwrap();
+    assert!(body_md.contains(&format!("[nms-fp:{fp}]")));
+    assert!(
+        !body_md.contains("bob"),
+        "Report leaked username: {body_md}"
+    );
+    assert!(
+        !body_md.contains("alice"),
+        "Report leaked username: {body_md}"
+    );
+    assert!(
+        !body_md.contains("ghp_"),
+        "Report leaked GitHub token: {body_md}"
+    );
+    assert!(
+        !body_md.contains("sk-ant-"),
+        "Report leaked Anthropic key: {body_md}"
+    );
+
+    // 6. POST /api/feedback/resolve
+    let res_req = serde_json::to_string(&json!({ "fingerprint": fp })).unwrap();
+    let (h6, b6) = send_raw_http(
+        port,
+        &format!(
+            "POST /api/feedback/resolve HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            res_req.len(),
+            res_req
+        ),
+    );
+    assert!(h6.contains("200 OK"), "resolve failed: {h6}\n{b6}");
+    let r6: Value = serde_json::from_str(&b6).unwrap();
+    assert_eq!(r6["resolved"], true);
+
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}

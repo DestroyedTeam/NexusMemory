@@ -55,6 +55,12 @@ pub struct WatchTickReport {
     pub deferred_flushed: usize,
     #[serde(default)]
     pub sessions_converged: usize,
+    #[serde(default)]
+    pub binding_errors: usize,
+    #[serde(default)]
+    pub projection_errors: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binding_error_samples: Vec<(String, String)>,
 }
 
 pub(crate) fn prime_binding_cursor_pub(
@@ -1002,6 +1008,13 @@ impl EventStore {
             ) {
                 Ok(r) => r,
                 Err(err) => {
+                    report.binding_errors += 1;
+                    if report.binding_error_samples.len() < 16 {
+                        report.binding_error_samples.push((
+                            crate::watchdog::allowlisted_harness_slug(&binding.harness_id),
+                            crate::watchdog::classify_store_error(&err).to_string(),
+                        ));
+                    }
                     eprintln!(
                         "[nmsd] watcher skipped binding {} ({}): {err}",
                         binding.session_id, binding.harness_id
@@ -1120,7 +1133,9 @@ impl EventStore {
                             }) => {
                                 report.siblings_deferred += 1;
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                report.projection_errors += 1;
+                            }
                         }
                     }
                 }
@@ -1250,7 +1265,9 @@ impl EventStore {
                     Ok(crate::runtime_guards::GuardedProjectOutcome::Deferred { .. }) => {
                         report.siblings_deferred += 1;
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        report.projection_errors += 1;
+                    }
                 }
             }
         }
@@ -1265,6 +1282,7 @@ impl EventStore {
             ) {
                 report.deferred_flushed = frep.flushed;
                 report.siblings_projected += frep.flushed;
+                report.projection_errors += frep.failed;
             }
         }
 

@@ -356,5 +356,6 @@ pub mod time_util;
 pub mod vault;
 pub mod vfs;
 pub mod vfs_server;
+pub mod watchdog;
 pub mod watcher;
 pub use store::{EventDraft, EventStore, StoreError};

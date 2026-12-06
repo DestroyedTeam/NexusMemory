@@ -8,27 +8,33 @@
   :root {
     color-scheme: dark;
     --canvas: #090c12;
-    --rail: rgba(13, 18, 28, 0.92);
+    --rail: rgba(14, 19, 30, 0.72);
     --surface: #101622;
     --surface-2: #161f30;
     --surface-3: #1c273b;
-    --glass: rgba(13, 18, 28, 0.78);
-    --border: rgba(148, 163, 184, 0.14);
-    --border-strong: rgba(148, 163, 184, 0.24);
+    --glass: rgba(13, 18, 28, 0.80);
+    --glass-rim: rgba(255, 255, 255, 0.13);
+    --glass-specular: rgba(255, 255, 255, 0.16);
+    --border: rgba(148, 163, 184, 0.15);
+    --border-strong: rgba(148, 163, 184, 0.26);
     --specular: rgba(255, 255, 255, 0.06);
     --text: #eef2f8;
     --text-2: #b8c4d6;
-    --muted: #7f8fa6;
+    --muted: #8494ab;
     --accent: #38bdf8;
     --accent-2: #818cf8;
     --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-border: rgba(56, 189, 248, 0.32);
     --accent-fg: #041926;
     --ok: #34d399;
     --ok-soft: rgba(52, 211, 153, 0.13);
+    --ok-border: rgba(52, 211, 153, 0.28);
     --warn: #fbbf24;
     --warn-soft: rgba(251, 191, 36, 0.14);
+    --warn-border: rgba(251, 191, 36, 0.28);
     --err: #fb7185;
     --err-soft: rgba(251, 113, 133, 0.14);
+    --err-border: rgba(251, 113, 133, 0.30);
     --code-bg: #0b101b;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--specular);
     --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--specular);
@@ -36,12 +42,13 @@
     --radius-md: 12px;
     --radius-lg: 15px;
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
-    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Noto Sans Mono", monospace;
-    --ambient-1: rgba(56, 189, 248, 0.085);
-    --ambient-2: rgba(129, 140, 248, 0.075);
-    --scroll-thumb: rgba(148, 163, 184, 0.24);
-    --scroll-thumb-hover: rgba(148, 163, 184, 0.44);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "PingFang TC", "Hiragino Sans GB", "Inter", "Segoe UI", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Noto Sans Mono CJK SC", monospace;
+    --ambient-1: rgba(56, 189, 248, 0.08);
+    --ambient-2: rgba(129, 140, 248, 0.07);
+    --scroll-thumb: rgba(148, 163, 184, 0.0);
+    --scroll-thumb-active: rgba(148, 163, 184, 0.30);
+    --scroll-thumb-hover: rgba(148, 163, 184, 0.52);
   }
 
   @media (prefers-color-scheme: light) {
@@ -49,78 +56,92 @@
     html[data-theme="auto"] {
       color-scheme: light;
       --canvas: #f4f6fa;
-      --rail: rgba(255, 255, 255, 0.88);
+      --rail: rgba(255, 255, 255, 0.70);
       --surface: #ffffff;
       --surface-2: #f1f5f9;
       --surface-3: #e8eef6;
-      --glass: rgba(255, 255, 255, 0.82);
+      --glass: rgba(255, 255, 255, 0.84);
+      --glass-rim: rgba(15, 23, 42, 0.10);
+      --glass-specular: rgba(255, 255, 255, 0.90);
       --border: rgba(15, 23, 42, 0.09);
-      --border-strong: rgba(15, 23, 42, 0.16);
+      --border-strong: rgba(15, 23, 42, 0.17);
       --specular: rgba(255, 255, 255, 0.85);
       --text: #0f172a;
       --text-2: #334155;
-      --muted: #64748b;
+      --muted: #5b6b82;
       --accent: #0284c7;
       --accent-2: #4f46e5;
-      --accent-soft: rgba(2, 132, 199, 0.10);
+      --accent-soft: rgba(2, 132, 199, 0.11);
+      --accent-border: rgba(2, 132, 199, 0.32);
       --accent-fg: #ffffff;
       --ok: #059669;
-      --ok-soft: rgba(5, 150, 105, 0.11);
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --ok-border: rgba(5, 150, 105, 0.28);
       --warn: #b45309;
-      --warn-soft: rgba(217, 119, 6, 0.12);
+      --warn-soft: rgba(217, 119, 6, 0.13);
+      --warn-border: rgba(180, 83, 9, 0.28);
       --err: #e11d48;
       --err-soft: rgba(225, 29, 72, 0.11);
+      --err-border: rgba(225, 29, 72, 0.28);
       --code-bg: #f8fafc;
       --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
       --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
-      --ambient-1: rgba(2, 132, 199, 0.06);
-      --ambient-2: rgba(79, 70, 229, 0.05);
-      --scroll-thumb: rgba(100, 116, 139, 0.24);
-      --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
+      --ambient-1: rgba(2, 132, 199, 0.055);
+      --ambient-2: rgba(79, 70, 229, 0.045);
+      --scroll-thumb: rgba(100, 116, 139, 0.0);
+      --scroll-thumb-active: rgba(100, 116, 139, 0.28);
+      --scroll-thumb-hover: rgba(100, 116, 139, 0.50);
     }
   }
 
   html[data-theme="light"] {
     color-scheme: light;
     --canvas: #f4f6fa;
-    --rail: rgba(255, 255, 255, 0.88);
+    --rail: rgba(255, 255, 255, 0.70);
     --surface: #ffffff;
     --surface-2: #f1f5f9;
     --surface-3: #e8eef6;
-    --glass: rgba(255, 255, 255, 0.82);
+    --glass: rgba(255, 255, 255, 0.84);
+    --glass-rim: rgba(15, 23, 42, 0.10);
+    --glass-specular: rgba(255, 255, 255, 0.90);
     --border: rgba(15, 23, 42, 0.09);
-    --border-strong: rgba(15, 23, 42, 0.16);
+    --border-strong: rgba(15, 23, 42, 0.17);
     --specular: rgba(255, 255, 255, 0.85);
     --text: #0f172a;
     --text-2: #334155;
-    --muted: #64748b;
+    --muted: #5b6b82;
     --accent: #0284c7;
     --accent-2: #4f46e5;
-    --accent-soft: rgba(2, 132, 199, 0.10);
+    --accent-soft: rgba(2, 132, 199, 0.11);
+    --accent-border: rgba(2, 132, 199, 0.32);
     --accent-fg: #ffffff;
     --ok: #059669;
-    --ok-soft: rgba(5, 150, 105, 0.11);
+    --ok-soft: rgba(5, 150, 105, 0.12);
+    --ok-border: rgba(5, 150, 105, 0.28);
     --warn: #b45309;
-    --warn-soft: rgba(217, 119, 6, 0.12);
+    --warn-soft: rgba(217, 119, 6, 0.13);
+    --warn-border: rgba(180, 83, 9, 0.28);
     --err: #e11d48;
     --err-soft: rgba(225, 29, 72, 0.11);
+    --err-border: rgba(225, 29, 72, 0.28);
     --code-bg: #f8fafc;
     --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
     --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
-    --ambient-1: rgba(2, 132, 199, 0.06);
-    --ambient-2: rgba(79, 70, 229, 0.05);
-    --scroll-thumb: rgba(100, 116, 139, 0.24);
-    --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
+    --ambient-1: rgba(2, 132, 199, 0.055);
+    --ambient-2: rgba(79, 70, 229, 0.045);
+    --scroll-thumb: rgba(100, 116, 139, 0.0);
+    --scroll-thumb-active: rgba(100, 116, 139, 0.28);
+    --scroll-thumb-hover: rgba(100, 116, 139, 0.50);
   }
 
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
   body {
-    background:
-      radial-gradient(640px 380px at 88% -8%, var(--ambient-1), transparent 72%),
-      radial-gradient(560px 340px at 12% 0%, var(--ambient-2), transparent 74%),
-      var(--canvas);
-    background-attachment: fixed;
+    background: var(--canvas);
     color: var(--text);
     font-family: var(--font-sans);
     font-size: 13.5px;
@@ -128,39 +149,104 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
+  html[data-macos-app="true"] body {
+    background: transparent;
+  }
+  html[lang^="zh"] .brand-title,
+  html[lang^="zh"] .topbar-h1,
+  html[lang^="zh"] .card h2 {
+    letter-spacing: 0;
+  }
 
-  /* Ghost-rail translucent scrollbars */
-  * { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
-  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  /* UIOS Ghost-Rail Transient Scrollbars — decoupled per scroll pane */
+  .sidebar, .content, .timeline, .activity-list, .table-wrap.scroll-y, .modal-body {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    overscroll-behavior: contain;
+  }
+  .sidebar:hover, .content:hover, .timeline:hover, .activity-list:hover, .table-wrap.scroll-y:hover, .modal-body:hover {
+    scrollbar-color: var(--scroll-thumb-active) transparent;
+  }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb {
     background: var(--scroll-thumb);
     border-radius: 999px;
-    border: 2px solid transparent;
-    background-clip: padding-box;
+    transition: background 180ms var(--ease-out);
   }
-  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); background-clip: padding-box; }
+  .sidebar:hover::-webkit-scrollbar-thumb,
+  .content:hover::-webkit-scrollbar-thumb,
+  .timeline:hover::-webkit-scrollbar-thumb,
+  .activity-list:hover::-webkit-scrollbar-thumb,
+  .table-wrap.scroll-y:hover::-webkit-scrollbar-thumb,
+  .modal-body:hover::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb-active);
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover) !important; }
 
   .app-shell {
     display: grid;
     grid-template-columns: 244px minmax(0, 1fr);
-    min-height: 100%;
+    height: 100dvh;
+    width: 100%;
+    overflow: hidden;
+  }
+  html[data-macos-app="true"] .app-shell {
+    grid-template-columns: 252px minmax(0, 1fr);
+    background: transparent;
   }
 
-  /* Left Navigation Rail */
+  /* Left Navigation Rail — Independent Scroll Pane + Liquid Glass */
   .sidebar {
-    position: sticky;
-    top: 0;
-    align-self: stretch;
-    min-height: 680px;
+    position: relative;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     padding: 18px 14px 16px;
     background: var(--rail);
     border-right: 1px solid var(--border);
-    backdrop-filter: blur(22px) saturate(160%);
-    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    backdrop-filter: blur(28px) saturate(185%);
+    -webkit-backdrop-filter: blur(28px) saturate(185%);
+    box-shadow: inset -1px 0 0 var(--glass-specular), inset 0 1px 0 var(--glass-specular);
     z-index: 20;
+  }
+  /* Native macOS Tahoe Liquid Glass (NSGlassEffectView / NSVisualEffectView sits directly behind .sidebar) */
+  html[data-macos-app="true"] .sidebar {
+    margin: 8px 0 8px 8px;
+    height: calc(100% - 16px);
+    border-radius: 16px;
+    padding: 46px 14px 14px;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--glass-rim);
+    box-shadow: inset 0 1px 0 var(--glass-specular), 0 8px 24px rgba(0, 0, 0, 0.14);
+  }
+  html[data-macos-app="true"] .sidebar::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 40px;
+    -webkit-app-region: drag;
+    pointer-events: none;
+  }
+  html[data-macos-app="true"] .topbar {
+    -webkit-app-region: drag;
+  }
+  html[data-macos-app="true"] .sidebar button,
+  html[data-macos-app="true"] .sidebar a,
+  html[data-macos-app="true"] .sidebar input,
+  html[data-macos-app="true"] .topbar button,
+  html[data-macos-app="true"] .topbar select,
+  html[data-macos-app="true"] .topbar input,
+  html[data-macos-app="true"] .topbar .refresh-ctrl {
+    -webkit-app-region: no-drag;
   }
   .brand-lockup {
     display: flex;
@@ -176,11 +262,11 @@
     border-radius: 9px;
     display: grid;
     place-items: center;
-    background: linear-gradient(145deg, rgba(56, 189, 248, 0.22), rgba(129, 140, 248, 0.22));
-    border: 1px solid rgba(56, 189, 248, 0.34);
+    background: linear-gradient(145deg, var(--accent-soft), rgba(129, 140, 248, 0.20));
+    border: 1px solid var(--accent-border);
     color: var(--accent);
     flex-shrink: 0;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    box-shadow: inset 0 1px 0 var(--specular);
   }
   .brand-copy { min-width: 0; }
   .brand-title {
@@ -248,7 +334,7 @@
   .tab-btn:active { transform: scale(0.985); }
   .tab-btn[aria-selected="true"] {
     background: var(--accent-soft);
-    border-color: rgba(56, 189, 248, 0.24);
+    border-color: var(--accent-border);
     color: var(--text);
     font-weight: 600;
   }
@@ -332,30 +418,37 @@
   }
   .theme-opt svg { width: 13px; height: 13px; }
 
-  /* Main Workspace */
+  /* Main Workspace — Strictly Decoupled Scroll Pane (Zero Cascading Scroll!) */
   .workspace {
     min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
+    background:
+      radial-gradient(640px 380px at 88% -8%, var(--ambient-1), transparent 72%),
+      radial-gradient(560px 340px at 12% 0%, var(--ambient-2), transparent 74%),
+      var(--canvas);
   }
   .topbar {
-    position: sticky;
-    top: 0;
+    position: relative;
+    flex-shrink: 0;
     z-index: 15;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 24px;
+    gap: 10px 12px;
+    padding: 12px 22px;
     background: var(--glass);
     border-bottom: 1px solid var(--border);
     backdrop-filter: blur(20px) saturate(160%);
     -webkit-backdrop-filter: blur(20px) saturate(160%);
   }
-  .topbar-title-group { min-width: 0; flex: 1 1 220px; }
+  .topbar-title-group { min-width: 0; flex: 1 1 180px; }
   .topbar-h1 {
     margin: 0;
-    font-size: 16px;
+    font-size: 15.5px;
     font-weight: 700;
     letter-spacing: -0.02em;
     display: flex;
@@ -377,8 +470,13 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     flex-shrink: 0;
+  }
+  @media (max-width: 1180px) {
+    .topbar { flex-wrap: wrap; padding: 10px 18px; }
+    .quick-jump .kbd { display: none; }
   }
   .quick-jump {
     display: inline-flex;
@@ -409,9 +507,16 @@
   }
 
   .content {
-    padding: 20px 24px 48px;
-    max-width: 1420px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    padding: 18px 24px 48px;
     width: 100%;
+  }
+  .content > * {
+    max-width: 1420px;
   }
 
   /* Unified Controls */
@@ -440,7 +545,15 @@
   button.btn:active:not(:disabled) { transform: scale(0.975); }
   button.btn:focus-visible,
   .tab-btn:focus-visible,
+  .theme-opt:focus-visible,
+  .lang-opt:focus-visible,
+  .quick-jump:focus-visible,
+  .harness-chip.filter-chip:focus-visible,
+  .seg-inline button:focus-visible,
+  .session-row:focus-visible,
+  details.activity-item summary:focus-visible,
   input:focus-visible,
+  textarea:focus-visible,
   select:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -452,10 +565,10 @@
     border-color: transparent;
   }
   button.btn.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
-  button.btn.danger { background: var(--err-soft); color: var(--err); border-color: rgba(251, 113, 133, 0.24); box-shadow: none; }
-  button.btn.danger:hover:not(:disabled) { background: rgba(251, 113, 133, 0.22); }
-  button.btn.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.24); box-shadow: none; }
-  button.btn.ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.24); box-shadow: none; }
+  button.btn.danger { background: var(--err-soft); color: var(--err); border-color: var(--err-border); box-shadow: none; }
+  button.btn.danger:hover:not(:disabled) { filter: brightness(1.08); }
+  button.btn.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); box-shadow: none; }
+  button.btn.ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); box-shadow: none; }
   button.btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-2); }
   button.btn.ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
   button.btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
@@ -575,7 +688,7 @@
 
   /* Tables */
   .table-wrap { overflow-x: auto; }
-  .table-wrap.scroll-y { max-height: 420px; overflow-y: auto; }
+  .table-wrap.scroll-y { max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td {
     text-align: left;
@@ -651,7 +764,7 @@
   .harness-chip.filter-chip:active { transform: scale(0.97); }
   .harness-chip.filter-chip[aria-pressed="true"] {
     background: var(--accent-soft);
-    border-color: rgba(56, 189, 248, 0.42);
+    border-color: var(--accent-border);
     color: var(--text);
   }
 
@@ -760,7 +873,7 @@
     background: var(--surface-2);
   }
   .session-row.selected {
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
   .session-row-top {
@@ -806,8 +919,8 @@
   /* Right-Hand Session Inspector Drawer */
   .inspector-sticky {
     position: sticky;
-    top: 76px;
-    max-height: 760px;
+    top: 0;
+    max-height: calc(100dvh - 132px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -984,9 +1097,9 @@
   .live-pulse.paused { background: var(--muted); }
   .live-pulse.flash {
     transform: scale(1.45);
-    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.25);
+    box-shadow: 0 0 0 5px var(--ok-soft);
   }
-  .refresh-clock { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .refresh-clock { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
   .lang-seg {
     display: grid;
@@ -1070,7 +1183,7 @@
     flex: 1;
   }
   .activity-path {
-    font-family: var(--mono);
+    font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--text);
     overflow: hidden;
@@ -1103,7 +1216,7 @@
     padding: 4px 8px;
     border-radius: 6px;
     background: var(--surface);
-    font-family: var(--mono);
+    font-family: var(--font-mono);
     font-size: 11px;
   }
 
@@ -1159,10 +1272,152 @@
     background: var(--surface-2);
   }
   .about-kv-k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
-  .about-kv-v { font-family: var(--mono); font-size: 12px; color: var(--text); word-break: break-all; }
+  .about-kv-v { font-family: var(--font-mono); font-size: 12px; color: var(--text); word-break: break-all; }
+
+  /* Persistent Disconnected Banner, Watchdog Switch & In-DOM Modal */
+  .conn-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--err-border);
+    background: var(--err-soft);
+    color: var(--text);
+    font-size: 12.5px;
+    margin-bottom: 14px;
+  }
+  .conn-banner.show { display: flex; }
+
+  .wd-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    margin-bottom: 10px;
+  }
+  .switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .switch-label input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.56);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 90;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(680px, 100%);
+    max-height: calc(100dvh - 48px);
+    display: flex;
+    flex-direction: column;
+    border-radius: 16px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-head h3 { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--text); }
+  .modal-body {
+    padding: 16px 18px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 18px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .modal-pre {
+    margin: 0;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 280px;
+    overflow-y: auto;
+    color: var(--text);
+  }
+  .modal-textarea {
+    width: 100%;
+    min-height: 64px;
+    resize: vertical;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+  }
 
   @media (max-width: 900px) {
     .guide-grid, .about-kv { grid-template-columns: 1fr; }
+    html, body { overflow: auto; }
+    .app-shell, html[data-macos-app="true"] .app-shell {
+      grid-template-columns: 1fr;
+      height: auto;
+      overflow: visible;
+    }
+    .sidebar, html[data-macos-app="true"] .sidebar {
+      position: static;
+      height: auto;
+      margin: 0;
+      border-radius: 0;
+      min-height: 0;
+      overflow: visible;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      background: var(--rail);
+      padding: 12px 14px;
+    }
+    .workspace { height: auto; overflow: visible; }
+    .content { overflow: visible; padding: 14px 14px 40px; }
   }
 
   /* Responsive */
@@ -1171,22 +1426,12 @@
     .inspector-sticky { position: static; max-height: 620px; }
   }
   @media (max-width: 900px) {
-    .app-shell { grid-template-columns: 1fr; }
-    .sidebar {
-      position: static;
-      height: auto;
-      min-height: 0;
-      border-right: none;
-      border-bottom: 1px solid var(--border);
-      padding: 12px 14px;
-    }
     .nav-list { flex-direction: row; flex-wrap: wrap; gap: 6px; }
     .tab-btn { width: auto; padding: 6px 10px; }
     .nav-group-label, .security-card { display: none; }
     .sidebar-footer { margin-top: 10px; padding-top: 10px; }
     .topbar { padding: 12px 14px; flex-wrap: wrap; gap: 10px; }
     .topbar-h1 .pill.subtle { display: none; }
-    .content { padding: 14px 14px 40px; }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpis .kpi:last-child { grid-column: 1 / -1; }
     .grid-2 { grid-template-columns: 1fr; }
@@ -1200,6 +1445,23 @@
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
       transition-duration: 0.01ms !important;
+    }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .sidebar, html[data-macos-app="true"] .sidebar, .topbar, .modal-backdrop {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background: var(--surface) !important;
+    }
+  }
+  @media (prefers-contrast: more) {
+    :root {
+      --border: rgba(226, 232, 240, 0.36);
+      --border-strong: rgba(226, 232, 240, 0.56);
+    }
+    html[data-theme="light"] {
+      --border: rgba(15, 23, 42, 0.28);
+      --border-strong: rgba(15, 23, 42, 0.48);
     }
   }
   @media (forced-colors: active) {
@@ -1240,7 +1502,7 @@
 
     <div class="nav-group-label" data-i18n="nav_group">Control Plane</div>
     <nav class="nav-list" role="tablist" aria-label="Control Center Sections">
-      <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" data-panel="panel-overview">
+      <button class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-panel="panel-overview">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
           <span data-i18n="nav_overview">Overview &amp; Activity</span>
@@ -1248,7 +1510,7 @@
         <span id="nav-locks-cnt" class="nav-count">0</span>
       </button>
 
-      <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" data-panel="panel-sessions">
+      <button class="tab-btn" role="tab" id="tab-sessions" aria-selected="false" aria-controls="panel-sessions" data-panel="panel-sessions">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span data-i18n="nav_sessions">Sessions &amp; Search</span>
@@ -1256,7 +1518,7 @@
         <span id="nav-sessions-cnt" class="nav-count">0</span>
       </button>
 
-      <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" data-panel="panel-conflicts">
+      <button class="tab-btn" role="tab" id="tab-conflicts" aria-selected="false" aria-controls="panel-conflicts" data-panel="panel-conflicts">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           <span data-i18n="nav_conflicts">Conflicts</span>
@@ -1264,7 +1526,7 @@
         <span id="tab-conflicts-cnt" class="nav-count">0</span>
       </button>
 
-      <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" data-panel="panel-resources">
+      <button class="tab-btn" role="tab" id="tab-resources" aria-selected="false" aria-controls="panel-resources" data-panel="panel-resources">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
           <span data-i18n="nav_resources">Resources</span>
@@ -1272,7 +1534,7 @@
         <span id="nav-resources-cnt" class="nav-count">0</span>
       </button>
 
-      <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" data-panel="panel-schedules">
+      <button class="tab-btn" role="tab" id="tab-schedules" aria-selected="false" aria-controls="panel-schedules" data-panel="panel-schedules">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
           <span data-i18n="nav_schedules">Schedules &amp; GC</span>
@@ -1280,7 +1542,7 @@
         <span id="nav-schedules-cnt" class="nav-count">0</span>
       </button>
 
-      <button class="tab-btn" role="tab" id="tab-about" aria-selected="false" data-panel="panel-about">
+      <button class="tab-btn" role="tab" id="tab-about" aria-selected="false" aria-controls="panel-about" data-panel="panel-about">
         <span class="nav-left">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
           <span data-i18n="nav_about">About</span>
@@ -1357,13 +1619,18 @@
           <span data-i18n="btn_refresh">Refresh</span>
         </button>
         <button id="btn-gc-top" class="btn primary" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
-          <span data-i18n="btn_gc_top">Maintenance GC</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
+          <span data-i18n="btn_gc_top">Run GC</span>
         </button>
       </div>
     </header>
 
     <main class="content">
+      <div id="conn-banner" class="conn-banner" role="alert">
+        <span id="conn-banner-msg" data-i18n="conn_lost">Lost connection to local Control Center server.</span>
+        <button id="btn-conn-retry" class="btn sm" type="button" data-i18n="btn_retry">Retry</button>
+      </div>
+
       <!-- KPI STRIP -->
       <section class="kpis" aria-label="System Diagnostics">
         <div class="kpi">
@@ -1469,6 +1736,35 @@
             <table>
               <thead><tr><th data-i18n="th_sess_harness">Session / Harness</th><th data-i18n="th_target_path">Target Path</th><th data-i18n="th_head_seq">Head Seq</th><th data-i18n="th_reason">Reason</th></tr></thead>
               <tbody id="deferred-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="card-watchdog">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ov_watchdog_title">Health Watchdog &amp; Auto-Feedback (GitHub Issues)</h2>
+              <div class="card-desc" data-i18n="ov_watchdog_desc">Automatically detects sync stalls, stuck deferred projections, high CPU/RSS, or repeated errors and files strictly redacted, deduplicated issues (zero prompts, paths, or secrets).</div>
+            </div>
+            <div class="actions">
+              <span id="watchdog-health-pill" class="pill ok">Healthy</span>
+              <button id="btn-feedback-preview" class="btn sm" type="button" data-i18n="btn_report_issue">Preview &amp; Report Issue</button>
+            </div>
+          </div>
+          <div class="wd-controls">
+            <label class="switch-label">
+              <input id="wd-auto-toggle" type="checkbox" />
+              <span data-i18n="wd_auto_toggle">Auto-report runtime anomalies to GitHub Issues</span>
+            </label>
+            <div class="actions">
+              <span id="wd-repo-pill" class="pill subtle mono">DestroyedTeam/NexusMemory</span>
+              <span id="wd-gh-pill" class="pill subtle">gh CLI</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="th_anomaly">Anomaly / Fingerprint</th><th data-i18n="th_harness">Harness</th><th data-i18n="th_summary">Redacted Summary</th><th data-i18n="th_actions">Actions</th></tr></thead>
+              <tbody id="watchdog-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -1744,6 +2040,10 @@
               <h2 style="margin:0 0 2px 0;">Nexus Memory System <span id="about-version-pill" class="pill accent">v1.x</span></h2>
               <div class="card-desc" data-i18n="about_tagline">Local-first, zero-AI live cross-Harness session sync daemon, FIFO lock arbiter, FTS5 search, and transactional CAS workspace file operations.</div>
             </div>
+            <div class="actions" style="margin-left:auto;">
+              <button id="btn-copy-diag" class="btn sm" type="button" data-i18n="btn_copy_diag">Copy Diagnostics JSON</button>
+              <button id="btn-about-report" class="btn sm primary" type="button" data-i18n="btn_report_issue">Preview &amp; Report Issue</button>
+            </div>
           </div>
 
           <div id="about-kv" class="about-kv"></div>
@@ -1786,6 +2086,17 @@
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<div id="nms-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nms-modal-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="nms-modal-title">Confirm</h3>
+      <button id="nms-modal-close" type="button" class="btn ghost sm" aria-label="Close">✕</button>
+    </div>
+    <div id="nms-modal-body" class="modal-body"></div>
+    <div id="nms-modal-foot" class="modal-foot"></div>
+  </div>
+</div>
 
 <script>
 (function() {
@@ -1838,6 +2149,16 @@
       btn_cgc_exec: "Execute Cross-Harness GC",
       btn_gc_now: "Run Maintenance GC Now",
       btn_dispatch: "Tick & Dispatch Due Runs",
+      conn_lost: "Lost connection to local Control Center server.",
+      btn_retry: "Retry",
+      ov_watchdog_title: "Health Watchdog & Auto-Feedback (GitHub Issues)",
+      ov_watchdog_desc: "Automatically detects sync stalls, stuck deferred projections, high CPU/RSS, or repeated errors and files strictly redacted, deduplicated issues (zero prompts, paths, or secrets).",
+      btn_report_issue: "Preview & Report Issue",
+      wd_auto_toggle: "Auto-report runtime anomalies to GitHub Issues",
+      th_anomaly: "Anomaly / Fingerprint",
+      th_summary: "Redacted Summary",
+      btn_copy_diag: "Copy Diagnostics JSON",
+      empty_watchdog: "All runtime health checks green — zero active sync freezes, stuck deferred projections, or high resource anomalies.",
       kpi_sessions: "Canonical Sessions",
       kpi_locks: "Active Write Locks",
       kpi_locks_sub: "Per-session FIFO leases",
@@ -2112,6 +2433,16 @@
       empty_schedules: "尚未注册定时任务。可通过终端 `nms schedule register` 注册，新任务默认暂停，审批后在此触发或由后台自动调度。",
       empty_runs: "暂无定时任务运行记录。任务审批启用并到达时间槽（或手动点击“检查并触发到期任务”）后将显示执行日志。",
       empty_activity: "暂无实时写入动态。执行 `nms file-op` / `nms file-batch` 或点击“立即同步”即可实时查看文件写入与跨端投影预览。",
+      conn_lost: "与本机 Control Center 服务暂时断开连接。",
+      btn_retry: "立即重试",
+      ov_watchdog_title: "运行健康哨兵与自动反馈 (GitHub Issues)",
+      ov_watchdog_desc: "自动检测同步卡死、延迟投影长期积压、高 CPU/内存或连续报错，并按指纹去重自动上报严格脱敏的 GitHub Issue（绝不含对话内容、路径或密钥）。",
+      btn_report_issue: "预览并提交 Issue",
+      wd_auto_toggle: "异常时自动上报脱敏反馈到 GitHub Issues",
+      th_anomaly: "异常类型 / 指纹",
+      th_summary: "脱敏诊断摘要",
+      btn_copy_diag: "复制诊断 JSON",
+      empty_watchdog: "全部运行健康检查正常——无同步卡死、无长期积压投影、无高资源异常。",
       views: {
         "panel-overview": ["总览与实时动态", "实时预览文件事务写入、跨端同步投影、写前备份、当前写锁与延迟投影状态。"],
         "panel-sessions": ["会话与全文检索", "追踪每条规范会话的原始来源端、原生线程 ID 与完整时间线。"],
@@ -2263,6 +2594,23 @@
     setTimeout(() => dot.classList.remove("flash"), 450);
   }
 
+  function postNative(payload) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nexusNative) {
+        window.webkit.messageHandlers.nexusNative.postMessage(payload);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function openExternalUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (!postNative({ action: "openExternal", url })) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
   function setTheme(mode) {
     const valid = mode === "light" || mode === "dark" ? mode : "system";
     document.documentElement.setAttribute("data-theme", valid);
@@ -2270,6 +2618,7 @@
     document.querySelectorAll(".theme-opt").forEach((b) => {
       b.setAttribute("aria-pressed", b.getAttribute("data-theme-set") === valid ? "true" : "false");
     });
+    postNative({ action: "theme", mode: valid });
   }
   try {
     setTheme(localStorage.getItem("nms_cc_theme") || localStorage.getItem("nexus_cc_theme") || "system");
@@ -2319,8 +2668,70 @@
     activateTab("panel-about");
   };
 
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
+  const modalEl = document.getElementById("nms-modal");
+  const modalTitleEl = document.getElementById("nms-modal-title");
+  const modalBodyEl = document.getElementById("nms-modal-body");
+  const modalFootEl = document.getElementById("nms-modal-foot");
+  let modalEscHandler = null;
+
+  function closeModal() {
+    modalEl.classList.remove("open");
+    modalBodyEl.innerHTML = "";
+    modalFootEl.innerHTML = "";
+    if (modalEscHandler) {
+      document.removeEventListener("keydown", modalEscHandler);
+      modalEscHandler = null;
+    }
+  }
+
+  function openModal(title, bodyHtml, buttons) {
+    modalTitleEl.textContent = title;
+    modalBodyEl.innerHTML = bodyHtml;
+    modalFootEl.innerHTML = "";
+    (buttons || []).forEach((spec) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn " + (spec.cls || "");
+      b.textContent = spec.label;
+      b.addEventListener("click", () => spec.onClick && spec.onClick(b));
+      modalFootEl.appendChild(b);
+    });
+    modalEl.classList.add("open");
+    modalEscHandler = (e) => {
+      if (e.key === "Escape") closeModal();
+    };
+    document.addEventListener("keydown", modalEscHandler);
+  }
+
+  document.getElementById("nms-modal-close").addEventListener("click", closeModal);
+  modalEl.addEventListener("click", (e) => {
+    if (e.target === modalEl) closeModal();
+  });
+
+  function confirmDialog(title, message, confirmLabel, confirmCls) {
+    return new Promise((resolve) => {
+      openModal(title, `<div>${esc(message)}</div>`, [
+        { label: lang === "zh" ? "取消" : "Cancel", cls: "ghost", onClick: () => { closeModal(); resolve(false); } },
+        { label: confirmLabel, cls: confirmCls || "primary", onClick: () => { closeModal(); resolve(true); } }
+      ]);
+    });
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn, idx, all) => {
     btn.addEventListener("click", () => activateTab(btn.getAttribute("data-panel")));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const next = all[(idx + 1) % all.length];
+        next.focus();
+        activateTab(next.getAttribute("data-panel"));
+      } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const prev = all[(idx - 1 + all.length) % all.length];
+        prev.focus();
+        activateTab(prev.getAttribute("data-panel"));
+      }
+    });
   });
 
   document.getElementById("btn-quick-search").addEventListener("click", () => {
@@ -2335,11 +2746,24 @@
     }
   });
 
+  let consecutivePollErrors = 0;
+  function setConnLost(lost, detail) {
+    const banner = document.getElementById("conn-banner");
+    if (!banner) return;
+    banner.classList.toggle("show", !!lost);
+    const msgEl = document.getElementById("conn-banner-msg");
+    if (msgEl && lost) {
+      msgEl.textContent = t("conn_lost") + (detail ? (" (" + detail + ")") : "");
+    }
+  }
+
   async function refreshStatus(isAuto) {
     if (refreshInFlight) return;
     refreshInFlight = true;
     try {
       const next = await api("GET", "/api/status");
+      consecutivePollErrors = 0;
+      setConnLost(false);
       state = next;
       if (next.version_sig) lastVersionSig = next.version_sig;
       document.getElementById("refresh-clock").textContent = fmtClock(new Date());
@@ -2363,6 +2787,12 @@
           })
           .catch(() => {});
       }
+    } catch (err) {
+      consecutivePollErrors += 1;
+      if (consecutivePollErrors >= 2 || !isAuto) {
+        setConnLost(true, err.message);
+      }
+      throw err;
     } finally {
       refreshInFlight = false;
     }
@@ -2609,7 +3039,7 @@
     const allOriginsLabel = lang === "zh" ? "全部来源" : "All Origins";
     filterHost.innerHTML =
       `<button type="button" class="harness-chip filter-chip" data-origin="" aria-pressed="${activeOriginFilter === "" ? "true" : "false"}">` +
-      `<span class="harness-glyph" style="background:var(--accent);color:var(--accent-fg);">★</span><span>${allOriginsLabel} (${sessions.length})</span></button>` +
+      `<span class="harness-glyph" style="background:var(--accent);color:var(--accent-fg);"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span><span>${allOriginsLabel} (${sessions.length})</span></button>` +
       sortedOrigins.map((h) => {
         const m = harnessMeta(h);
         const pressed = activeOriginFilter === h ? "true" : "false";
@@ -2643,7 +3073,7 @@
       const isSelected = inspectedSessionId === s.session_id;
       const preview = s.preview_text && s.preview_text !== title ? s.preview_text : "";
       const mirrorTitle = mirrors.length > 0 ? ((lang === "zh" ? "已同步镜像: " : "Synced mirrors: ") + mirrors.join(", ")) : "";
-      return `<article class="session-row${isSelected ? " selected" : ""}" data-select-sid="${esc(s.session_id)}">
+      return `<article class="session-row${isSelected ? " selected" : ""}" data-select-sid="${esc(s.session_id)}" tabindex="0" role="button" aria-pressed="${isSelected ? "true" : "false"}">
         <div class="session-row-top">
           <div style="min-width:0;flex:1;">
             <div class="session-title">${esc(title)}</div>
@@ -2785,6 +3215,7 @@
     });
 
     renderLiveActivity();
+    renderWatchdog();
     renderAbout();
 
     const defList = state.deferred_projections || [];
@@ -2974,6 +3405,116 @@
         </div>`).join("");
   }
 
+  function renderWatchdog() {
+    if (!state) return;
+    const wd = state.watchdog || {};
+    const cfg = wd.config || {};
+    const incs = wd.incidents || [];
+    const activeCnt = Number(wd.active_anomaly_count || 0);
+
+    const pill = document.getElementById("watchdog-health-pill");
+    if (pill) {
+      pill.className = "pill " + (activeCnt > 0 ? "err" : "ok");
+      pill.textContent = activeCnt > 0
+        ? (lang === "zh" ? (activeCnt + " 项运行异常") : (activeCnt + " active anomal" + (activeCnt === 1 ? "y" : "ies")))
+        : (lang === "zh" ? "运行健康" : "Healthy");
+    }
+    const toggle = document.getElementById("wd-auto-toggle");
+    if (toggle) toggle.checked = !!cfg.auto_report_enabled;
+    const repoPill = document.getElementById("wd-repo-pill");
+    if (repoPill) repoPill.textContent = cfg.repo || "DestroyedTeam/NexusMemory";
+    const ghPill = document.getElementById("wd-gh-pill");
+    if (ghPill) {
+      ghPill.className = "pill " + (wd.gh_cli_available ? "ok" : "warn");
+      ghPill.textContent = wd.gh_cli_available
+        ? (lang === "zh" ? "gh CLI 就绪" : "gh CLI ready")
+        : (lang === "zh" ? "未检测到 gh CLI" : "gh CLI missing");
+    }
+
+    const tbody = document.getElementById("watchdog-tbody");
+    if (!tbody) return;
+    if (incs.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty">${esc(t("empty_watchdog"))}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = incs.slice(0, 12).map((inc) => {
+      const isResolved = !!inc.resolved_at_ms;
+      const sevCls = isResolved ? "subtle" : (inc.severity === "error" || inc.severity === "critical" ? "err" : "warn");
+      const issueBtn = inc.issue_url
+        ? `<button type="button" class="btn sm ok" data-action="open-external" data-url="${esc(inc.issue_url)}">${lang === "zh" ? "查看 Issue" : "View Issue"}</button>`
+        : `<button type="button" class="btn sm primary" data-action="report-incident" data-fp="${esc(inc.fingerprint)}">${lang === "zh" ? "预览上报" : "Report"}</button>`;
+      const resolveBtn = isResolved
+        ? `<span class="pill ok">${lang === "zh" ? "已恢复" : "Resolved"}</span>`
+        : `<button type="button" class="btn sm ghost" data-action="resolve-incident" data-fp="${esc(inc.fingerprint)}">${lang === "zh" ? "标记已处理" : "Dismiss"}</button>`;
+      return `<tr>
+        <td>
+          <div><span class="pill ${sevCls}">${esc(inc.kind)}</span> <span class="mono">#${esc(inc.fingerprint.slice(0, 8))}</span></div>
+          <div class="mono" style="margin-top:3px;">${esc(inc.error_category)} · ×${esc(inc.occurrences)} · ${esc(fmtRelTime(inc.last_seen_ms))}</div>
+        </td>
+        <td>${renderHarnessChip(inc.harness_id)}</td>
+        <td class="cell-wrap">${esc(inc.summary)}</td>
+        <td class="actions">${issueBtn} ${resolveBtn}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function openFeedbackPreviewModal(fingerprint) {
+    try {
+      const res = await api("POST", "/api/feedback/report", {
+        fingerprint: fingerprint || null,
+        dry_run: true
+      });
+      const out = res.outcome || {};
+      const titleText = lang === "zh" ? "预览脱敏 GitHub Issue 反馈" : "Preview Redacted GitHub Issue Feedback";
+      const bodyHtml =
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">` +
+        `<span class="pill accent">${esc(out.repo || "DestroyedTeam/NexusMemory")}</span>` +
+        `<span class="pill ok">${lang === "zh" ? "已双重脱敏 · 零隐私/密钥" : "Double-Redacted · Zero PII/Secrets"}</span></div>` +
+        `<div><strong>${esc(out.title || "")}</strong></div>` +
+        `<pre class="modal-pre">${esc(out.body || "")}</pre>` +
+        `<div><label style="display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px;">${lang === "zh" ? "补充说明（可选，提交前自动脱敏）" : "Optional Note (auto-redacted before submit)"}</label>` +
+        `<textarea id="wd-user-note" class="modal-textarea" placeholder="${lang === "zh" ? "简述发生场景或复现步骤…" : "Optional context or repro steps…"}"></textarea></div>`;
+      openModal(titleText, bodyHtml, [
+        { label: lang === "zh" ? "取消" : "Cancel", cls: "ghost", onClick: closeModal },
+        {
+          label: lang === "zh" ? "确认提交至 GitHub Issues" : "Submit to GitHub Issues",
+          cls: "primary",
+          onClick: async (btnEl) => {
+            btnEl.disabled = true;
+            const noteEl = document.getElementById("wd-user-note");
+            const userNote = noteEl ? noteEl.value.trim() : "";
+            try {
+              const sub = await api("POST", "/api/feedback/report", {
+                fingerprint: fingerprint || null,
+                user_note: userNote || null,
+                dry_run: false
+              });
+              const r = sub.outcome || {};
+              closeModal();
+              if (r.reported) {
+                showToast(
+                  (lang === "zh"
+                    ? (r.deduplicated_existing ? "已关联现有未关闭 Issue：" : "已提交脱敏 Issue：")
+                    : (r.deduplicated_existing ? "Linked existing open Issue: " : "Submitted Issue: ")) + (r.issue_url || r.fingerprint),
+                  false
+                );
+                if (r.issue_url) openExternalUrl(r.issue_url);
+              } else {
+                showToast((lang === "zh" ? "提交失败：" : "Submit failed: ") + (r.error || "unknown"), true);
+              }
+              await refreshStatus();
+            } catch (err) {
+              btnEl.disabled = false;
+              showToast(err.message, true);
+            }
+          }
+        }
+      ]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function runGc() {
     const res = await api("POST", "/api/gc", {});
     const r = res.report || {};
@@ -3025,10 +3566,13 @@
 
   async function runCrossGc(dryRun) {
     if (!dryRun) {
-      const ok = window.confirm(
+      const ok = await confirmDialog(
+        lang === "zh" ? "确认执行跨端冗余清理" : "Confirm Cross-Harness GC",
         lang === "zh"
           ? "确认执行跨端冗余清理？该操作仅清理冷/过期与临时会话，活跃会话和 Magpie 托管资源始终受保护。"
-          : "Execute cross-harness GC? Active sessions and Magpie-managed resources remain protected."
+          : "Execute cross-harness GC? Active sessions and Magpie-managed resources remain protected.",
+        lang === "zh" ? "确认执行" : "Execute GC",
+        "warn"
       );
       if (!ok) return;
     }
@@ -3074,6 +3618,45 @@
   document.getElementById("btn-converge").addEventListener("click", () => runConverge().catch((err) => showToast(err.message, true)));
   document.getElementById("btn-cross-gc-preview").addEventListener("click", () => runCrossGc(true).catch((err) => showToast(err.message, true)));
   document.getElementById("btn-cross-gc-run").addEventListener("click", () => runCrossGc(false).catch((err) => showToast(err.message, true)));
+  document.getElementById("btn-conn-retry").addEventListener("click", () => {
+    refreshStatus(false).then(() => showToast(lang === "zh" ? "连接已恢复。" : "Reconnected.", false)).catch((err) => showToast(err.message, true));
+  });
+  document.getElementById("btn-feedback-preview").addEventListener("click", () => openFeedbackPreviewModal(null));
+  document.getElementById("btn-about-report").addEventListener("click", () => openFeedbackPreviewModal(null));
+  document.getElementById("wd-auto-toggle").addEventListener("change", async (e) => {
+    const enabled = !!e.target.checked;
+    try {
+      await api("POST", "/api/feedback/config", { auto_report_enabled: enabled });
+      showToast(
+        lang === "zh"
+          ? (enabled ? "已开启运行异常自动上报至 GitHub Issues（24h 指纹去重 · 严格脱敏）。" : "已关闭自动上报，仅保留本地异常哨兵记录。")
+          : (enabled ? "Automatic anomaly reporting to GitHub Issues enabled (24h dedup, strictly redacted)." : "Automatic reporting paused; local watchdog remains active."),
+        false
+      );
+      await refreshStatus();
+    } catch (err) {
+      e.target.checked = !enabled;
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btn-copy-diag").addEventListener("click", async () => {
+    if (!state) return;
+    const payload = JSON.stringify({
+      app_info: state.app_info,
+      doctor: state.doctor,
+      watchdog: state.watchdog,
+      deferred_count: (state.deferred_projections || []).length,
+      active_locks: (state.active_locks || []).length
+    }, null, 2);
+    try {
+      await navigator.clipboard.writeText(payload);
+      showToast(lang === "zh" ? "已复制诊断 JSON 到剪贴板。" : "Diagnostics JSON copied to clipboard.", false);
+    } catch (_) {
+      openModal(lang === "zh" ? "本机诊断 JSON" : "Diagnostics JSON", `<pre class="modal-pre">${esc(payload)}</pre>`, [
+        { label: lang === "zh" ? "关闭" : "Close", cls: "primary", onClick: closeModal }
+      ]);
+    }
+  });
 
   document.getElementById("btn-flush-deferred").addEventListener("click", async () => {
     try {
@@ -3150,12 +3733,22 @@
         if (action === "force-unlock") {
           const sid = btn.getAttribute("data-sid");
           const res = await api("POST", "/api/locks/force-unlock", { session_id: sid });
-          showToast("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")", false);
+          showToast(
+            lang === "zh"
+              ? ("已强制解锁 " + sid + "（新隔离纪元 #" + res.new_fencing_token + "）")
+              : ("Force-unlocked " + sid + " (new fence #" + res.new_fencing_token + ")"),
+            false
+          );
           await refreshStatus();
         } else if (action === "fork-session") {
           const sid = btn.getAttribute("data-sid");
           const res = await api("POST", "/api/sessions/fork", { source_session_id: sid });
-          showToast("Forked " + sid + " -> " + res.fork.new_session_id, false);
+          showToast(
+            lang === "zh"
+              ? ("已分叉会话 " + sid + " -> " + res.fork.new_session_id)
+              : ("Forked " + sid + " -> " + res.fork.new_session_id),
+            false
+          );
           await refreshStatus();
         } else if (action === "inspect-session") {
           await inspectSession(btn.getAttribute("data-sid"));
@@ -3164,13 +3757,23 @@
           const mode = btn.getAttribute("data-mode");
           const res = await api("POST", "/api/conflicts/resolve", { conflict_id: cid, action: mode });
           const extra = res.resolution.created_fork_session_id ? (" -> fork " + res.resolution.created_fork_session_id) : "";
-          showToast("Conflict " + cid + " resolved (" + mode + ")" + extra, false);
+          showToast(
+            lang === "zh"
+              ? ("已处理冲突 " + cid + "（" + mode + "）" + extra)
+              : ("Conflict " + cid + " resolved (" + mode + ")" + extra),
+            false
+          );
           await refreshStatus();
         } else if (action === "toggle-plugin") {
           const pid = btn.getAttribute("data-pid");
           const enabled = btn.getAttribute("data-next") === "true";
           await api("POST", "/api/plugins/approve", { plugin_id: pid, enabled });
-          showToast("Plugin " + pid + " " + (enabled ? "approved" : "disabled"), false);
+          showToast(
+            lang === "zh"
+              ? ("插件 " + pid + (enabled ? " 已审批启用" : " 已禁用"))
+              : ("Plugin " + pid + " " + (enabled ? "approved" : "disabled")),
+            false
+          );
           await refreshStatus();
         } else if (action === "toggle-schedule") {
           const scid = btn.getAttribute("data-scid");
@@ -3181,8 +3784,22 @@
             active_executor_harness: exec,
             enabled
           });
-          showToast("Schedule " + scid + " " + (enabled ? "enabled" : "paused"), false);
+          showToast(
+            lang === "zh"
+              ? ("定时任务 " + scid + (enabled ? " 已启用" : " 已暂停"))
+              : ("Schedule " + scid + " " + (enabled ? "enabled" : "paused")),
+            false
+          );
           await refreshStatus();
+        } else if (action === "report-incident") {
+          await openFeedbackPreviewModal(btn.getAttribute("data-fp"));
+        } else if (action === "resolve-incident") {
+          const fp = btn.getAttribute("data-fp");
+          await api("POST", "/api/feedback/resolve", { fingerprint: fp });
+          showToast(lang === "zh" ? "已标记该异常为已处理。" : "Incident marked resolved.", false);
+          await refreshStatus();
+        } else if (action === "open-external") {
+          openExternalUrl(btn.getAttribute("data-url"));
         }
       } catch (err) {
         showToast(err.message, true);
@@ -3192,6 +3809,15 @@
 
     const row = ev.target.closest("article[data-select-sid]");
     if (row) {
+      inspectSession(row.getAttribute("data-select-sid")).catch((err) => showToast(err.message, true));
+    }
+  });
+
+  document.body.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const row = ev.target.closest && ev.target.closest("article[data-select-sid]");
+    if (row && ev.target === row) {
+      ev.preventDefault();
       inspectSession(row.getAttribute("data-select-sid")).catch((err) => showToast(err.message, true));
     }
   });

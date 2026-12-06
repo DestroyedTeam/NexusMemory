@@ -130,6 +130,69 @@ pub fn current_process_max_rss_kib() -> u64 {
     }
 }
 
+/// Read current process live RSS in KiB (exact resident set size on macOS/Linux;
+/// falls back to `current_process_max_rss_kib()` if unavailable).
+pub fn current_process_rss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = fs::read_to_string("/proc/self/statm") {
+            if let Some(pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+                return pages.saturating_mul(page_sz) / 1024;
+            }
+        }
+        current_process_max_rss_kib()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(kib) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    return kib;
+                }
+            }
+        }
+        current_process_max_rss_kib()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        current_process_max_rss_kib()
+    }
+}
+
+/// Read cumulative user + system CPU time of the current process in milliseconds.
+pub fn current_process_cpu_time_ms() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid zero-initialized `libc::rusage`.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage as *mut libc::rusage) } == 0 {
+            let u_ms = (usage.ru_utime.tv_sec.max(0) as u64)
+                .saturating_mul(1000)
+                .saturating_add((usage.ru_utime.tv_usec.max(0) as u64) / 1000);
+            let s_ms = (usage.ru_stime.tv_sec.max(0) as u64)
+                .saturating_mul(1000)
+                .saturating_add((usage.ru_stime.tv_usec.max(0) as u64) / 1000);
+            return u_ms.saturating_add(s_ms);
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 impl EventStore {
     /// Store bytes into content-addressed blob storage (`<blobs_root>/<aa>/<sha256>`) with SHA-256 dedup!
     pub fn put_cas_blob(
@@ -522,7 +585,7 @@ impl EventStore {
 
         // Prune stale deferred projections older than `max_echo_guard_age_ms`
         let _ = self.conn.execute(
-            "DELETE FROM deferred_projections WHERE queued_at_ms < ?1",
+            "DELETE FROM deferred_projections WHERE updated_at_ms < ?1",
             [echo_cutoff],
         );
 
