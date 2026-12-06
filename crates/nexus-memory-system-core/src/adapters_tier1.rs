@@ -1106,7 +1106,7 @@ pub(crate) fn parse_3p_local_agent_lines(
             mp.insert("cwd".into(), Value::String(c.to_string()));
         }
         drafts.push(EventDraft {
-            event_id: format!("c3p-{session_id}-sidecar"),
+            event_id: format!("c3p-{expected_lane}-{session_id}-sidecar"),
             session_id: session_id.into(),
             actor_id: format!("ingest:{expected_lane}"),
             fencing_token: "1".into(),
@@ -1157,7 +1157,7 @@ pub(crate) fn parse_3p_local_agent_lines(
             p.insert("desktop_lane".into(), Value::String(expected_lane.into()));
             p.insert("raw_jsonl_line".into(), Value::String(trimmed.to_string()));
             drafts.push(EventDraft {
-                event_id: format!("c3p-{session_id}-{uid}"),
+                event_id: format!("c3p-{expected_lane}-{session_id}-{uid}"),
                 session_id: session_id.into(),
                 actor_id: format!("ingest:{expected_lane}"),
                 fencing_token: "1".into(),
@@ -1497,6 +1497,26 @@ impl EventStore {
             for mut d in drafts {
                 d.actor_id = actor_id.clone();
                 d.fencing_token = tok.clone();
+                // Cross-harness ingest idempotency: if a sibling `ingest:*` actor already
+                // committed this exact `event_id` in the same session with the same `event_type`,
+                // skip cleanly instead of aborting the entire tick with `StoreError::Conflict`.
+                let existing_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT event_json FROM session_events WHERE event_id = ?1",
+                        [&d.event_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = existing_raw {
+                    if let Ok(existing) = crate::SessionEvent::parse(raw.as_bytes(), None) {
+                        if existing.session_id == d.session_id
+                            && existing.event_type == d.event_type
+                            && existing.actor_id.starts_with("ingest:")
+                        {
+                            continue;
+                        }
+                    }
+                }
                 let prev_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE session_id = ?1",
                     [session_id],
@@ -2549,9 +2569,13 @@ impl EventStore {
             binding.ingest_byte_offset
         };
 
-        // If upgrading from `transcript.jsonl`, skip the already-synced prefix cleanly by
-        // normalized `(role, text)` so ONLY genuinely new Antigravity 2.x turns are appended!
-        let turns = if upgrading_from_transcript {
+        let existing_head_seq = self.session_head_sequence(session_id)?;
+        // Deduplicate already-synced prefix turns whenever upgrading from `transcript.jsonl` OR
+        // performing an initial (`ingest_byte_offset == 0`) ingest on a session that already has
+        // canonical events from a sibling harness (e.g. `antigravity` <-> `antigravity-acp`).
+        let needs_prefix_dedup =
+            upgrading_from_transcript || (binding.ingest_byte_offset == 0 && existing_head_seq > 0);
+        let turns = if needs_prefix_dedup {
             let existing_events = self.list_session(session_id)?;
             let existing_turns: Vec<(String, String)> = existing_events
                 .iter()
@@ -2596,7 +2620,9 @@ impl EventStore {
 
         let mut drafts = Vec::new();
         if turns.is_empty() {
-            if upgrading_from_transcript && new_cursor > 0 {
+            if (upgrading_from_transcript || new_cursor > binding.ingest_byte_offset)
+                && new_cursor > 0
+            {
                 let _ = self.conn.execute(
                     "UPDATE harness_session_bindings
                      SET native_locator = ?1,
@@ -2617,7 +2643,15 @@ impl EventStore {
                 echo_suppressed: false,
             });
         }
-        if after_idx < 0 {
+        // Keep `"agdb"` prefix for standalone `antigravity` (backwards-compatible idempotency) and
+        // namespace sibling harnesses (e.g. `antigravity-acp`) so independent conversation DBs
+        // unified onto the same `session_id` never collide on `event_id` with mismatched `actor_id`.
+        let id_prefix = if harness_id == "antigravity" {
+            "agdb".to_string()
+        } else {
+            format!("agdb-{harness_id}")
+        };
+        if after_idx < 0 && existing_head_seq == 0 {
             let mut meta_p = BTreeMap::new();
             meta_p.insert("source_harness".into(), Value::String(harness_id.into()));
             if let Some(ag_root) = conv_db_path.parent().and_then(|p| p.parent()) {
@@ -2626,7 +2660,7 @@ impl EventStore {
             }
             if meta_p.len() > 1 {
                 drafts.push(EventDraft {
-                    event_id: format!("agdb-{session_id}-meta"),
+                    event_id: format!("{id_prefix}-{session_id}-meta"),
                     session_id: session_id.into(),
                     actor_id: format!("ingest:{harness_id}"),
                     fencing_token: "1".into(),
@@ -2643,7 +2677,7 @@ impl EventStore {
             p.insert("source_harness".into(), Value::String(harness_id.into()));
             let tag = if t.role == "user" { "u" } else { "a" };
             drafts.push(EventDraft {
-                event_id: format!("agdb-{session_id}-{tag}-{}", t.step_idx),
+                event_id: format!("{id_prefix}-{session_id}-{tag}-{}", t.step_idx),
                 session_id: session_id.into(),
                 actor_id: format!("ingest:{harness_id}"),
                 fencing_token: "1".into(),
@@ -2792,7 +2826,7 @@ impl EventStore {
                     mp.insert("cwd".into(), Value::String(c.to_string()));
                 }
                 drafts.push(EventDraft {
-                    event_id: format!("c3pcode-{session_id}-idxmeta"),
+                    event_id: format!("c3pcode-{harness_id}-{session_id}-idxmeta"),
                     session_id: session_id.into(),
                     actor_id: format!("ingest:{harness_id}"),
                     fencing_token: "1".into(),

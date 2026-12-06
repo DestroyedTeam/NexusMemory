@@ -1583,3 +1583,209 @@ fn t3_takeover_lineage_unifies_migrated_origin_and_appends_in_place_without_dupl
     );
     assert_eq!(cc_after_2.matches("Live T3 takeover reply 2").count(), 1);
 }
+
+#[test]
+fn antigravity_and_antigravity_acp_shared_session_zero_conflict_and_prefix_dedup() {
+    let tmp = TempDirGuard::new("ag-acp-dedup");
+    let store_path = tmp.path().join("canonical.sqlite");
+    let mut store = EventStore::open(&store_path).unwrap();
+    let probe = nexus_memory_system_core::coordinator::OsProcessProbe;
+    let now_ms = 1_796_553_000_000i64;
+
+    let ag_convs = tmp.path().join("ag/conversations");
+    let acp_convs = tmp.path().join("t3/antigravity-acp/conversations");
+    fs::create_dir_all(&ag_convs).unwrap();
+    fs::create_dir_all(&acp_convs).unwrap();
+
+    // Case 1: `antigravity` ingests first (`agdb-<sid>-meta`, `agdb-<sid>-u-0`, `agdb-<sid>-a-1`),
+    // then `antigravity-acp` binds to the SAME `session_id` at `ingest_byte_offset == 0` with
+    // overlapping prefix turns PLUS 2 brand-new tail turns.
+    // Must succeed with ZERO `StoreError::Conflict`, ZERO duplicate turns, and offset == 4!
+    let sid1 = "01a1f46a-8be3-7560-a3ee-9dc215f93feb";
+    let acp_id1 = "998341c3-28ab-4263-a140-72b2a6ae0f41";
+    let ag_db1 = ag_convs.join(format!("{sid1}.db"));
+    let acp_db1 = acp_convs.join(format!("{acp_id1}.db"));
+
+    let base_turns = vec![
+        (
+            "user".to_string(),
+            "Shared turn 0 prompt".to_string(),
+            "2026-12-06T09:00:00Z".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "Shared turn 0 reply".to_string(),
+            "2026-12-06T09:00:05Z".to_string(),
+        ),
+    ];
+    let mut acp_turns1 = base_turns.clone();
+    acp_turns1.push((
+        "user".to_string(),
+        "ACP new turn 1 prompt".to_string(),
+        "2026-12-06T09:05:00Z".to_string(),
+    ));
+    acp_turns1.push((
+        "assistant".to_string(),
+        "ACP new turn 1 reply".to_string(),
+        "2026-12-06T09:05:05Z".to_string(),
+    ));
+
+    nexus_memory_system_core::antigravity_native::write_antigravity_conv_db(
+        &ag_db1,
+        sid1,
+        "Shared AG Session",
+        "proj-1",
+        "file:///tmp/proj-1",
+        &base_turns,
+        now_ms,
+        now_ms + 5_000,
+    )
+    .unwrap();
+    let ag_sum_db = tmp.path().join("ag/conversation_summaries.db");
+    let acp_sum_db = tmp
+        .path()
+        .join("t3/antigravity-acp/conversation_summaries.db");
+    init_antigravity_summaries_db(&ag_sum_db);
+    init_antigravity_summaries_db(&acp_sum_db);
+    nexus_memory_system_core::antigravity_native::upsert_antigravity_summary_and_fts(
+        &ag_sum_db,
+        sid1,
+        "Shared AG Session",
+        "Shared turn 0 reply",
+        "file:///tmp/proj-1",
+        "/tmp/proj-1",
+        "proj-1",
+        "proj-1",
+        "",
+        "",
+        &base_turns,
+        0,
+        now_ms,
+        now_ms + 5_000,
+        &[],
+    )
+    .unwrap();
+    nexus_memory_system_core::antigravity_native::write_antigravity_conv_db(
+        &acp_db1,
+        acp_id1,
+        "Shared AG Session",
+        "proj-1",
+        "file:///tmp/proj-1",
+        &acp_turns1,
+        now_ms,
+        now_ms + 305_000,
+    )
+    .unwrap();
+    nexus_memory_system_core::antigravity_native::upsert_antigravity_summary_and_fts(
+        &acp_sum_db,
+        acp_id1,
+        "Shared AG Session",
+        "ACP new turn 1 reply",
+        "file:///tmp/proj-1",
+        "/tmp/proj-1",
+        "proj-1",
+        "proj-1",
+        "",
+        "",
+        &acp_turns1,
+        0,
+        now_ms,
+        now_ms + 305_000,
+        &[],
+    )
+    .unwrap();
+
+    let rep_ag = store
+        .ingest_antigravity_conv_db(sid1, "antigravity", sid1, &ag_db1, None, now_ms, &probe)
+        .unwrap();
+    assert_eq!(rep_ag.events_appended, 3); // meta + 2 turns
+
+    let rep_acp = store
+        .ingest_antigravity_conv_db(
+            sid1,
+            "antigravity-acp",
+            acp_id1,
+            &acp_db1,
+            None,
+            now_ms + 310_000,
+            &probe,
+        )
+        .expect("antigravity-acp sibling ingest must NEVER fail with StoreError::Conflict");
+    assert_eq!(
+        rep_acp.events_appended, 2,
+        "only the 2 genuinely new tail turns should be appended"
+    );
+    assert_eq!(rep_acp.new_byte_offset, 4);
+
+    let msg_texts: Vec<String> = store
+        .list_session(sid1)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == "message.appended")
+        .filter_map(|e| {
+            e.payload
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(
+        msg_texts,
+        vec![
+            "Shared turn 0 prompt",
+            "Shared turn 0 reply",
+            "ACP new turn 1 prompt",
+            "ACP new turn 1 reply",
+        ]
+    );
+
+    // Case 2: 100% overlapping prefix (zero new turns) — `ingest_byte_offset` MUST still advance
+    // from 0 -> 2 so subsequent watcher ticks never stay wedged at offset 0!
+    let sid2 = "02b2f46a-8be3-7560-a3ee-9dc215f93feb";
+    let acp_id2 = "888341c3-28ab-4263-a140-72b2a6ae0f41";
+    let ag_db2 = ag_convs.join(format!("{sid2}.db"));
+    let acp_db2 = acp_convs.join(format!("{acp_id2}.db"));
+    nexus_memory_system_core::antigravity_native::write_antigravity_conv_db(
+        &ag_db2,
+        sid2,
+        "Identical Peer Session",
+        "proj-2",
+        "file:///tmp/proj-2",
+        &base_turns,
+        now_ms,
+        now_ms + 5_000,
+    )
+    .unwrap();
+    nexus_memory_system_core::antigravity_native::write_antigravity_conv_db(
+        &acp_db2,
+        acp_id2,
+        "Identical Peer Session",
+        "proj-2",
+        "file:///tmp/proj-2",
+        &base_turns,
+        now_ms,
+        now_ms + 5_000,
+    )
+    .unwrap();
+    store
+        .ingest_antigravity_conv_db(sid2, "antigravity", sid2, &ag_db2, None, now_ms, &probe)
+        .unwrap();
+    let rep_acp2 = store
+        .ingest_antigravity_conv_db(
+            sid2,
+            "antigravity-acp",
+            acp_id2,
+            &acp_db2,
+            None,
+            now_ms + 10_000,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(rep_acp2.events_appended, 0);
+    assert_eq!(rep_acp2.new_byte_offset, 2);
+    let b2 = store.get_binding(sid2, "antigravity-acp").unwrap().unwrap();
+    assert_eq!(
+        b2.ingest_byte_offset, 2,
+        "cursor must advance even when all turns deduplicated to empty"
+    );
+}
