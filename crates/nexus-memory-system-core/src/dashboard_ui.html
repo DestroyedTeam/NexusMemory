@@ -7,12 +7,12 @@
 <style>
   :root {
     color-scheme: dark;
-    --canvas: #090c12;
-    --rail: rgba(14, 19, 30, 0.72);
-    --surface: #101622;
-    --surface-2: #161f30;
-    --surface-3: #1c273b;
-    --glass: rgba(13, 18, 28, 0.80);
+    --canvas: #0d111a;
+    --rail: rgba(16, 22, 34, 0.72);
+    --surface: #131926;
+    --surface-2: #192132;
+    --surface-3: #202a3f;
+    --glass: rgba(13, 17, 26, 0.84);
     --glass-rim: rgba(255, 255, 255, 0.13);
     --glass-specular: rgba(255, 255, 255, 0.16);
     --border: rgba(148, 163, 184, 0.15);
@@ -192,7 +192,7 @@
     overflow: hidden;
   }
   html[data-macos-app="true"] .app-shell {
-    grid-template-columns: 252px minmax(0, 1fr);
+    grid-template-columns: 254px minmax(0, 1fr);
     background: transparent;
   }
 
@@ -212,14 +212,16 @@
     backdrop-filter: blur(28px) saturate(185%);
     -webkit-backdrop-filter: blur(28px) saturate(185%);
     box-shadow: inset -1px 0 0 var(--glass-specular), inset 0 1px 0 var(--glass-specular);
+    user-select: none;
+    -webkit-user-select: none;
     z-index: 20;
   }
   /* Native macOS Tahoe Liquid Glass (NSGlassEffectView / NSVisualEffectView sits directly behind .sidebar) */
   html[data-macos-app="true"] .sidebar {
-    margin: 8px 0 8px 8px;
-    height: calc(100% - 16px);
-    border-radius: 16px;
-    padding: 48px 14px 14px;
+    margin: 10px 0 10px 10px;
+    height: calc(100% - 20px);
+    border-radius: 14px;
+    padding: 54px 12px 12px;
     background: transparent;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
@@ -231,56 +233,123 @@
     border-color: transparent;
     box-shadow: none;
   }
+  html[data-macos-app="true"] .sidebar .nav-group-label {
+    color: rgba(226, 232, 240, 0.62);
+  }
+  html[data-macos-app="true"] .sidebar .tab-btn {
+    color: rgba(238, 242, 248, 0.86);
+  }
+  html[data-macos-app="true"] .sidebar .tab-btn .nav-ico {
+    color: rgba(203, 213, 225, 0.78);
+  }
+  html[data-macos-app="true"] .sidebar .tab-btn[aria-selected="true"] {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(125, 211, 252, 0.32);
+    color: #ffffff;
+  }
+  html[data-macos-app="true"] .sidebar .brand-sub,
+  html[data-macos-app="true"] .sidebar .security-card-sub {
+    color: rgba(203, 213, 225, 0.72);
+  }
   html[data-macos-app="true"] .sidebar .security-card,
   html[data-macos-app="true"] .sidebar .lang-seg,
   html[data-macos-app="true"] .sidebar .theme-seg {
-    background: rgba(15, 23, 42, 0.26);
-    border-color: rgba(255, 255, 255, 0.10);
+    background: rgba(9, 13, 22, 0.26);
+    border-color: rgba(255, 255, 255, 0.11);
+  }
+  html[data-macos-app="true"] .sidebar .theme-opt,
+  html[data-macos-app="true"] .sidebar .lang-opt {
+    color: rgba(226, 232, 240, 0.76);
   }
   html[data-macos-app="true"] .sidebar .nav-count {
-    background: rgba(15, 23, 42, 0.30);
+    background: rgba(9, 13, 22, 0.34);
+    color: rgba(226, 232, 240, 0.82);
   }
   html[data-macos-app="true"] .sidebar .tab-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
   }
   html[data-macos-app="true"] .sidebar .theme-opt[aria-pressed="true"],
   html[data-macos-app="true"] .sidebar .lang-opt[aria-pressed="true"] {
-    background: rgba(255, 255, 255, 0.14);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
   }
   @media (prefers-color-scheme: light) {
+    html[data-macos-app="true"][data-theme="system"] .sidebar .nav-group-label,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .brand-sub,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .security-card-sub {
+      color: rgba(15, 23, 42, 0.58);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .tab-btn,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .theme-opt,
+    html[data-macos-app="true"][data-theme="system"] .sidebar .lang-opt {
+      color: rgba(15, 23, 42, 0.80);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .tab-btn .nav-ico {
+      color: rgba(15, 23, 42, 0.56);
+    }
+    html[data-macos-app="true"][data-theme="system"] .sidebar .tab-btn[aria-selected="true"] {
+      background: rgba(2, 132, 199, 0.14);
+      border-color: rgba(2, 132, 199, 0.28);
+      color: #0f172a;
+    }
     html[data-macos-app="true"][data-theme="system"] .sidebar .security-card,
     html[data-macos-app="true"][data-theme="system"] .sidebar .lang-seg,
     html[data-macos-app="true"][data-theme="system"] .sidebar .theme-seg {
-      background: rgba(255, 255, 255, 0.42);
+      background: rgba(255, 255, 255, 0.45);
       border-color: rgba(15, 23, 42, 0.08);
     }
     html[data-macos-app="true"][data-theme="system"] .sidebar .nav-count {
       background: rgba(15, 23, 42, 0.08);
+      color: rgba(15, 23, 42, 0.72);
     }
     html[data-macos-app="true"][data-theme="system"] .sidebar .tab-btn:hover {
       background: rgba(15, 23, 42, 0.06);
+      color: #0f172a;
     }
     html[data-macos-app="true"][data-theme="system"] .sidebar .theme-opt[aria-pressed="true"],
     html[data-macos-app="true"][data-theme="system"] .sidebar .lang-opt[aria-pressed="true"] {
-      background: rgba(255, 255, 255, 0.85);
+      background: rgba(255, 255, 255, 0.88);
+      color: #0f172a;
     }
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .nav-group-label,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .brand-sub,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .security-card-sub {
+    color: rgba(15, 23, 42, 0.58);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .tab-btn,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .theme-opt,
+  html[data-macos-app="true"][data-theme="light"] .sidebar .lang-opt {
+    color: rgba(15, 23, 42, 0.80);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .tab-btn .nav-ico {
+    color: rgba(15, 23, 42, 0.56);
+  }
+  html[data-macos-app="true"][data-theme="light"] .sidebar .tab-btn[aria-selected="true"] {
+    background: rgba(2, 132, 199, 0.14);
+    border-color: rgba(2, 132, 199, 0.28);
+    color: #0f172a;
   }
   html[data-macos-app="true"][data-theme="light"] .sidebar .security-card,
   html[data-macos-app="true"][data-theme="light"] .sidebar .lang-seg,
   html[data-macos-app="true"][data-theme="light"] .sidebar .theme-seg {
-    background: rgba(255, 255, 255, 0.42);
+    background: rgba(255, 255, 255, 0.45);
     border-color: rgba(15, 23, 42, 0.08);
   }
   html[data-macos-app="true"][data-theme="light"] .sidebar .nav-count {
     background: rgba(15, 23, 42, 0.08);
+    color: rgba(15, 23, 42, 0.72);
   }
   html[data-macos-app="true"][data-theme="light"] .sidebar .tab-btn:hover {
     background: rgba(15, 23, 42, 0.06);
+    color: #0f172a;
   }
   html[data-macos-app="true"][data-theme="light"] .sidebar .theme-opt[aria-pressed="true"],
   html[data-macos-app="true"][data-theme="light"] .sidebar .lang-opt[aria-pressed="true"] {
-    background: rgba(255, 255, 255, 0.85);
+    background: rgba(255, 255, 255, 0.88);
+    color: #0f172a;
   }
   html[data-macos-app="true"] .sidebar::before {
     content: "";
@@ -490,21 +559,24 @@
   .topbar {
     position: relative;
     flex-shrink: 0;
+    min-height: 56px;
     z-index: 15;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 12px;
-    padding: 12px 22px;
+    gap: 10px 14px;
+    padding: 0 22px;
     background: var(--glass);
     border-bottom: 1px solid var(--border);
     backdrop-filter: blur(20px) saturate(160%);
     -webkit-backdrop-filter: blur(20px) saturate(160%);
+    user-select: none;
+    -webkit-user-select: none;
   }
-  .topbar-title-group { min-width: 0; flex: 1 1 180px; }
+  .topbar-title-group { min-width: 0; flex: 1 1 160px; }
   .topbar-h1 {
     margin: 0;
-    font-size: 15.5px;
+    font-size: 15px;
     font-weight: 700;
     letter-spacing: -0.02em;
     display: flex;
@@ -514,13 +586,12 @@
   }
   .topbar-h1 .pill.subtle { display: none; }
   @media (min-width: 1680px) { .topbar-h1 .pill.subtle { display: inline-flex; } }
-  .topbar-sub {
+  .topbar-sub { display: none; }
+  .content-lead {
     font-size: 12px;
     color: var(--muted);
-    margin-top: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    margin: 0 0 12px 0;
+    line-height: 1.45;
   }
   .toolbar {
     display: flex;
@@ -658,10 +729,13 @@
   }
   .kpi {
     position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-    padding: 14px 15px;
+    padding: 13px 14px;
     box-shadow: var(--shadow-sm);
     transition: border-color 160ms var(--ease-out), transform 160ms var(--ease-out);
   }
@@ -670,13 +744,16 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
   }
   .kpi-k {
     font-size: 11px;
     font-weight: 600;
     color: var(--muted);
-    letter-spacing: 0.02em;
+    letter-spacing: 0.015em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .kpi-ico {
     width: 26px;
@@ -1608,12 +1685,11 @@
     </nav>
 
     <div class="sidebar-footer">
-      <div class="security-card">
-        <div class="security-card-row">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span id="host-badge" data-i18n="sec_localhost">127.0.0.1 Localhost Only</span>
+      <div class="security-card" style="padding:7px 10px;">
+        <div class="security-card-row" style="margin-bottom:0;font-size:11px;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span id="host-badge" data-i18n="sec_localhost">127.0.0.1 · Local WAL</span>
         </div>
-        <div class="security-card-sub" data-i18n="sec_sub">Zero Plaintext Secrets · Local WAL</div>
       </div>
 
       <div class="lang-seg" role="group" aria-label="Language">
@@ -1686,6 +1762,7 @@
         <span id="conn-banner-msg" data-i18n="conn_lost">Lost connection to local Control Center server.</span>
         <button id="btn-conn-retry" class="btn sm" type="button" data-i18n="btn_retry">Retry</button>
       </div>
+      <div id="view-subtitle-lead" class="content-lead"></div>
 
       <!-- KPI STRIP -->
       <section class="kpis" aria-label="System Diagnostics">
@@ -2178,7 +2255,7 @@
       nav_resources: "Resources",
       nav_schedules: "Schedules & GC",
       nav_about: "About",
-      sec_localhost: "127.0.0.1 Localhost Only",
+      sec_localhost: "127.0.0.1 · Local WAL",
       sec_sub: "Zero Plaintext Secrets · Local WAL",
       theme_auto: "Auto",
       theme_light: "Light",
@@ -2215,14 +2292,14 @@
       th_summary: "Redacted Summary",
       btn_copy_diag: "Copy Diagnostics JSON",
       empty_watchdog: "All runtime health checks green — zero active sync freezes, stuck deferred projections, or high resource anomalies.",
-      kpi_sessions: "Canonical Sessions",
-      kpi_locks: "Active Write Locks",
+      kpi_sessions: "Sessions",
+      kpi_locks: "Active Locks",
       kpi_locks_sub: "Per-session FIFO leases",
-      kpi_conflicts: "Quarantined Conflicts",
+      kpi_conflicts: "Conflicts",
       kpi_conflicts_sub: "Unhooked concurrent edits",
-      kpi_resources: "Resources Plane",
-      kpi_resources_sub: "Skills / MCP / Rules / Plugins",
-      kpi_storage: "Memory & Storage",
+      kpi_resources: "Resources",
+      kpi_resources_sub: "Skills · MCP · Rules · Plug.",
+      kpi_storage: "Memory",
       ov_activity_title: "Live File Writes & Cross-Harness Sync Activity",
       ov_activity_desc: "Real-time preview of CAS file-op / file-batch writes, projected session files, pre-write backups, and latest cross-harness turns (metadata & hashes only, zero secrets).",
       act_all: "All",
@@ -2374,14 +2451,14 @@
       btn_cgc_exec: "确认执行跨端清理",
       btn_gc_now: "立即运行数据库清理",
       btn_dispatch: "检查并触发到期任务",
-      kpi_sessions: "规范会话数",
-      kpi_locks: "当前活跃写锁",
+      kpi_sessions: "规范会话",
+      kpi_locks: "活跃写锁",
       kpi_locks_sub: "单会话 FIFO 互斥租约",
-      kpi_conflicts: "隔离并发冲突",
+      kpi_conflicts: "并发冲突",
       kpi_conflicts_sub: "未挂钩并发写入隔离",
       kpi_resources: "资源平面",
-      kpi_resources_sub: "Skills / MCP / 规则 / 插件",
-      kpi_storage: "内存与本地存储",
+      kpi_resources_sub: "Skills · MCP · 规则 · 插件",
+      kpi_storage: "内存与存储",
       ov_activity_title: "实时文件写入与跨端同步预览",
       ov_activity_desc: "实时展示 nms file-op / file-batch 事务文件写入、跨端会话文件投影写入、写前备份快照与最新对话增量（仅记录路径/哈希元数据，绝不暴露明文密钥）。",
       act_all: "全部动态",
@@ -2547,6 +2624,8 @@
     if (vm) {
       document.getElementById("view-title").textContent = vm[0];
       document.getElementById("view-subtitle").textContent = vm[1];
+      const lead = document.getElementById("view-subtitle-lead");
+      if (lead) lead.textContent = vm[1];
     }
     if (state) renderAll();
   }
@@ -2717,8 +2796,26 @@
     if (vm) {
       document.getElementById("view-title").textContent = vm[0];
       document.getElementById("view-subtitle").textContent = vm[1];
+      const lead = document.getElementById("view-subtitle-lead");
+      if (lead) lead.textContent = vm[1];
     }
   }
+
+  // Native macOS WKWebView window drag & double-click zoom on non-interactive header/sidebar space
+  (function wireNativeWindowDrag() {
+    const interactiveSel = "button, a, input, select, textarea, option, label, .refresh-ctrl, .quick-jump, .security-card, .lang-seg, .theme-seg";
+    document.querySelectorAll(".topbar, .sidebar").forEach((region) => {
+      region.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest(interactiveSel)) return;
+        if (e.detail === 2) {
+          postNative({ action: "toggleZoom" });
+        } else {
+          postNative({ action: "startDrag" });
+        }
+      });
+    });
+  })();
 
   window.__nmsOpenAbout = function() {
     activateTab("panel-about");
