@@ -320,6 +320,21 @@ pub enum IpcRequest {
         actor_id: String,
         report: BatchFileReport,
     },
+    FeedbackStatus,
+    FeedbackSetConfig {
+        config: crate::watchdog::WatchdogFeedbackConfig,
+    },
+    FeedbackReport {
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        user_note: Option<String>,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+    },
+    FeedbackResolve {
+        fingerprint: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -508,6 +523,19 @@ pub enum IpcResponse {
     },
     FileOpsAuditRecorded {
         tx_id: String,
+    },
+    FeedbackStatusResult {
+        status: crate::watchdog::WatchdogStatusSnapshot,
+    },
+    FeedbackConfigSaved {
+        config: crate::watchdog::WatchdogFeedbackConfig,
+    },
+    FeedbackReportResult {
+        outcome: crate::watchdog::WatchdogReportOutcome,
+    },
+    FeedbackResolved {
+        fingerprint: String,
+        resolved: bool,
     },
     Error {
         code: String,
@@ -1276,6 +1304,41 @@ pub fn dispatch_ipc_request(
                 Err(e) => (err_resp(e), false),
             }
         }
+        IpcRequest::FeedbackStatus => (
+            IpcResponse::FeedbackStatusResult {
+                status: store.watchdog_status(),
+            },
+            false,
+        ),
+        IpcRequest::FeedbackSetConfig { config } => match store.save_watchdog_config(&config) {
+            Ok(saved) => (IpcResponse::FeedbackConfigSaved { config: saved }, false),
+            Err(e) => (err_resp(e), false),
+        },
+        IpcRequest::FeedbackReport {
+            fingerprint,
+            user_note,
+            dry_run,
+        } => match store.render_or_submit_feedback_report(
+            fingerprint.as_deref(),
+            user_note.as_deref(),
+            dry_run,
+            now_ms,
+        ) {
+            Ok(outcome) => (IpcResponse::FeedbackReportResult { outcome }, false),
+            Err(e) => (err_resp(e), false),
+        },
+        IpcRequest::FeedbackResolve { fingerprint } => {
+            match store.resolve_watchdog_incident(&fingerprint, now_ms) {
+                Ok(resolved) => (
+                    IpcResponse::FeedbackResolved {
+                        fingerprint,
+                        resolved,
+                    },
+                    false,
+                ),
+                Err(e) => (err_resp(e), false),
+            }
+        }
     }
 }
 
@@ -1596,6 +1659,7 @@ pub fn serve_ipc_unix_with_log(
     let mut last_watch_tick = std::time::Instant::now();
     let mut last_gc_tick = std::time::Instant::now();
     let mut last_heartbeat = std::time::Instant::now();
+    let mut watchdog = crate::watchdog::RuntimeWatchdogMonitor::new();
 
     append_daemon_log(
         log_path,
@@ -1669,8 +1733,10 @@ pub fn serve_ipc_unix_with_log(
             }
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+            let hb_now = now_epoch_ms();
+            watchdog.observe_heartbeat(&mut store, hb_now);
             let active_locks = store
-                .list_active_locks(now_epoch_ms(), &probe)
+                .list_active_locks(hb_now, &probe)
                 .map(|v| v.len())
                 .unwrap_or(0);
             let deferred = store
@@ -1680,13 +1746,13 @@ pub fn serve_ipc_unix_with_log(
             append_daemon_log(
                 log_path,
                 &serde_json::json!({
-                    "ts_ms": now_epoch_ms(),
+                    "ts_ms": hb_now,
                     "event": "daemon.heartbeat",
                     "pid": std::process::id(),
                     "ipc_handled": handled,
                     "active_locks": active_locks,
                     "deferred_projections": deferred,
-                    "rss_kib": crate::storage_gc::current_process_max_rss_kib()
+                    "rss_kib": crate::storage_gc::current_process_rss_kib()
                 }),
             );
             last_heartbeat = std::time::Instant::now();
@@ -1705,13 +1771,23 @@ pub fn serve_ipc_unix_with_log(
                     let _ = watcher.drain_fs_events();
                 }
                 let do_full = last_full_discovery.elapsed() >= full_discovery_interval;
-                if let Ok(rep) = store.run_watch_tick_with_discovery(
+                let tick_now = now_epoch_ms();
+                let tick_res = store.run_watch_tick_with_discovery(
                     eager_watch_sync,
                     do_full,
-                    now_epoch_ms(),
+                    tick_now,
                     &probe,
-                ) {
-                    log_watch_tick_if_notable(log_path, trig, t0.elapsed().as_micros(), &rep);
+                );
+                let elapsed_us = t0.elapsed().as_micros();
+                watchdog.observe_watch_tick_result(
+                    &mut store,
+                    (elapsed_us / 1000) as u64,
+                    do_full,
+                    &tick_res,
+                    tick_now,
+                );
+                if let Ok(ref rep) = tick_res {
+                    log_watch_tick_if_notable(log_path, trig, elapsed_us, rep);
                 }
                 if do_full {
                     last_full_discovery = std::time::Instant::now();
@@ -1763,13 +1839,23 @@ pub fn serve_ipc_unix_with_log(
                 };
                 pending_fs_sync = false;
                 let do_full = last_full_discovery.elapsed() >= full_discovery_interval;
-                if let Ok(rep) = store.run_watch_tick_with_discovery(
+                let tick_now = now_epoch_ms();
+                let tick_res = store.run_watch_tick_with_discovery(
                     eager_watch_sync,
                     do_full,
-                    now_epoch_ms(),
+                    tick_now,
                     &probe,
-                ) {
-                    log_watch_tick_if_notable(log_path, trig, t0.elapsed().as_micros(), &rep);
+                );
+                let elapsed_us = t0.elapsed().as_micros();
+                watchdog.observe_watch_tick_result(
+                    &mut store,
+                    (elapsed_us / 1000) as u64,
+                    do_full,
+                    &tick_res,
+                    tick_now,
+                );
+                if let Ok(ref rep) = tick_res {
+                    log_watch_tick_if_notable(log_path, trig, elapsed_us, rep);
                 }
                 if do_full {
                     last_full_discovery = std::time::Instant::now();
@@ -2022,6 +2108,8 @@ pub fn serve_ipc_unix_full(
         .map(Duration::from_secs);
     let mut last_watch_tick = std::time::Instant::now();
     let mut last_gc_tick = std::time::Instant::now();
+    let mut last_heartbeat = std::time::Instant::now();
+    let mut watchdog = crate::watchdog::RuntimeWatchdogMonitor::new();
     let mut handled = 0usize;
     loop {
         if let Some(g_int) = gc_interval {
@@ -2034,9 +2122,22 @@ pub fn serve_ipc_unix_full(
                 last_gc_tick = std::time::Instant::now();
             }
         }
+        if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+            watchdog.observe_heartbeat(&mut store, now_epoch_ms());
+            last_heartbeat = std::time::Instant::now();
+        }
         if let Some(interval) = watch_interval {
             if last_watch_tick.elapsed() >= interval {
-                let _ = store.run_watch_tick(eager_watch_sync, now_epoch_ms(), &probe);
+                let t0 = std::time::Instant::now();
+                let tick_now = now_epoch_ms();
+                let tick_res = store.run_watch_tick(eager_watch_sync, tick_now, &probe);
+                watchdog.observe_watch_tick_result(
+                    &mut store,
+                    t0.elapsed().as_millis() as u64,
+                    true,
+                    &tick_res,
+                    tick_now,
+                );
                 last_watch_tick = std::time::Instant::now();
             }
         }

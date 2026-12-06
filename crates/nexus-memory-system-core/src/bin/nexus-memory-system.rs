@@ -96,6 +96,7 @@ Subcommands:
   service-install <macos|linux|windows> <nmsd_bin> [--target-dir <dir>]
   service-uninstall <macos|linux|windows> [--target-dir <dir>]
   dashboard [--port <N>] [--token <tok>] [--db <path>]      Start interactive 127.0.0.1 Control Center & FTS5 UI
+  feedback <status|config|report|resolve> [options]         Inspect anomalies, toggle auto-feedback, or file redacted GitHub Issue
   onboard --home <dir> [--project <dir>] [--project-id <id>] [--harnesses <csv>] [--install-hooks --hook-bin <path>] [--install-service --nmsd-bin <path>] [--nms-home <dir>] [--db <path>] [--dry-run]
   snapshots [--nms-home <dir>]                            List 0600 pristine onboarding config snapshots
   detach [--nms-home <dir>] [--db <path>] [--snapshot-id <id>] [--restore-configs] [--keep-hooks] [--keep-watch-roots]
@@ -1485,6 +1486,197 @@ fn main() -> ExitCode {
                     eprintln!("cross-harness gc error: {e}");
                     return ExitCode::from(1);
                 }
+            }
+        }
+    }
+
+    if cmd == "feedback" {
+        let sub = args.get(1).map(String::as_str).unwrap_or("status");
+        let db_path = default_db_path();
+        match sub {
+            "status" => {
+                if let Ok(resp) = send_ipc_unix(&socket_path, &IpcRequest::FeedbackStatus) {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    return if matches!(resp, IpcResponse::Error { .. }) {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                }
+                match EventStore::open(&db_path) {
+                    Ok(store) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&store.watchdog_status()).unwrap()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("feedback status error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "config" => {
+                let mut store = match EventStore::open(&db_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("feedback config error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut cfg = store.load_watchdog_config();
+                let mut i = 2usize;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--enable" => {
+                            cfg.auto_report_enabled = true;
+                            i += 1;
+                        }
+                        "--disable" => {
+                            cfg.auto_report_enabled = false;
+                            i += 1;
+                        }
+                        "--repo" if i + 1 < args.len() => {
+                            cfg.repo = args[i + 1].clone();
+                            i += 2;
+                        }
+                        "--cooldown-secs" if i + 1 < args.len() => {
+                            if let Ok(v) = args[i + 1].parse::<u64>() {
+                                cfg.cooldown_secs = v;
+                            }
+                            i += 2;
+                        }
+                        "--deferred-stuck-hours" if i + 1 < args.len() => {
+                            if let Ok(v) = args[i + 1].parse::<u64>() {
+                                cfg.deferred_stuck_hours = v;
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if let Ok(resp) = send_ipc_unix(
+                    &socket_path,
+                    &IpcRequest::FeedbackSetConfig {
+                        config: cfg.clone(),
+                    },
+                ) {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    return if matches!(resp, IpcResponse::Error { .. }) {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                }
+                match store.save_watchdog_config(&cfg) {
+                    Ok(saved) => {
+                        println!("{}", serde_json::to_string_pretty(&saved).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("feedback config error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "report" => {
+                let mut fp: Option<String> = None;
+                let mut note: Option<String> = None;
+                let mut dry_run = true;
+                let mut i = 2usize;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--fingerprint" if i + 1 < args.len() => {
+                            fp = Some(args[i + 1].clone());
+                            i += 2;
+                        }
+                        "--note" if i + 1 < args.len() => {
+                            note = Some(args[i + 1].clone());
+                            i += 2;
+                        }
+                        "--submit" => {
+                            dry_run = false;
+                            i += 1;
+                        }
+                        "--dry-run" => {
+                            dry_run = true;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if let Ok(resp) = send_ipc_unix(
+                    &socket_path,
+                    &IpcRequest::FeedbackReport {
+                        fingerprint: fp.clone(),
+                        user_note: note.clone(),
+                        dry_run,
+                    },
+                ) {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    return if matches!(resp, IpcResponse::Error { .. }) {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                }
+                match EventStore::open(&db_path).and_then(|mut s| {
+                    s.render_or_submit_feedback_report(
+                        fp.as_deref(),
+                        note.as_deref(),
+                        dry_run,
+                        now_epoch_ms(),
+                    )
+                }) {
+                    Ok(out) => {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("feedback report error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "resolve" => {
+                let Some(fp) = args.get(2).cloned() else {
+                    eprintln!("usage: nexus-memory-system feedback resolve <fingerprint>");
+                    return ExitCode::from(64);
+                };
+                if let Ok(resp) = send_ipc_unix(
+                    &socket_path,
+                    &IpcRequest::FeedbackResolve {
+                        fingerprint: fp.clone(),
+                    },
+                ) {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    return ExitCode::SUCCESS;
+                }
+                match EventStore::open(&db_path)
+                    .and_then(|mut s| s.resolve_watchdog_incident(&fp, now_epoch_ms()))
+                {
+                    Ok(resolved) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "fingerprint": fp, "resolved": resolved })
+                            )
+                            .unwrap()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("feedback resolve error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            _ => {
+                eprintln!(
+                    "usage: nexus-memory-system feedback <status|config|report|resolve> [options]"
+                );
+                return ExitCode::from(64);
             }
         }
     }

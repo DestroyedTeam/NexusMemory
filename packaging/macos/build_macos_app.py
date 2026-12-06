@@ -53,6 +53,10 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     var window: NSWindow?
     var webView: WKWebView?
+    var windowBackdropView: NSVisualEffectView?
+    var sidebarGlassView: NSView?
+    var isLiquidGlassActive: Bool = false
+    var isControlCenterMode: Bool = true
     var statusItem: NSStatusItem?
     var daemonStatusItem: NSMenuItem?
     var daemonProcess: Process?
@@ -344,7 +348,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         showWindow(url: url, title: "Nexus Memory — Offline Migration Console (v0.0.1)")
     }
 
+    private func makeSidebarGlassView(frame: NSRect) -> NSView {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.style = .regular
+            glass.cornerRadius = 16
+            self.isLiquidGlassActive = true
+            return glass
+        }
+        #endif
+        let vfx = NSVisualEffectView(frame: frame)
+        vfx.material = .sidebar
+        vfx.blendingMode = .behindWindow
+        vfx.state = .followsWindowActiveState
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = 16
+        vfx.layer?.masksToBounds = true
+        self.isLiquidGlassActive = false
+        return vfx
+    }
+
+    private func layoutSidebarGlass() {
+        guard let content = window?.contentView, let glass = sidebarGlassView else { return }
+        let b = content.bounds
+        let show = isControlCenterMode && b.width > 900
+        glass.isHidden = !show
+        if show {
+            glass.frame = NSRect(x: 8, y: 8, width: 236, height: max(0, b.height - 16))
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        layoutSidebarGlass()
+    }
+
+    private func applyWindowAppearance(_ mode: String) {
+        guard let w = window else { return }
+        switch mode {
+        case "light":
+            w.appearance = NSAppearance(named: .aqua)
+        case "dark":
+            w.appearance = NSAppearance(named: .darkAqua)
+        default:
+            w.appearance = nil
+        }
+    }
+
     private func showWindow(url: URL, title: String) {
+        isControlCenterMode = (liveDashboardURL != nil && url == liveDashboardURL)
         if window == nil {
             let rect = NSRect(x: 0, y: 0, width: 1260, height: 820)
             let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -354,21 +406,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             w.titlebarAppearsTransparent = true
             w.isMovableByWindowBackground = true
             w.minSize = NSSize(width: 980, height: 640)
-            w.backgroundColor = NSColor(calibratedRed: 0.031, green: 0.043, blue: 0.071, alpha: 1.0)
-            w.appearance = NSAppearance(named: .darkAqua)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.appearance = nil
             w.delegate = self
             w.center()
 
+            let content = w.contentView!
+            let backdrop = NSVisualEffectView(frame: content.bounds)
+            backdrop.autoresizingMask = [.width, .height]
+            backdrop.material = .underWindowBackground
+            backdrop.blendingMode = .behindWindow
+            backdrop.state = .followsWindowActiveState
+            content.addSubview(backdrop)
+            self.windowBackdropView = backdrop
+
+            let glass = makeSidebarGlassView(frame: NSRect(x: 8, y: 8, width: 236, height: max(0, content.bounds.height - 16)))
+            content.addSubview(glass)
+            self.sidebarGlassView = glass
+
             let cfg = WKWebViewConfiguration()
             cfg.userContentController.add(self, name: "nexusNative")
-            let wv = WKWebView(frame: w.contentView!.bounds, configuration: cfg)
+            let glassMode = self.isLiquidGlassActive ? "liquid-glass" : "vibrancy"
+            let initJs = "document.documentElement.dataset.macosApp='true';document.documentElement.dataset.macosGlass='\(glassMode)';"
+            cfg.userContentController.addUserScript(WKUserScript(source: initJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+
+            let wv = WKWebView(frame: content.bounds, configuration: cfg)
             wv.autoresizingMask = [.width, .height]
             wv.setValue(false, forKey: "drawsBackground")
             wv.navigationDelegate = self
-            w.contentView?.addSubview(wv)
+            content.addSubview(wv)
             self.window = w
             self.webView = wv
         }
+        layoutSidebarGlass()
         window?.title = title
         webView?.load(URLRequest(url: url))
         window?.makeKeyAndOrderFront(nil)
@@ -421,8 +492,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "nexusNative",
               let body = message.body as? [String: Any],
-              let action = body["action"] as? String, action == "pick",
-              let win = window else { return }
+              let action = body["action"] as? String else { return }
+        if action == "theme" {
+            let mode = (body["mode"] as? String) ?? "system"
+            applyWindowAppearance(mode)
+            return
+        }
+        if action == "openExternal" {
+            if let urlStr = body["url"] as? String,
+               let url = URL(string: urlStr),
+               let scheme = url.scheme?.lowercased(),
+               (scheme == "https" || scheme == "http") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        guard action == "pick", let win = window else { return }
         let mode = (body["mode"] as? String) ?? "file"
         let panel = NSOpenPanel()
         panel.canChooseFiles = (mode != "dir")
