@@ -1,6 +1,6 @@
 [project]
 name = "nexus-memory-migrate"
-version = "1.5.0"
+version = "1.5.1"
 description = "Nexus Memory Migrate — standalone, local-first, deterministic, loss-aware migration across AI agent Harnesses (Projects, Section Groups, Session DAGs, Assets, Skills, and sanitized MCP configs)"
 readme = "README.md"
 requires-python = ">=3.11"
