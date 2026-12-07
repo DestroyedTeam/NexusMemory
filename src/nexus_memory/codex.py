@@ -403,6 +403,16 @@ def _parse_thread_from_history_sqlite(
         elif itype in {"agentMessage", "assistantMessage"}:
             role, ev = "assistant", "message"
             text = content_text(obj.get("content", obj.get("text", "")))
+        elif itype in {"reasoning", "thinking"}:
+            role, ev = "thinking", "thinking"
+            value = obj.get("summary", obj.get("content", obj.get("text", "")))
+            text = content_text(value)
+        elif itype in {"commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "web_search_call"}:
+            role, ev = "tool_call", "tool_use"
+            text = content_text(obj.get("command", obj.get("name", obj.get("text", itype))))
+        elif itype in {"fileChange", "file_change"}:
+            role, ev = "tool_result", "tool_result"
+            text = content_text(obj.get("output", obj.get("content", obj.get("text", ""))))
         elif itype == "subAgentActivity":
             role, ev = "system", "subagent_activity"
             text = f"subagent:{obj.get('kind', '')} {obj.get('agentThreadId', '')}".strip()
@@ -907,6 +917,10 @@ def build_codex_rollouts(
             "thread_source": "user",
             "model_provider": model_provider,
         }
+        for key in ("project_id", "project_name", "section_id", "section_name", "parent_session_id"):
+            value = graph.metadata.get(key)
+            if value:
+                meta_payload[key] = value
         records: list[dict[str, Any]] = [
             {
                 "timestamp": now_iso,
@@ -1059,6 +1073,15 @@ def build_codex_rollouts(
                     }
                 )
                 source_node_ids.append(node.node_id)
+            elif node.role == "thinking":
+                if active_turn_id is None:
+                    _open_turn(ts)
+                _append_rec({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": node.text}], "content": node.text},
+                })
+                source_node_ids.append(node.node_id)
             elif node.role == "assistant":
                 if node.text.strip():
                     if active_turn_id is None:
@@ -1115,9 +1138,9 @@ def build_codex_rollouts(
                     for blk in node.content:
                         if isinstance(blk, dict) and blk.get("type") == "tool_use":
                             cid = str(blk.get("id") or blk.get("call_id") or "")
+                            raw_args = blk.get("input", blk.get("arguments", {}))
+                            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
                             if cid and cid in paired_call_ids:
-                                raw_args = blk.get("input", blk.get("arguments", {}))
-                                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
                                 _append_rec(
                                     {
                                         "timestamp": ts,
@@ -1132,13 +1155,14 @@ def build_codex_rollouts(
                                 )
                                 if node.node_id not in source_node_ids:
                                     source_node_ids.append(node.node_id)
-                            else:
+                            elif cid:
                                 dropped_unpaired_tools += 1
+                                _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_call", "function_call": {"name": str(blk.get("name") or "tool"), "arguments": args_str, "call_id": cid}}})
             elif node.role == "tool_call" and isinstance(node.content, dict):
                 cid = str(node.content.get("call_id") or node.content.get("id") or "")
+                raw_args = node.content.get("arguments", node.content.get("input", {}))
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
                 if cid and cid in paired_call_ids:
-                    raw_args = node.content.get("arguments", node.content.get("input", {}))
-                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
                     _append_rec(
                         {
                             "timestamp": ts,
@@ -1152,15 +1176,16 @@ def build_codex_rollouts(
                         }
                     )
                     source_node_ids.append(node.node_id)
-                else:
+                elif cid:
                     dropped_unpaired_tools += 1
+                    _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_call", "function_call": {"name": str(node.content.get("name") or "tool"), "arguments": args_str, "call_id": cid}}})
             elif node.role in {"tool_result", "tool"}:
                 emitted_any = False
                 if isinstance(node.content, dict):
                     cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
+                    out_val = node.content.get("output", node.content.get("content", node.text))
+                    out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
                     if cid and cid in paired_call_ids:
-                        out_val = node.content.get("output", node.content.get("content", node.text))
-                        out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
                         _append_rec(
                             {
                                 "timestamp": ts,
@@ -1174,13 +1199,17 @@ def build_codex_rollouts(
                         )
                         source_node_ids.append(node.node_id)
                         emitted_any = True
+                    elif cid:
+                        dropped_unpaired_tools += 1
+                        _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_result", "function_call_output": {"call_id": cid, "output": out_str}}})
+                        emitted_any = True
                 elif isinstance(node.content, list):
                     for blk in node.content:
                         if isinstance(blk, dict) and blk.get("type") == "tool_result":
                             cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
+                            out_val = blk.get("content", blk.get("output", node.text))
+                            out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
                             if cid and cid in paired_call_ids:
-                                out_val = blk.get("content", blk.get("output", node.text))
-                                out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
                                 _append_rec(
                                     {
                                         "timestamp": ts,
@@ -1193,10 +1222,18 @@ def build_codex_rollouts(
                                     }
                                 )
                                 emitted_any = True
+                            elif cid:
+                                dropped_unpaired_tools += 1
+                                _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_result", "function_call_output": {"call_id": cid, "output": out_str}}})
+                                emitted_any = True
                     if emitted_any:
                         source_node_ids.append(node.node_id)
                 if not emitted_any:
-                    dropped_unpaired_tools += 1
+                    # Keep a malformed/unpaired result as a synthetic call id
+                    # rather than silently dropping an observable event.
+                    cid = str((node.content or {}).get("call_id") if isinstance(node.content, dict) else "") or f"nexus-result-{node.node_id}"
+                    _append_rec({"timestamp": ts, "type": "response_item", "payload": {"type": "function_call_output", "call_id": cid, "output": node.text}})
+                    source_node_ids.append(node.node_id)
 
         _close_turn(last_ts)
 
@@ -1312,6 +1349,24 @@ def merge_codex_state5_and_history_batch(
         turns: list[dict[str, Any]] = []
         cur_turn: dict[str, Any] | None = None
         for idx, obj in enumerate(objs):
+            if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
+                p = obj["payload"]
+                pt = str(p.get("type") or "")
+                if pt in {"reasoning", "function_call", "function_call_output", "custom_tool_call", "web_search_call"}:
+                    if cur_turn is None:
+                        turn_id = str(uuid.uuid4())
+                        cur_turn = {"turn_id": turn_id, "rollout_ordinal": idx, "rollout_byte_offset": byte_offsets[idx][0], "rollout_end_ordinal": idx, "rollout_end_byte_offset": byte_offsets[idx][1], "started_at": int(now_ms / 1000), "completed_at": int(now_ms / 1000), "duration_ms": 0, "first_user_item_id": "", "final_agent_item_id": None, "items": []}
+                    item_id = str(p.get("id") or p.get("call_id") or uuid.uuid4())
+                    if pt == "reasoning":
+                        item_type = "reasoning"
+                    elif pt in {"web_search_call"}:
+                        item_type = "dynamicToolCall"
+                    elif pt in {"function_call", "custom_tool_call"}:
+                        item_type = "commandExecution" if str(p.get("name") or "").lower() in {"bash", "shell", "run_command", "exec_command", "command_execution"} else "mcpToolCall"
+                    else:
+                        item_type = "commandExecution"
+                    cur_turn["items"].append({"item_id": item_id, "rollout_ordinal": idx, "created_at_ms": now_ms, "started_at_ms": now_ms, "completed_at_ms": now_ms, "item_type": item_type, "item_json": json.dumps({**p, "type": item_type}, ensure_ascii=False)})
+                continue
             if obj.get("type") != "event_msg" or not isinstance(obj.get("payload"), dict):
                 continue
             p = obj["payload"]
@@ -1425,6 +1480,37 @@ def merge_codex_state5_and_history_batch(
                         if ppath == ent["cwd"] or (ent_canon and p_canon == ent_canon):
                             matched_pid = pid
                             break
+                    # Writers place source-qualified Project/Section metadata in
+                    # session_meta.  Materialize the native registry rows when a
+                    # target fixture did not already contain them.
+                    try:
+                        first_obj = json.loads(Path(ent["rollout_path"]).read_text(encoding="utf-8").splitlines()[0])
+                        sm = first_obj.get("payload") if isinstance(first_obj, dict) else {}
+                    except (OSError, ValueError, IndexError):
+                        sm = {}
+                    source_pid = str((sm or {}).get("project_id") or "").strip()
+                    source_pname = str((sm or {}).get("project_name") or Path(ent["cwd"]).name or source_pid or "Project")
+                    if source_pid and "projects" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                        pcols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
+                        vals = {"id": source_pid, "name": source_pname}
+                        active = [k for k in vals if k in pcols]
+                        if active:
+                            conn.execute(f"INSERT OR IGNORE INTO projects ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
+                        if "project_roots" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table")}:
+                            rcols = {r[1] for r in conn.execute("PRAGMA table_info(project_roots)")}
+                            rv = {"project_id": source_pid, "path": ent["cwd"]}
+                            ra = [k for k in rv if k in rcols]
+                            if ra:
+                                conn.execute(f"INSERT OR IGNORE INTO project_roots ({','.join(ra)}) VALUES ({','.join('?' for _ in ra)})", [rv[k] for k in ra])
+                        matched_pid = matched_pid or source_pid
+                    section_id = str((sm or {}).get("section_id") or "").strip()
+                    section_name = str((sm or {}).get("section_name") or section_id).strip()
+                    if section_id and "thread_sections" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table")}:
+                        scols = {r[1] for r in conn.execute("PRAGMA table_info(thread_sections)")}
+                        sv = {"id": section_id, "name": section_name}
+                        sa = [k for k in sv if k in scols]
+                        if sa:
+                            conn.execute(f"INSERT OR IGNORE INTO thread_sections ({','.join(sa)}) VALUES ({','.join('?' for _ in sa)})", [sv[k] for k in sa])
                     sec = now_ms // 1000
                     col_vals: dict[str, Any] = {
                         "id": ent["thread_id"],
@@ -1453,6 +1539,8 @@ def merge_codex_state5_and_history_batch(
                     }
                     if matched_pid:
                         col_vals["project_id"] = matched_pid
+                    if section_id:
+                        col_vals["thread_section_id"] = section_id
                     if profile["creator_user_id"]:
                         col_vals["creator_user_id"] = profile["creator_user_id"]
                     if profile["creator_account_id"]:
@@ -1526,6 +1614,13 @@ def merge_codex_state5_and_history_batch(
 def _message_payload(record_type: Any, payload: dict[str, Any]) -> tuple[str | None, Any, str]:
     if record_type == "response_item":
         item_type = payload.get("type")
+        if item_type == "reasoning":
+            summary = payload.get("summary") or payload.get("content") or payload.get("text") or ""
+            if isinstance(summary, list):
+                summary = "\n".join(content_text(v) for v in summary)
+            return "thinking", summary, "thinking"
+        if item_type in {"web_search_call", "webSearch"}:
+            return "tool_call", payload, "tool_use"
         if item_type == "message":
             role = payload.get("role")
             if not role:
@@ -1544,6 +1639,9 @@ def _message_payload(record_type: Any, payload: dict[str, Any]) -> tuple[str | N
         return None, None, "message"
     if record_type == "event_msg":
         event_type = payload.get("type")
+        if event_type in {"reasoning", "thinking"}:
+            value = payload.get("summary", payload.get("content", payload.get("text", "")))
+            return "thinking", value, "thinking"
         if event_type in {"user_message", "user_input"}:
             return "user", payload.get("message", payload.get("text")), "message"
         if event_type in {"agent_message", "assistant_message"}:

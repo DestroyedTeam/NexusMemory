@@ -522,21 +522,23 @@ def parse_antigravity_brain_dir(
         idx, (cpath, csum) = idx_item
         try:
             if cpath.is_file() and cpath.suffix == ".db":
-                from .antigravity_native import read_antigravity_conv_db_turns
+                from .antigravity_native import read_antigravity_conv_db_steps
 
-                turns, db_meta = read_antigravity_conv_db_turns(cpath)
-                if not turns:
+                steps, db_meta = read_antigravity_conv_db_steps(cpath)
+                if not steps:
                     return idx, None
                 raw_items = [
                     {
-                        "node_id": f"agdb-{t['idx']}",
+                        "node_id": f"agdb-{t['idx']}-{sub_idx}",
                         "role": t["role"],
                         "text": t["text"],
                         "timestamp": t["timestamp"],
-                        "content": t["text"],
+                        "content": t.get("content", t["text"]),
                         "raw_record": t,
+                        "event_type": t.get("event_type", "message"),
+                        "parent_tool_use_id": t.get("call_id") if t["role"] == "tool_result" else None,
                     }
-                    for t in turns
+                    for sub_idx, t in enumerate(steps)
                 ]
                 nodes, roots, active = _chain_linear(raw_items)
                 sd = csum or {}
@@ -556,7 +558,8 @@ def parse_antigravity_brain_dir(
                         "project_name": sd.get("project_name") or (Path(ws).name if ws else None),
                         "parent_session_id": sd.get("parent_session_id"),
                         "nesting_depth": int(sd.get("nesting_depth") or 0),
-                        "section_id": sd.get("section_id"),
+                        "section_id": sd.get("section_id") or sd.get("group_id"),
+                        "group_id": sd.get("group_id") or sd.get("section_id"),
                         "source_file": cpath.name,
                     },
                     raw_source={"conv_db": cpath.name},
@@ -612,7 +615,11 @@ def build_antigravity_sessions(
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     for branch_index, path in enumerate(paths, 1):
-        turns, merged, _ = _coalesce_alternating_turns(path)
+        # Keep every canonical event in transcript order.  The old alternating
+        # projection dropped thinking/tool records before the native writer ever
+        # saw them; Antigravity's transcript format is capable of carrying them.
+        turns = [node for node in path if node.text.strip() or node.role in {"tool_call", "tool_result"}]
+        merged = 0
         conv_id = str(uuid.uuid4())
         title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
         if len(paths) > 1:
@@ -620,10 +627,10 @@ def build_antigravity_sessions(
 
         records: list[dict[str, Any]] = []
         source_node_ids: list[str] = []
-        for idx, t in enumerate(turns):
-            ts = t["timestamp"] if isinstance(t["timestamp"], str) and t["timestamp"] else now_iso
-            body = "\n\n".join(t["texts"])
-            if t["role"] == "user":
+        for idx, node in enumerate(turns):
+            ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
+            body = node.text
+            if node.role == "user":
                 records.append(
                     {
                         "step_index": idx,
@@ -634,6 +641,14 @@ def build_antigravity_sessions(
                         "content": f"<USER_REQUEST>\n{body}\n</USER_REQUEST>",
                     }
                 )
+            elif node.role == "thinking":
+                records.append({"step_index": idx, "type": "THINKING", "created_at": ts, "source": "planner", "status": "DONE", "content": body})
+            elif node.role == "tool_call":
+                content = node.content if isinstance(node.content, dict) else {}
+                records.append({"step_index": idx, "type": "TOOL_CALL", "created_at": ts, "source": "planner", "status": "DONE", "call_id": content.get("call_id") or content.get("id"), "tool": content.get("name") or content.get("tool_name"), "arguments": content.get("arguments", content.get("input", {}))})
+            elif node.role in {"tool_result", "tool"}:
+                content = node.content if isinstance(node.content, dict) else {}
+                records.append({"step_index": idx, "type": "TOOL_RESULT", "created_at": ts, "source": "tool", "status": "DONE", "call_id": content.get("call_id") or content.get("tool_use_id"), "tool": content.get("tool") or content.get("tool_name"), "content": content.get("output", body), "exit_code": content.get("exit_code"), "is_error": content.get("is_error", False)})
             else:
                 records.append(
                     {
@@ -645,7 +660,7 @@ def build_antigravity_sessions(
                         "content": body,
                     }
                 )
-            source_node_ids.extend(t["source_node_ids"])
+            source_node_ids.append(node.node_id)
 
         meta_payload = {
             "conversation_id": conv_id,

@@ -158,11 +158,49 @@ fn pb_first_str(fields: &[(u32, PbValue)], target_field: u32) -> Option<String> 
     None
 }
 
+fn pb_first_str_raw(fields: &[(u32, PbValue)], target_field: u32) -> Option<String> {
+    for (f, v) in fields {
+        if *f == target_field {
+            if let PbValue::Bytes(b) = v {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn pb_first_bytes(fields: &[(u32, PbValue)], target_field: u32) -> Option<&[u8]> {
     for (f, v) in fields {
         if *f == target_field {
             if let PbValue::Bytes(b) = v {
                 return Some(b.as_slice());
+            }
+        }
+    }
+    None
+}
+
+fn pb_all_bytes(fields: &[(u32, PbValue)], target_field: u32) -> Vec<&[u8]> {
+    fields
+        .iter()
+        .filter_map(|(f, v)| {
+            if *f == target_field {
+                if let PbValue::Bytes(b) = v {
+                    return Some(b.as_slice());
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn pb_first_varint(fields: &[(u32, PbValue)], target_field: u32) -> Option<u64> {
+    for (f, v) in fields {
+        if *f == target_field {
+            if let PbValue::Varint(n) = v {
+                return Some(*n);
             }
         }
     }
@@ -298,12 +336,93 @@ pub fn encode_trajectory_metadata_blob(
     out
 }
 
-fn encode_step_metadata_pb(step_uuid: &str, ts_ms: i64, source_code: u64) -> Vec<u8> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityToolCallSpec {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityWriteGenericTool {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub output: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub exit_code: Option<i64>,
+    pub is_error: bool,
+    pub summary: Option<String>,
+    pub verb: Option<String>,
+    pub icon: Option<String>,
+    pub category: Option<String>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AntigravityWriteStep {
+    UserInput {
+        text: String,
+        timestamp: String,
+    },
+    PlannerResponse {
+        text: String,
+        thinking: Option<String>,
+        tool_calls: Vec<AntigravityToolCallSpec>,
+        phase_code: u64, // 1 = commentary, 2 = final/tool-calling
+        timestamp: String,
+    },
+    GenericTool(AntigravityWriteGenericTool),
+}
+
+fn encode_tool_call_pb(tc: &AntigravityToolCallSpec) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_field_bytes(1, &encode_timestamp_ms(ts_ms), &mut out);
-    encode_field_varint(3, source_code, &mut out);
-    encode_field_str(12, step_uuid, &mut out);
+    if !tc.call_id.is_empty() {
+        encode_field_str(1, &tc.call_id, &mut out);
+    }
+    if !tc.tool_name.is_empty() {
+        encode_field_str(2, &tc.tool_name, &mut out);
+    }
+    if !tc.arguments_json.is_empty() {
+        encode_field_str(3, &tc.arguments_json, &mut out);
+    }
     out
+}
+
+fn encode_step_metadata_with_tool_pb(
+    step_uuid: &str,
+    ts_ms: i64,
+    source_code: u64,
+    tool_call: Option<&AntigravityToolCallSpec>,
+) -> Vec<u8> {
+    let ts_pb = encode_timestamp_ms(ts_ms);
+    let mut out = Vec::new();
+    encode_field_bytes(1, &ts_pb, &mut out);
+    encode_field_varint(3, source_code, &mut out);
+    if let Some(tc) = tool_call {
+        let tc_pb = encode_tool_call_pb(tc);
+        encode_field_bytes(4, &tc_pb, &mut out);
+    }
+    encode_field_bytes(6, &ts_pb, &mut out); // viewable_at
+    encode_field_bytes(7, &ts_pb, &mut out); // finished_generating_at
+    encode_field_bytes(8, &ts_pb, &mut out); // completed_at
+    encode_field_str(12, step_uuid, &mut out);
+    encode_field_bytes(32, &ts_pb, &mut out); // started_at
+    if let Some(tc) = tool_call {
+        let low = tc.tool_name.to_ascii_lowercase();
+        let tool_source = if low.starts_with("mcp_") || low.contains("mcp") {
+            3u64
+        } else {
+            1u64
+        };
+        encode_field_varint(38, tool_source, &mut out);
+    }
+    out
+}
+
+fn encode_step_metadata_pb(step_uuid: &str, ts_ms: i64, source_code: u64) -> Vec<u8> {
+    encode_step_metadata_with_tool_pb(step_uuid, ts_ms, source_code, None)
 }
 
 pub fn encode_user_step_blobs(text: &str, step_uuid: &str, ts_ms: i64) -> (Vec<u8>, Vec<u8>) {
@@ -324,11 +443,44 @@ pub fn encode_user_step_blobs(text: &str, step_uuid: &str, ts_ms: i64) -> (Vec<u
 }
 
 pub fn encode_planner_step_blobs(text: &str, step_uuid: &str, ts_ms: i64) -> (Vec<u8>, Vec<u8>) {
+    encode_planner_step_blobs_rich(text, None, &[], None, 2, step_uuid, ts_ms)
+}
+
+pub fn encode_planner_step_blobs_rich(
+    text: &str,
+    thinking: Option<&str>,
+    tool_calls: &[AntigravityToolCallSpec],
+    message_id: Option<&str>,
+    phase_code: u64,
+    step_uuid: &str,
+    ts_ms: i64,
+) -> (Vec<u8>, Vec<u8>) {
     let meta = encode_step_metadata_pb(step_uuid, ts_ms, 2);
     let mut planner = Vec::new();
-    encode_field_str(1, text, &mut planner);
-    encode_field_str(8, text, &mut planner);
-    encode_field_varint(12, 2, &mut planner);
+    if !text.is_empty() {
+        encode_field_str(1, text, &mut planner);
+    }
+    let mut has_thinking = false;
+    if let Some(th) = thinking.map(str::trim).filter(|s| !s.is_empty()) {
+        encode_field_str(3, th, &mut planner);
+        has_thinking = true;
+    }
+    if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
+        encode_field_str(6, mid, &mut planner);
+    }
+    for tc in tool_calls {
+        let tc_pb = encode_tool_call_pb(tc);
+        encode_field_bytes(7, &tc_pb, &mut planner);
+    }
+    if !text.is_empty() {
+        encode_field_str(8, text, &mut planner);
+    }
+    if has_thinking {
+        let mut dur = Vec::new();
+        encode_field_varint(1, 1, &mut dur);
+        encode_field_bytes(11, &dur, &mut planner);
+    }
+    encode_field_varint(12, phase_code, &mut planner);
 
     let mut payload = Vec::new();
     encode_field_varint(1, 15, &mut payload);
@@ -336,6 +488,217 @@ pub fn encode_planner_step_blobs(text: &str, step_uuid: &str, ts_ms: i64) -> (Ve
     encode_field_bytes(5, &meta, &mut payload);
     encode_field_bytes(20, &planner, &mut payload);
     (meta, payload)
+}
+
+pub fn is_shell_tool_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "run_command"
+            | "bash"
+            | "shell"
+            | "shell_command"
+            | "exec_command"
+            | "commandexecution"
+            | "command_execution"
+            | "execute_command"
+            | "terminal"
+    )
+}
+
+pub fn extract_command_from_args(args_json: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(args_json).ok()?;
+    let obj = val.as_object()?;
+    for key in ["CommandLine", "command", "cmd", "script"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn infer_tool_display_meta(tool_name: &str) -> (&'static str, &'static str, &'static str) {
+    let low = tool_name.trim().to_ascii_lowercase();
+    if is_shell_tool_name(&low) {
+        ("Ran", "terminal", "terminal")
+    } else if low.contains("edit") || low.contains("patch") || low.contains("replace") {
+        ("Edited", "edit_document", "files")
+    } else if low.contains("write") || low.contains("create") {
+        ("Created", "edit", "edits")
+    } else if low.contains("read") || low.contains("view") || low.contains("cat") {
+        ("Analyzed", "description", "files")
+    } else if low.contains("search")
+        || low.contains("grep")
+        || low.contains("find")
+        || low.contains("glob")
+    {
+        ("Searched", "travel_explore", "actions")
+    } else if low.starts_with("mcp_") || low.contains("mcp") {
+        ("MCP", "extension", "actions")
+    } else {
+        ("Executed", "build", "actions")
+    }
+}
+
+/// Encode a native Antigravity 2.x `step_type = 132` (`GENERIC_TOOL`) step with full tool call
+/// metadata (`f5.f4`), key-value params (`f140.f1`), raw output (`f140.f2.f1`), and native UI
+/// renderable display card (`f140.f2.f3` — terminal `RunCommand` `f10.f3` for shell executions
+/// and structured Markdown `**Arguments** / **Result**` `f10.f1` for file/MCP/search/edit tools).
+pub fn encode_generic_tool_step_blobs(
+    tool: &AntigravityWriteGenericTool,
+    step_uuid: &str,
+    ts_ms: i64,
+    fallback_folder_uri: &str,
+) -> (i64, Vec<u8>, Vec<u8>) {
+    let tc_spec = AntigravityToolCallSpec {
+        call_id: tool.call_id.clone(),
+        tool_name: tool.tool_name.clone(),
+        arguments_json: tool.arguments_json.clone(),
+    };
+    let meta = encode_step_metadata_with_tool_pb(step_uuid, ts_ms, 2, Some(&tc_spec));
+    let status_code: i64 = if tool.is_error || tool.exit_code.unwrap_or(0) != 0 {
+        7
+    } else {
+        3
+    };
+
+    let (def_verb, def_icon, def_cat) = infer_tool_display_meta(&tool.tool_name);
+    let verb = tool
+        .verb
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(def_verb);
+    let icon = tool
+        .icon
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(def_icon);
+    let category = tool
+        .category
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(def_cat);
+
+    let cmd_opt = tool
+        .command
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| extract_command_from_args(&tool.arguments_json));
+    let is_terminal = is_shell_tool_name(&tool.tool_name) || cmd_opt.is_some();
+
+    let mut f140 = Vec::new();
+    // 1. Key-value params (`f140.f1` repeated)
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tool.arguments_json) {
+        for (k, v) in map.iter().take(12) {
+            let v_str = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let capped: String = v_str.chars().take(4096).collect();
+            let mut kv = Vec::new();
+            encode_field_str(1, k, &mut kv);
+            encode_field_str(2, &capped, &mut kv);
+            encode_field_bytes(1, &kv, &mut f140);
+        }
+    }
+
+    // 2. Display card (`f140.f2.f3`)
+    let mut f3_display = Vec::new();
+    encode_field_str(5, verb, &mut f3_display);
+    encode_field_str(6, icon, &mut f3_display);
+    encode_field_str(7, category, &mut f3_display);
+
+    let title_str = tool
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(cmd_opt.as_deref())
+        .unwrap_or(&tool.tool_name);
+    let title_short: String = title_str.chars().take(240).collect();
+    let mut f9_title = Vec::new();
+    encode_field_str(1, &title_short, &mut f9_title);
+    encode_field_bytes(9, &f9_title, &mut f3_display);
+
+    let mut f10_detail = Vec::new();
+    let mut run_cmd_any_pb: Option<Vec<u8>> = None;
+    if is_terminal {
+        let cmd_text = cmd_opt.unwrap_or_else(|| tool.tool_name.clone());
+        let cwd_uri = tool
+            .cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(encode_antigravity_file_uri)
+            .unwrap_or_else(|| fallback_folder_uri.to_string());
+        let exit_code = tool.exit_code.unwrap_or(if tool.is_error { 1 } else { 0 });
+        let mut f10_f3 = Vec::new();
+        encode_field_str(1, &cmd_text, &mut f10_f3);
+        if !cwd_uri.is_empty() {
+            encode_field_str(2, &cwd_uri, &mut f10_f3);
+        }
+        encode_field_varint(3, exit_code.max(0) as u64, &mut f10_f3);
+        if !tool.output.is_empty() {
+            encode_field_str(4, &tool.output, &mut f10_f3);
+        }
+        encode_field_bytes(3, &f10_f3, &mut f10_detail);
+
+        // `f140.f2.f6` Any (`type.googleapis.com/exa.cortex.core.tools.RunCommand`)
+        let mut rc_inner = Vec::new();
+        encode_field_str(5, "zsh", &mut rc_inner);
+        encode_field_str(6, &cmd_text, &mut rc_inner);
+        let mut any_msg = Vec::new();
+        encode_field_str(
+            1,
+            "type.googleapis.com/exa.cortex.core.tools.RunCommand",
+            &mut any_msg,
+        );
+        encode_field_bytes(2, &rc_inner, &mut any_msg);
+        run_cmd_any_pb = Some(any_msg);
+    } else {
+        // Native Antigravity Markdown card (`f10.f1`)
+        let pretty_args = serde_json::from_str::<Value>(&tool.arguments_json)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| tool.arguments_json.clone());
+        let mut md = String::new();
+        if !pretty_args.trim().is_empty() && pretty_args.trim() != "{}" {
+            md.push_str("**Arguments**\n```json\n");
+            md.push_str(&pretty_args);
+            md.push_str("\n```");
+        }
+        if !tool.output.trim().is_empty() {
+            if !md.is_empty() {
+                md.push_str("\n\n");
+            }
+            md.push_str("**Result**\n```\n");
+            md.push_str(&tool.output);
+            md.push_str("\n```");
+        }
+        if md.is_empty() {
+            md.push_str(&format!("`{}` completed", tool.tool_name));
+        }
+        encode_field_str(1, &md, &mut f10_detail);
+    }
+    encode_field_bytes(10, &f10_detail, &mut f3_display);
+
+    // 3. Result wrapper (`f140.f2`)
+    let mut f2_res = Vec::new();
+    if !tool.output.is_empty() {
+        encode_field_str(1, &tool.output, &mut f2_res);
+    }
+    encode_field_bytes(3, &f3_display, &mut f2_res);
+    if let Some(any_pb) = run_cmd_any_pb {
+        encode_field_bytes(6, &any_pb, &mut f2_res);
+    }
+    encode_field_bytes(2, &f2_res, &mut f140);
+
+    let mut payload = Vec::new();
+    encode_field_varint(1, 132, &mut payload);
+    encode_field_varint(4, status_code as u64, &mut payload);
+    encode_field_bytes(5, &meta, &mut payload);
+    encode_field_bytes(140, &f140, &mut payload);
+    (status_code, meta, payload)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +750,69 @@ pub struct AntigravityDecodedTurn {
     pub role: String,
     pub text: String,
     pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AntigravityDecodedStepKind {
+    UserInput,
+    Thinking,
+    Assistant,
+    ToolCall,
+    ToolResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityDecodedStep {
+    pub step_idx: i64,
+    pub sub_idx: usize,
+    pub kind: AntigravityDecodedStepKind,
+    pub text: String,
+    pub phase: Option<String>,
+    pub call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub arguments_json: Option<String>,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub exit_code: Option<i64>,
+    pub is_error: bool,
+    pub summary: Option<String>,
+    pub verb: Option<String>,
+    pub icon: Option<String>,
+    pub category: Option<String>,
+    pub timestamp_ms: i64,
+}
+
+fn parse_markdown_tool_card(md: &str) -> (Option<String>, String) {
+    let mut parsed_args: Option<String> = None;
+    let mut parsed_res: Option<String> = None;
+    if let Some(arg_pos) = md.find("**Arguments**") {
+        let after = &md[arg_pos + "**Arguments**".len()..];
+        if let Some(fence_start) = after.find("```") {
+            let after_fence = &after[fence_start + 3..];
+            let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+            let body = &after_fence[body_start..];
+            if let Some(fence_end) = body.find("\n```") {
+                let candidate = body[..fence_end].trim();
+                if !candidate.is_empty() {
+                    parsed_args = Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    if let Some(res_pos) = md.find("**Result**") {
+        let after = &md[res_pos + "**Result**".len()..];
+        if let Some(fence_start) = after.find("```") {
+            let after_fence = &after[fence_start + 3..];
+            let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+            let body = &after_fence[body_start..];
+            if let Some(fence_end) = body.rfind("\n```") {
+                parsed_res = Some(body[..fence_end].to_string());
+            } else {
+                parsed_res = Some(body.trim_end_matches("```").to_string());
+            }
+        }
+    }
+    (parsed_args, parsed_res.unwrap_or_else(|| md.to_string()))
 }
 
 fn clean_antigravity_user_text(raw: &str) -> String {
@@ -441,13 +867,39 @@ fn clean_antigravity_user_text(raw: &str) -> String {
     unwrapped.to_string()
 }
 
-/// Read user (`step_type = 14`) and planner response (`step_type = 15`) turns from a real
-/// Antigravity `conversations/<uuid>.db` SQLite store.
-pub fn read_antigravity_conv_db_turns(
+fn cap_tool_output_utf8(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let head_budget = (max_bytes * 3) / 4;
+    let tail_budget = max_bytes / 4;
+    let mut head_end = head_budget.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_budget);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return s;
+    }
+    let omitted = tail_start - head_end;
+    format!(
+        "{}\n... [truncated {omitted} bytes] ...\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
+}
+
+/// Read ALL rich steps (`step_type = 14` UserInput, `step_type = 15` PlannerResponse including
+/// thinking + interim/final text + toolCalls, and `step_type = 132` GenericTool command executions,
+/// file ops, MCP calls, arguments, exit codes & outputs) from a real Antigravity `conversations/<uuid>.db`.
+pub fn read_antigravity_conv_db_steps(
     conv_db_path: &Path,
     after_step_idx: i64,
     fallback_ms: i64,
-) -> Result<(Vec<AntigravityDecodedTurn>, i64), StoreError> {
+) -> Result<(Vec<AntigravityDecodedStep>, i64), StoreError> {
     if !conv_db_path.is_file() {
         return Ok((Vec::new(), after_step_idx));
     }
@@ -468,44 +920,137 @@ pub fn read_antigravity_conv_db_turns(
         return Ok((Vec::new(), after_step_idx));
     }
     let mut stmt = ro.prepare(
-        "SELECT idx, step_type, metadata, step_payload
+        "SELECT idx, step_type, status, metadata, error_details, step_payload
          FROM steps
-         WHERE idx > ?1 AND step_type IN (14, 15)
+         WHERE idx > ?1
          ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map([after_step_idx], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
-            r.get::<_, Option<Vec<u8>>>(2)?,
+            r.get::<_, i64>(2)?,
             r.get::<_, Option<Vec<u8>>>(3)?,
+            r.get::<_, Option<Vec<u8>>>(4)?,
+            r.get::<_, Option<Vec<u8>>>(5)?,
         ))
     })?;
 
-    let mut turns = Vec::new();
+    let mut steps: Vec<AntigravityDecodedStep> = Vec::new();
     let mut max_idx = after_step_idx;
+    let mut emitted_call_ids: HashSet<String> = HashSet::new();
+    // Maintain strict 1:1 `tool_call` <-> `tool_result` pairing invariant!
+    // `(call_id, tool_name, planner_idx, planner_ts_ms)`
+    let mut pending_calls: Vec<(String, String, i64, i64)> = Vec::new();
+    let mut pending_batch_anchor: Option<(usize, i64)> = None;
+    let mut hit_inflight_barrier = false;
+
+    let drain_pending_calls = |steps: &mut Vec<AntigravityDecodedStep>,
+                               pending_calls: &mut Vec<(String, String, i64, i64)>,
+                               pending_batch_anchor: &mut Option<(usize, i64)>,
+                               reason: &str| {
+        for (sub_offset, (cid, tname, pidx, pts)) in pending_calls.drain(..).enumerate() {
+            steps.push(AntigravityDecodedStep {
+                step_idx: pidx,
+                sub_idx: 1000 + sub_offset,
+                kind: AntigravityDecodedStepKind::ToolResult,
+                text: reason.to_string(),
+                phase: None,
+                call_id: Some(cid),
+                tool_name: Some(tname),
+                arguments_json: None,
+                command: None,
+                cwd: None,
+                exit_code: Some(1),
+                is_error: true,
+                summary: Some(reason.to_string()),
+                verb: None,
+                icon: None,
+                category: None,
+                timestamp_ms: pts,
+            });
+        }
+        *pending_batch_anchor = None;
+    };
+
     for row in rows {
-        let (idx, step_type, meta_opt, payload_opt) = row?;
-        let Some(payload_bytes) = payload_opt else {
-            continue;
-        };
-        let Ok(top_fields) = decode_pb_fields(&payload_bytes) else {
-            continue;
-        };
-        let ts_ms = meta_opt
+        let (idx, step_type, row_status, meta_opt, error_details_opt, payload_opt) = row?;
+        let top_fields = payload_opt
             .as_deref()
-            .or_else(|| pb_first_bytes(&top_fields, 5))
-            .and_then(|mb| decode_pb_fields(mb).ok())
-            .and_then(|mf| pb_first_bytes(&mf, 1).and_then(pb_decode_timestamp_ms))
+            .and_then(|b| decode_pb_fields(b).ok());
+        let top_status = top_fields
+            .as_ref()
+            .and_then(|tf| pb_first_varint(tf, 4))
+            .unwrap_or(row_status.max(0) as u64);
+        let eff_status = if row_status > 0 {
+            row_status as u64
+        } else {
+            top_status
+        };
+        // CRITICAL STREAMING WATERMARK BARRIER:
+        // Never ingest in-flight/streaming steps (`0` UNSPECIFIED, `1` PENDING, `2` RUNNING,
+        // `8` GENERATING, `9` WAITING, `11` QUEUED). Halt immediately WITHOUT advancing `max_idx`
+        // so the next watcher tick ingests the completed `status = 3` (DONE) / `7` (ERROR) step
+        // with zero mid-token truncation or broken Markdown!
+        if matches!(eff_status, 0 | 1 | 2 | 8 | 9 | 11) || matches!(top_status, 1 | 2 | 8 | 9 | 11)
+        {
+            hit_inflight_barrier = true;
+            break;
+        }
+        // Skip aborted/invalid NON-tool steps (`4` INVALID, `6` CANCELED, `12` INTERRUPTED) cleanly.
+        // For `step_type == 132` (tool execution), fall through so its paired `ToolResult`
+        // (`is_error: true`) is STILL emitted for the preceding `step_type = 15` `ChatToolCall`!
+        if matches!(eff_status, 4 | 6 | 12) && step_type != 132 {
+            if idx > max_idx {
+                max_idx = idx;
+            }
+            continue;
+        }
+        // Non-conversational completed steps (e.g. `23` Checkpoint, `101` SystemMessage, `17` Error)
+        // advance the cursor without blocking subsequent steps.
+        if !matches!(step_type, 14 | 15 | 132) {
+            if idx > max_idx {
+                max_idx = idx;
+            }
+            continue;
+        }
+        let Some(top_fields) = top_fields else {
+            if idx > max_idx {
+                max_idx = idx;
+            }
+            continue;
+        };
+        let meta_bytes = meta_opt
+            .as_deref()
+            .or_else(|| pb_first_bytes(&top_fields, 5));
+        let meta_fields = meta_bytes.and_then(|mb| decode_pb_fields(mb).ok());
+        let ts_ms = meta_fields
+            .as_ref()
+            .and_then(|mf| pb_first_bytes(mf, 1).and_then(pb_decode_timestamp_ms))
             .unwrap_or(fallback_ms);
 
         if step_type == 14 {
+            if !pending_calls.is_empty() {
+                drain_pending_calls(
+                    &mut steps,
+                    &mut pending_calls,
+                    &mut pending_batch_anchor,
+                    "[Tool call terminated without execution result]",
+                );
+            }
             if let Some(ui_bytes) = pb_first_bytes(&top_fields, 19) {
                 if let Ok(ui_fields) = decode_pb_fields(ui_bytes) {
                     let raw_text = pb_first_str(&ui_fields, 2).or_else(|| {
-                        pb_first_bytes(&ui_fields, 3)
-                            .and_then(|b| decode_pb_fields(b).ok())
-                            .and_then(|f| pb_first_str(&f, 1))
+                        let parts: Vec<String> = pb_all_bytes(&ui_fields, 3)
+                            .into_iter()
+                            .filter_map(|b| decode_pb_fields(b).ok())
+                            .filter_map(|f| pb_first_str(&f, 1))
+                            .collect();
+                        if parts.is_empty() {
+                            None
+                        } else {
+                            Some(parts.join("\n"))
+                        }
                     });
                     if let Some(txt) = raw_text {
                         let cleaned = clean_antigravity_user_text(&txt);
@@ -513,10 +1058,23 @@ pub fn read_antigravity_conv_db_turns(
                             if idx > max_idx {
                                 max_idx = idx;
                             }
-                            turns.push(AntigravityDecodedTurn {
+                            steps.push(AntigravityDecodedStep {
                                 step_idx: idx,
-                                role: "user".into(),
+                                sub_idx: 0,
+                                kind: AntigravityDecodedStepKind::UserInput,
                                 text: cleaned,
+                                phase: None,
+                                call_id: None,
+                                tool_name: None,
+                                arguments_json: None,
+                                command: None,
+                                cwd: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                                verb: None,
+                                icon: None,
+                                category: None,
                                 timestamp_ms: ts_ms,
                             });
                         }
@@ -524,31 +1082,378 @@ pub fn read_antigravity_conv_db_turns(
                 }
             }
         } else if step_type == 15 {
+            if !pending_calls.is_empty() {
+                drain_pending_calls(
+                    &mut steps,
+                    &mut pending_calls,
+                    &mut pending_batch_anchor,
+                    "[Tool call terminated without execution result]",
+                );
+            }
+            let planner_anchor = (steps.len(), max_idx);
             if let Some(pr_bytes) = pb_first_bytes(&top_fields, 20) {
                 if let Ok(pr_fields) = decode_pb_fields(pr_bytes) {
-                    // Prefer final answer text (field 1 or field 8); skip pure thinking /
-                    // in-progress streaming steps WITHOUT advancing `max_idx` past them so
-                    // once Antigravity flushes the final text in-place, the next poll ingests it!
-                    let raw_text =
-                        pb_first_str(&pr_fields, 1).or_else(|| pb_first_str(&pr_fields, 8));
-                    if let Some(txt) = raw_text {
-                        let cleaned = txt.trim().to_string();
-                        if !cleaned.is_empty() {
-                            if idx > max_idx {
-                                max_idx = idx;
-                            }
-                            turns.push(AntigravityDecodedTurn {
+                    let mut sub_idx = 0usize;
+                    let mut produced_any = false;
+                    // 1. Thinking / reasoning (`f20.f3`)
+                    if let Some(th) = pb_first_str(&pr_fields, 3) {
+                        let cleaned_th = th.trim().to_string();
+                        if !cleaned_th.is_empty() {
+                            produced_any = true;
+                            steps.push(AntigravityDecodedStep {
                                 step_idx: idx,
-                                role: "assistant".into(),
-                                text: cleaned,
+                                sub_idx,
+                                kind: AntigravityDecodedStepKind::Thinking,
+                                text: cleaned_th,
+                                phase: None,
+                                call_id: None,
+                                tool_name: None,
+                                arguments_json: None,
+                                command: None,
+                                cwd: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                                verb: None,
+                                icon: None,
+                                category: None,
                                 timestamp_ms: ts_ms,
                             });
+                            sub_idx += 1;
+                        }
+                    }
+                    // 2. Assistant response text (`f20.f1` / `f20.f8`, choosing whichever is richer)
+                    let f1_opt = pb_first_str(&pr_fields, 1);
+                    let f8_opt = pb_first_str(&pr_fields, 8);
+                    let best_text = match (f1_opt, f8_opt) {
+                        (Some(a), Some(b)) => {
+                            if b.len() > a.len() {
+                                Some(b)
+                            } else {
+                                Some(a)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let phase = match pb_first_varint(&pr_fields, 12) {
+                        Some(1) => Some("commentary".to_string()),
+                        _ => Some("final_answer".to_string()),
+                    };
+                    if let Some(txt) = best_text {
+                        if !txt.trim().is_empty() {
+                            // Preserve leading Markdown indentation (code blocks / nested lists);
+                            // trim only trailing whitespace.
+                            let cleaned = txt.trim_end().to_string();
+                            produced_any = true;
+                            steps.push(AntigravityDecodedStep {
+                                step_idx: idx,
+                                sub_idx,
+                                kind: AntigravityDecodedStepKind::Assistant,
+                                text: cleaned,
+                                phase,
+                                call_id: None,
+                                tool_name: None,
+                                arguments_json: None,
+                                command: None,
+                                cwd: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                                verb: None,
+                                icon: None,
+                                category: None,
+                                timestamp_ms: ts_ms,
+                            });
+                            sub_idx += 1;
+                        }
+                    }
+                    // 3. Planner tool calls (`f20.f7` repeated)
+                    for tc_bytes in pb_all_bytes(&pr_fields, 7) {
+                        if let Ok(tc_fields) = decode_pb_fields(tc_bytes) {
+                            let cid = pb_first_str(&tc_fields, 1)
+                                .unwrap_or_else(|| format!("ag-call-{idx}-{sub_idx}"));
+                            let tname =
+                                pb_first_str(&tc_fields, 2).unwrap_or_else(|| "tool".to_string());
+                            let args =
+                                pb_first_str(&tc_fields, 3).unwrap_or_else(|| "{}".to_string());
+                            let cmd = extract_command_from_args(&args);
+                            produced_any = true;
+                            emitted_call_ids.insert(cid.clone());
+                            if pending_batch_anchor.is_none() {
+                                pending_batch_anchor = Some(planner_anchor);
+                            }
+                            pending_calls.push((cid.clone(), tname.clone(), idx, ts_ms));
+                            steps.push(AntigravityDecodedStep {
+                                step_idx: idx,
+                                sub_idx,
+                                kind: AntigravityDecodedStepKind::ToolCall,
+                                text: format!("tool:{tname}"),
+                                phase: None,
+                                call_id: Some(cid),
+                                tool_name: Some(tname),
+                                arguments_json: Some(args),
+                                command: cmd,
+                                cwd: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                                verb: None,
+                                icon: None,
+                                category: None,
+                                timestamp_ms: ts_ms,
+                            });
+                            sub_idx += 1;
+                        }
+                    }
+                    if produced_any && idx > max_idx {
+                        max_idx = idx;
+                    }
+                }
+            }
+        } else if step_type == 132 {
+            // Generic tool execution + result (`meta.f4` ToolCall + `top.f140` GenericToolStep)
+            let mut call_id: Option<String> = None;
+            let mut tool_name: Option<String> = None;
+            let mut args_json: Option<String> = None;
+            if let Some(ref mf) = meta_fields {
+                if let Some(tc_b) = pb_first_bytes(mf, 4) {
+                    if let Ok(tcf) = decode_pb_fields(tc_b) {
+                        call_id = pb_first_str(&tcf, 1);
+                        tool_name = pb_first_str(&tcf, 2);
+                        args_json = pb_first_str(&tcf, 3);
+                    }
+                }
+            }
+
+            let mut kv_args = serde_json::Map::new();
+            let mut raw_output: Option<String> = None;
+            let mut verb: Option<String> = None;
+            let mut icon: Option<String> = None;
+            let mut category: Option<String> = None;
+            let mut summary: Option<String> = None;
+            let mut command: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut exit_code: Option<i64> = None;
+            let mut card_output: Option<String> = None;
+
+            if let Some(f140_b) = pb_first_bytes(&top_fields, 140) {
+                if let Ok(f140_f) = decode_pb_fields(f140_b) {
+                    // Key-value params (`f140.f1` repeated)
+                    for kv_b in pb_all_bytes(&f140_f, 1) {
+                        if let Ok(kvf) = decode_pb_fields(kv_b) {
+                            if let (Some(k), Some(v)) =
+                                (pb_first_str(&kvf, 1), pb_first_str_raw(&kvf, 2))
+                            {
+                                kv_args.insert(k, Value::String(v));
+                            }
+                        }
+                    }
+                    // Result wrapper (`f140.f2`)
+                    if let Some(f2_b) = pb_first_bytes(&f140_f, 2) {
+                        if let Ok(f2_f) = decode_pb_fields(f2_b) {
+                            raw_output = pb_first_str_raw(&f2_f, 1);
+                            if let Some(f3_b) = pb_first_bytes(&f2_f, 3) {
+                                if let Ok(f3_f) = decode_pb_fields(f3_b) {
+                                    verb = pb_first_str(&f3_f, 5);
+                                    icon = pb_first_str(&f3_f, 6);
+                                    category = pb_first_str(&f3_f, 7);
+                                    // `f9`: title / command / file URI summary
+                                    for f9_b in pb_all_bytes(&f3_f, 9) {
+                                        if let Ok(f9_f) = decode_pb_fields(f9_b) {
+                                            if summary.is_none() {
+                                                summary = pb_first_str(&f9_f, 1).or_else(|| {
+                                                    pb_first_bytes(&f9_f, 2)
+                                                        .and_then(|u| decode_pb_fields(u).ok())
+                                                        .and_then(|uf| pb_first_str(&uf, 1))
+                                                });
+                                            }
+                                        }
+                                    }
+                                    // `f10`: detail (terminal `f10.f3` OR Markdown card `f10.f1`)
+                                    if let Some(f10_b) = pb_first_bytes(&f3_f, 10) {
+                                        if let Ok(f10_f) = decode_pb_fields(f10_b) {
+                                            if let Some(term_b) = pb_first_bytes(&f10_f, 3) {
+                                                if let Ok(tf) = decode_pb_fields(term_b) {
+                                                    command = pb_first_str(&tf, 1);
+                                                    cwd = pb_first_str(&tf, 2).map(|u| {
+                                                        decode_antigravity_file_uri(&u).unwrap_or(u)
+                                                    });
+                                                    exit_code =
+                                                        pb_first_varint(&tf, 3).map(|n| n as i64);
+                                                    card_output = pb_first_str_raw(&tf, 4);
+                                                }
+                                            } else if let Some(md) = pb_first_str(&f10_f, 1) {
+                                                let (md_args, md_res) =
+                                                    parse_markdown_tool_card(&md);
+                                                if args_json.is_none() && md_args.is_some() {
+                                                    args_json = md_args;
+                                                }
+                                                card_output = Some(md_res);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            let eff_cid = call_id.unwrap_or_else(|| format!("ag-tool-{idx}"));
+            let eff_tname = tool_name.unwrap_or_else(|| "tool".to_string());
+            let eff_args = args_json.unwrap_or_else(|| {
+                if !kv_args.is_empty() {
+                    Value::Object(kv_args).to_string()
+                } else if let Some(ref c) = command {
+                    let mut m = serde_json::Map::new();
+                    m.insert("CommandLine".into(), Value::String(c.clone()));
+                    if let Some(ref d) = cwd {
+                        m.insert("cwd".into(), Value::String(d.clone()));
+                    }
+                    Value::Object(m).to_string()
+                } else if let Some(ref s) = summary {
+                    json!({ "target": s }).to_string()
+                } else {
+                    "{}".to_string()
+                }
+            });
+            if command.is_none() {
+                command = extract_command_from_args(&eff_args);
+            }
+            let error_fallback = error_details_opt
+                .as_deref()
+                .or_else(|| pb_first_bytes(&top_fields, 31))
+                .and_then(|eb| decode_pb_fields(eb).ok())
+                .and_then(|ef| {
+                    pb_first_str(&ef, 2)
+                        .or_else(|| pb_first_str(&ef, 1))
+                        .or_else(|| pb_first_str(&ef, 3))
+                });
+            let status_err_label = match eff_status {
+                4 => Some("[Tool step invalid]".to_string()),
+                6 => Some("[Tool step canceled]".to_string()),
+                12 => Some("[Tool step interrupted]".to_string()),
+                _ => None,
+            };
+            let eff_output_raw = card_output
+                .filter(|s| !s.is_empty())
+                .or(raw_output)
+                .or(error_fallback)
+                .or(status_err_label)
+                .or_else(|| summary.clone())
+                .unwrap_or_default();
+            let eff_output = cap_tool_output_utf8(eff_output_raw, 65_536);
+            let is_error = matches!(eff_status, 4 | 6 | 7 | 12)
+                || top_status == 7
+                || exit_code.unwrap_or(0) != 0;
+
+            if idx > max_idx {
+                max_idx = idx;
+            }
+            pending_calls.retain(|(cid, _, _, _)| cid != &eff_cid);
+            if pending_calls.is_empty() {
+                pending_batch_anchor = None;
+            }
+            let mut sub_idx = 0usize;
+            if emitted_call_ids.insert(eff_cid.clone()) {
+                steps.push(AntigravityDecodedStep {
+                    step_idx: idx,
+                    sub_idx,
+                    kind: AntigravityDecodedStepKind::ToolCall,
+                    text: format!("tool:{eff_tname}"),
+                    phase: None,
+                    call_id: Some(eff_cid.clone()),
+                    tool_name: Some(eff_tname.clone()),
+                    arguments_json: Some(eff_args),
+                    command: command.clone(),
+                    cwd: cwd.clone(),
+                    exit_code: None,
+                    is_error: false,
+                    summary: summary.clone(),
+                    verb: verb.clone(),
+                    icon: icon.clone(),
+                    category: category.clone(),
+                    timestamp_ms: ts_ms,
+                });
+                sub_idx += 1;
+            }
+            steps.push(AntigravityDecodedStep {
+                step_idx: idx,
+                sub_idx,
+                kind: AntigravityDecodedStepKind::ToolResult,
+                text: eff_output,
+                phase: None,
+                call_id: Some(eff_cid),
+                tool_name: Some(eff_tname),
+                arguments_json: None,
+                command,
+                cwd,
+                exit_code,
+                is_error,
+                summary,
+                verb,
+                icon,
+                category,
+                timestamp_ms: ts_ms,
+            });
         }
     }
+    if !pending_calls.is_empty() {
+        let oldest_ts = pending_calls
+            .iter()
+            .map(|(_, _, _, ts)| *ts)
+            .min()
+            .unwrap_or(fallback_ms);
+        if hit_inflight_barrier || fallback_ms.saturating_sub(oldest_ts) <= 30_000 {
+            // Tool batch is still executing in-flight — rewind watermark before the planner
+            // step so canonical NEVER receives an unpaired in-flight `tool_call`!
+            if let Some((anchor_len, anchor_max)) = pending_batch_anchor {
+                steps.truncate(anchor_len);
+                max_idx = anchor_max;
+            }
+        } else {
+            // Historical terminated turn whose `step_type = 132` was never recorded.
+            drain_pending_calls(
+                &mut steps,
+                &mut pending_calls,
+                &mut pending_batch_anchor,
+                "[Tool call terminated without execution result]",
+            );
+        }
+    }
+    Ok((steps, max_idx))
+}
+
+/// Read user (`step_type = 14`) and planner response (`step_type = 15`) turns from a real
+/// Antigravity `conversations/<uuid>.db` SQLite store (compatibility wrapper over
+/// `read_antigravity_conv_db_steps`).
+pub fn read_antigravity_conv_db_turns(
+    conv_db_path: &Path,
+    after_step_idx: i64,
+    fallback_ms: i64,
+) -> Result<(Vec<AntigravityDecodedTurn>, i64), StoreError> {
+    let (steps, max_idx) =
+        read_antigravity_conv_db_steps(conv_db_path, after_step_idx, fallback_ms)?;
+    let turns = steps
+        .into_iter()
+        .filter_map(|s| match s.kind {
+            AntigravityDecodedStepKind::UserInput => Some(AntigravityDecodedTurn {
+                step_idx: s.step_idx,
+                role: "user".into(),
+                text: s.text,
+                timestamp_ms: s.timestamp_ms,
+            }),
+            AntigravityDecodedStepKind::Assistant => Some(AntigravityDecodedTurn {
+                step_idx: s.step_idx,
+                role: "assistant".into(),
+                text: s.text,
+                timestamp_ms: s.timestamp_ms,
+            }),
+            _ => None,
+        })
+        .collect();
     Ok((turns, max_idx))
 }
 
@@ -812,6 +1717,53 @@ pub fn write_antigravity_conv_db_with_preserve(
     now_ms: i64,
     preserve_base_max_idx: Option<i64>,
 ) -> Result<Vec<u8>, StoreError> {
+    let steps: Vec<AntigravityWriteStep> = turns
+        .iter()
+        .map(|(role, text, ts)| {
+            if role == "user" {
+                AntigravityWriteStep::UserInput {
+                    text: text.clone(),
+                    timestamp: ts.clone(),
+                }
+            } else {
+                AntigravityWriteStep::PlannerResponse {
+                    text: text.clone(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    phase_code: 2,
+                    timestamp: ts.clone(),
+                }
+            }
+        })
+        .collect();
+    write_antigravity_conv_db_steps_with_preserve(
+        conv_db_path,
+        conv_id,
+        traj_id,
+        project_id,
+        folder_uri,
+        &steps,
+        created_ms,
+        now_ms,
+        preserve_base_max_idx,
+    )
+}
+
+/// Full-fidelity Antigravity `2.x` writer supporting `step_type = 14` (UserInput),
+/// `step_type = 15` (PlannerResponse with `thinking`, `response`, `toolCalls`), AND
+/// `step_type = 132` (GenericTool command executions, file ops, MCP calls & results).
+#[allow(clippy::too_many_arguments)]
+pub fn write_antigravity_conv_db_steps_with_preserve(
+    conv_db_path: &Path,
+    conv_id: &str,
+    traj_id: &str,
+    project_id: &str,
+    folder_uri: &str,
+    steps: &[AntigravityWriteStep],
+    created_ms: i64,
+    now_ms: i64,
+    preserve_base_max_idx: Option<i64>,
+) -> Result<Vec<u8>, StoreError> {
     if let Some(parent) = conv_db_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -864,32 +1816,63 @@ pub fn write_antigravity_conv_db_with_preserve(
         (blob, 0i64)
     };
 
-    for (rel_idx, (role, text, ts_iso)) in turns.iter().enumerate() {
+    let conv_short: String = conv_id.chars().take(8).collect();
+    for (rel_idx, step) in steps.iter().enumerate() {
         let abs_idx = start_idx + (rel_idx as i64);
-        let step_ms = rfc3339_to_epoch_ms(ts_iso).unwrap_or(now_ms + rel_idx as i64);
         let step_uuid = if preserve_base_max_idx.is_some() {
             deterministic_uuid_v4(&format!("ag-cont-step:{conv_id}:{abs_idx}"))
         } else {
             deterministic_uuid_v4(&format!("ag-step:{conv_id}:{abs_idx}"))
         };
-        let (step_type, meta_pb, payload_pb) = if role == "user" {
-            let (m, p) = encode_user_step_blobs(text, &step_uuid, step_ms);
-            (14i64, m, p)
-        } else {
-            let (m, p) = encode_planner_step_blobs(text, &step_uuid, step_ms);
-            (15i64, m, p)
+        let (step_type, status_code, meta_pb, payload_pb) = match step {
+            AntigravityWriteStep::UserInput { text, timestamp } => {
+                let step_ms = rfc3339_to_epoch_ms(timestamp).unwrap_or(now_ms + rel_idx as i64);
+                let (m, p) = encode_user_step_blobs(text, &step_uuid, step_ms);
+                (14i64, 3i64, m, p)
+            }
+            AntigravityWriteStep::PlannerResponse {
+                text,
+                thinking,
+                tool_calls,
+                phase_code,
+                timestamp,
+            } => {
+                let step_ms = rfc3339_to_epoch_ms(timestamp).unwrap_or(now_ms + rel_idx as i64);
+                let msg_id = format!("plan_{conv_short}_{abs_idx}");
+                let (m, p) = encode_planner_step_blobs_rich(
+                    text,
+                    thinking.as_deref(),
+                    tool_calls,
+                    Some(&msg_id),
+                    *phase_code,
+                    &step_uuid,
+                    step_ms,
+                );
+                (15i64, 3i64, m, p)
+            }
+            AntigravityWriteStep::GenericTool(tool) => {
+                let step_ms =
+                    rfc3339_to_epoch_ms(&tool.timestamp).unwrap_or(now_ms + rel_idx as i64);
+                let (st, m, p) =
+                    encode_generic_tool_step_blobs(tool, &step_uuid, step_ms, folder_uri);
+                (132i64, st, m, p)
+            }
         };
         tx.execute(
             "INSERT INTO steps(
                 idx, step_type, status, has_subtrajectory,
                 metadata, error_details, permissions, task_details, render_info,
                 step_payload, step_format
-             ) VALUES (?1, ?2, 3, 0, ?3, NULL, NULL, NULL, NULL, ?4, 0)",
-            params![abs_idx, step_type, meta_pb, payload_pb],
+             ) VALUES (?1, ?2, ?3, 0, ?4, NULL, NULL, NULL, NULL, ?5, 0)",
+            params![abs_idx, step_type, status_code, meta_pb, payload_pb],
         )?;
     }
     tx.commit()?;
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if preserve_base_max_idx.is_some() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    } else {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     Ok(traj_meta_blob)
 }
 
@@ -1000,7 +1983,12 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
     let last_mod_sql_ts = epoch_ms_to_antigravity_sqlite_ts(now_ms);
     let last_user_sql_ts = epoch_ms_to_antigravity_sqlite_ts(last_user_ms);
     let base_count = preserve_base_max_idx.map(|m| m + 1).unwrap_or(0);
-    let step_count = base_count + (turns.len() as i64);
+    let step_count = decode_pb_fields(raw_summary_blob)
+        .ok()
+        .and_then(|f| pb_first_varint(&f, 2))
+        .map(|n| n as i64)
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| base_count + (turns.len() as i64));
 
     let tx = match rw.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
@@ -1049,9 +2037,11 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
                 workspace_uris = {ws_update_expr},
                 status = 'CASCADE_RUN_STATUS_IDLE',
                 project_id = {proj_update_expr},
+                parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE conversation_summaries.parent_conversation_id END,
                 last_user_input_time = excluded.last_user_input_time,
                 last_user_input_step_index = excluded.last_user_input_step_index,
-                raw_summary = excluded.raw_summary"
+                raw_summary = excluded.raw_summary,
+                group_id = CASE WHEN excluded.group_id != '' THEN excluded.group_id ELSE conversation_summaries.group_id END"
         );
         tx.execute(
             &sql,
@@ -1088,8 +2078,10 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
                 workspace_uris = {ws_update_expr},
                 status = 'CASCADE_RUN_STATUS_IDLE',
                 project_id = {proj_update_expr},
+                parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE conversation_summaries.parent_conversation_id END,
                 last_user_input_time = excluded.last_user_input_time,
-                last_user_input_step_index = excluded.last_user_input_step_index"
+                last_user_input_step_index = excluded.last_user_input_step_index,
+                group_id = CASE WHEN excluded.group_id != '' THEN excluded.group_id ELSE conversation_summaries.group_id END"
         );
         tx.execute(
             &sql,
@@ -1178,21 +2170,232 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
     Ok(true)
 }
 
-/// Write Antigravity `annotations/<uuid>.pbtxt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityAnnotationMeta {
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub group_id: Option<String>,
+    pub conversation_group_id: Option<String>,
+    pub tags: Vec<String>,
+}
+
+fn unescape_pbtxt_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_pbtxt_entries(raw: &str) -> Vec<(String, String)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut entries = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
+        let key = raw[key_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val_start = i;
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'{' {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        entries.push((key, raw[val_start..i].to_string()));
+    }
+    entries
+}
+
+/// Parse Antigravity `annotations/<uuid>.pbtxt` for `title`, `project_id`, `group_id`,
+/// `conversation_group_id`, and `tags` (including `"section:<Name>"`).
+pub fn parse_antigravity_annotation_pbtxt(path: &Path) -> Option<AntigravityAnnotationMeta> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut meta = AntigravityAnnotationMeta::default();
+    for (k, v) in parse_pbtxt_entries(&raw) {
+        let unquoted = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(unescape_pbtxt_str)
+            .unwrap_or(v);
+        match k.as_str() {
+            "title" => meta.title = Some(unquoted),
+            "project_id" => meta.project_id = Some(unquoted),
+            "group_id" => meta.group_id = Some(unquoted),
+            "conversation_group_id" => meta.conversation_group_id = Some(unquoted),
+            "tags" if !unquoted.trim().is_empty() => {
+                meta.tags.push(unquoted);
+            }
+            _ => {}
+        }
+    }
+    Some(meta)
+}
+
+fn escape_pbtxt_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Read-modify-write Antigravity `annotations/<uuid>.pbtxt`, preserving all existing user/app
+/// fields (`starred`, `pinned`, `archived`, `permission_preset`, `tags`, `project_id`, `group_id`,
+/// `conversation_group_id`) while updating `title`, `last_user_view_time`, and optional project/section.
+pub fn write_antigravity_annotation_with_meta(
+    ag_root: &Path,
+    conv_id: &str,
+    title: &str,
+    project_id: Option<&str>,
+    section_id: Option<&str>,
+    section_name: Option<&str>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let ann_dir = ag_root.join("annotations");
+    let ann_path = ann_dir.join(format!("{conv_id}.pbtxt"));
+    let mut entries = if ann_path.is_file() {
+        fs::read_to_string(&ann_path)
+            .map(|s| parse_pbtxt_entries(&s))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let escaped_title = escape_pbtxt_str(title);
+    let secs = (now_ms.max(0) as u64) / 1_000;
+    let nanos = ((now_ms.max(0) as u64) % 1_000) * 1_000_000;
+    let ts_val = format!("{{seconds:{secs}  nanos:{nanos}}}");
+
+    let upsert_single = |entries: &mut Vec<(String, String)>, key: &str, val: String| {
+        if let Some(pos) = entries.iter().position(|(k, _)| k == key) {
+            entries[pos].1 = val;
+        } else {
+            entries.push((key.to_string(), val));
+        }
+    };
+
+    upsert_single(&mut entries, "title", format!("\"{escaped_title}\""));
+    upsert_single(&mut entries, "last_user_view_time", ts_val);
+
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let ep = escape_pbtxt_str(pid);
+        upsert_single(&mut entries, "project_id", format!("\"{ep}\""));
+    }
+    if let Some(sid) = section_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let es = escape_pbtxt_str(sid);
+        upsert_single(&mut entries, "conversation_group_id", format!("\"{es}\""));
+    }
+    if let Some(sname) = section_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let sec_tag_val = format!("\"section:{}\"", escape_pbtxt_str(sname));
+        let already = entries
+            .iter()
+            .any(|(k, v)| k == "tags" && v == &sec_tag_val);
+        if !already {
+            entries.push(("tags".to_string(), sec_tag_val));
+        }
+    }
+
+    let body = entries
+        .into_iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join("  ");
+    atomic_write_private(&ann_path, body.as_bytes())?;
+    Ok(())
+}
+
+/// Write Antigravity `annotations/<uuid>.pbtxt` (preserving any existing annotation fields).
 pub fn write_antigravity_annotation(
     ag_root: &Path,
     conv_id: &str,
     title: &str,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    let ann_dir = ag_root.join("annotations");
-    let escaped = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let secs = (now_ms.max(0) as u64) / 1_000;
-    let nanos = ((now_ms.max(0) as u64) % 1_000) * 1_000_000;
-    let body =
-        format!("title:\"{escaped}\"  last_user_view_time:{{seconds:{secs}  nanos:{nanos}}}");
-    atomic_write_private(&ann_dir.join(format!("{conv_id}.pbtxt")), body.as_bytes())?;
-    Ok(())
+    write_antigravity_annotation_with_meta(ag_root, conv_id, title, None, None, None, now_ms)
 }
 
 /// Losslessly upsert `(conv_id, raw_summary_blob)` into Antigravity 2.x's
@@ -1323,6 +2526,21 @@ pub fn remove_antigravity_project_conversation(
                 continue;
             };
             let mut changed = false;
+            // Antigravity 2.x schema: `projectConversations.conversations[*].conversationId`
+            if let Some(arr) = doc
+                .get_mut("projectConversations")
+                .and_then(|pc| pc.get_mut("conversations"))
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let before = arr.len();
+                arr.retain(|v| {
+                    v.get("conversationId").and_then(serde_json::Value::as_str) != Some(conv_id)
+                });
+                if arr.len() != before {
+                    changed = true;
+                }
+            }
+            // Legacy fallback: top-level `conversation_ids`
             if let Some(arr) = doc
                 .get_mut("conversation_ids")
                 .and_then(serde_json::Value::as_array_mut)
@@ -1455,6 +2673,169 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec!["id-keep".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_status_barrier_halts_partial_markdown_until_done() {
+        let dir =
+            std::env::temp_dir().join(format!("ag-stream-barrier-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv.db");
+        let ts = 1_796_300_100_000i64;
+
+        let initial_steps = vec![AntigravityWriteStep::UserInput {
+            text: "Run full audit".into(),
+            timestamp: epoch_ms_to_rfc3339(ts).unwrap(),
+        }];
+        write_antigravity_conv_db_steps_with_preserve(
+            &db_path,
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "",
+            "file:///repo",
+            &initial_steps,
+            ts,
+            ts,
+            None,
+        )
+        .unwrap();
+
+        // Simulate Antigravity streaming step idx=1 with `status = 8` (GENERATING) and severed Markdown
+        let (pm, partial_payload) = encode_planner_step_blobs_rich(
+            "已通过现场截屏与 `nexus.db",
+            Some("Thinking..."),
+            &[],
+            Some("msg-stream"),
+            2,
+            "33333333-3333-4333-8333-333333333333",
+            ts + 500,
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format)
+                 VALUES (1, 15, 8, 0, ?1, ?2, 0)",
+                params![pm, partial_payload],
+            )
+            .unwrap();
+        }
+
+        // First read: MUST ingest user step idx=0, MUST HALT at status=8 idx=1 without advancing past 0!
+        let (steps1, max1) = read_antigravity_conv_db_steps(&db_path, -1, ts).unwrap();
+        assert_eq!(max1, 0);
+        assert_eq!(steps1.len(), 1);
+        assert_eq!(steps1[0].kind, AntigravityDecodedStepKind::UserInput);
+
+        // Incremental read while still streaming: MUST return 0 steps and keep max_idx = 0!
+        let (steps2, max2) = read_antigravity_conv_db_steps(&db_path, max1, ts).unwrap();
+        assert_eq!(max2, 0);
+        assert!(steps2.is_empty());
+
+        // Now Antigravity completes streaming (`status = 3` DONE) with full valid Markdown!
+        let full_md = "已通过现场截屏与 `nexus.db` 完整验证。\n\n```rust\nfn ok() {}\n```";
+        let (pm2, full_payload) = encode_planner_step_blobs_rich(
+            full_md,
+            Some("Final thinking."),
+            &[],
+            Some("msg-stream"),
+            2,
+            "33333333-3333-4333-8333-333333333333",
+            ts + 1500,
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE steps SET status = 3, metadata = ?1, step_payload = ?2 WHERE idx = 1",
+                params![pm2, full_payload],
+            )
+            .unwrap();
+        }
+
+        let (steps3, max3) = read_antigravity_conv_db_steps(&db_path, max2, ts).unwrap();
+        assert_eq!(max3, 1);
+        assert_eq!(steps3.len(), 2); // Thinking + Assistant
+        assert_eq!(steps3[0].kind, AntigravityDecodedStepKind::Thinking);
+        assert_eq!(steps3[1].kind, AntigravityDecodedStepKind::Assistant);
+        assert_eq!(steps3[1].text, full_md);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotation_pbtxt_read_modify_write_and_project_prune_v2() {
+        let dir = std::env::temp_dir().join(format!("ag-ann-rmw-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ann_dir = dir.join("annotations");
+        fs::create_dir_all(&ann_dir).unwrap();
+        let conv_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        fs::write(
+            ann_dir.join(format!("{conv_id}.pbtxt")),
+            "title:\"Old\"  starred:true  pinned:true  tags:\"custom\"  project_id:\"proj-orig\"",
+        )
+        .unwrap();
+
+        write_antigravity_annotation_with_meta(
+            &dir,
+            conv_id,
+            "New Title",
+            Some("proj-orig"),
+            Some("sec-1"),
+            Some("Core Sync"),
+            1_796_300_200_000,
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(ann_dir.join(format!("{conv_id}.pbtxt"))).unwrap();
+        assert!(raw.contains("starred:true"));
+        assert!(raw.contains("pinned:true"));
+        assert!(raw.contains("tags:\"custom\""));
+        assert!(raw.contains("tags:\"section:Core Sync\""));
+        assert!(raw.contains("conversation_group_id:\"sec-1\""));
+        assert!(raw.contains("project_id:\"proj-orig\""));
+
+        let parsed =
+            parse_antigravity_annotation_pbtxt(&ann_dir.join(format!("{conv_id}.pbtxt"))).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("New Title"));
+        assert_eq!(parsed.project_id.as_deref(), Some("proj-orig"));
+        assert_eq!(parsed.conversation_group_id.as_deref(), Some("sec-1"));
+        assert!(parsed.tags.iter().any(|t| t == "section:Core Sync"));
+
+        // Verify v2 `projectConversations.conversations[*].conversationId` pruning
+        let home = dir.join("home");
+        let pdir = home.join(".gemini").join("config").join("projects");
+        fs::create_dir_all(&pdir).unwrap();
+        let pfile = pdir.join("p1.json");
+        fs::write(
+            &pfile,
+            serde_json::to_string_pretty(&json!({
+                "id": "p1",
+                "name": "Demo",
+                "projectConversations": {
+                    "conversations": [
+                        { "conversationId": conv_id },
+                        { "conversationId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            remove_antigravity_project_conversation(&home, conv_id).unwrap(),
+            1
+        );
+        let after: Value = serde_json::from_str(&fs::read_to_string(&pfile).unwrap()).unwrap();
+        let convs = after["projectConversations"]["conversations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(
+            convs[0]["conversationId"].as_str(),
+            Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

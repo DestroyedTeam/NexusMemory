@@ -2503,6 +2503,11 @@ impl EventStore {
             if !home_root.is_dir() {
                 continue;
             }
+            // Live Projects & Section Groups sync across Codex, Antigravity, and T3 Code (RO)
+            self.sync_live_projects_and_sections_for_home(&home_root, now_ms);
+            // One-time safe rich-fidelity backfill + canonical tool-pairing hygiene
+            let _ = self.backfill_rich_fidelity_epoch_v2(&home_root, now_ms, probe);
+            let _ = self.repair_canonical_tool_pairing_epoch_v1(&home_root, now_ms);
             let mesh_has_t3 = mesh
                 .harnesses
                 .iter()
@@ -2987,9 +2992,1185 @@ impl EventStore {
                     crate::watcher::prime_binding_cursor_pub(self, &orig_b, now_ms);
                 }
             }
+            // Re-run section/project binding after newly discovered sessions are registered
+            self.sync_live_projects_and_sections_for_home(&home_root, now_ms);
         }
 
         Ok(report)
+    }
+
+    /// Synchronize native Projects and Section Groups live across Codex (`state_5.sqlite`),
+    /// Antigravity (`config/projects/*.json` + `conversation_summaries.db`), and T3 Code
+    /// (`statev2.sqlite`, strictly read-only) into canonical `projects`, `section_groups`, and
+    /// `section_memberships` tables.
+    pub fn sync_live_projects_and_sections_for_home(&mut self, home_root: &Path, now_ms: i64) {
+        let reg_project = |store: &mut EventStore, root_raw: &str, name_raw: &str| {
+            let canon = crate::adapters::canonicalize_workspace_cwd(root_raw);
+            if canon.is_empty()
+                || canon == "."
+                || canon == "/"
+                || is_ephemeral_workspace_for_home(&canon, home_root)
+            {
+                return;
+            }
+            let existing: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT project_id FROM projects WHERE canonical_root_path = ?1 LIMIT 1",
+                    [&canon],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let pid =
+                existing.unwrap_or_else(|| uuid5_namespace_url(&format!("nms-project:{canon}")));
+            let title = if name_raw.trim().is_empty() {
+                Path::new(&canon)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Workspace")
+                    .to_string()
+            } else {
+                name_raw.trim().to_string()
+            };
+            let _ = store.upsert_project(&pid, &canon, &title, None, now_ms);
+        };
+
+        // 1. Codex `state_5.sqlite`: `projects` + `project_roots` + `thread_sections` + memberships
+        let codex_state5 = home_root.join(".codex").join("state_5.sqlite");
+        if codex_state5.is_file() {
+            if let Ok(ro) = Connection::open_with_flags(
+                &codex_state5,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(400));
+                if let Ok(mut stmt) = ro.prepare(
+                    "SELECT p.name, r.path FROM projects p JOIN project_roots r ON r.project_id = p.id",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for (pname, ppath) in rows.flatten() {
+                            reg_project(self, &ppath, &pname);
+                        }
+                    }
+                }
+                let mut sec_names: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                if let Ok(mut stmt) = ro.prepare("SELECT id, name FROM thread_sections") {
+                    if let Ok(rows) =
+                        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for (sid, sname) in rows.flatten() {
+                            if !sid.trim().is_empty() && !sname.trim().is_empty() {
+                                let _ = self.conn.execute(
+                                    "INSERT INTO section_groups(section_id, name, source_origin, updated_at_ms)
+                                     VALUES (?1, ?2, 'codex', ?3)
+                                     ON CONFLICT(section_id) DO UPDATE SET name = excluded.name, updated_at_ms = MAX(section_groups.updated_at_ms, excluded.updated_at_ms)",
+                                    params![&sid, &sname, now_ms],
+                                );
+                                sec_names.insert(sid, sname);
+                            }
+                        }
+                    }
+                }
+                if !sec_names.is_empty() {
+                    if let Ok(mut stmt) = ro.prepare(
+                        "SELECT id, thread_section_id FROM threads WHERE thread_section_id IS NOT NULL AND thread_section_id != ''",
+                    ) {
+                        if let Ok(rows) = stmt
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        {
+                            for (tid, sec_id) in rows.flatten() {
+                                if let Some(sec_name) = sec_names.get(&sec_id) {
+                                    if let Ok(canon_sid) =
+                                        self.resolve_canonical_session_id("codex", &tid)
+                                    {
+                                        let _ = self.upsert_section_membership(
+                                            &sec_id,
+                                            sec_name,
+                                            "codex",
+                                            &canon_sid,
+                                            Some(&tid),
+                                            now_ms,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Antigravity `~/.gemini/config/projects/*.json` + `conversation_summaries.db` `group_id`
+        let ag_projects_dir = home_root.join(".gemini").join("config").join("projects");
+        if ag_projects_dir.is_dir() {
+            if let Ok(rd) = fs::read_dir(&ag_projects_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            let pname = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(arr) = val
+                                .pointer("/projectResources/resources")
+                                .and_then(|v| v.as_array())
+                            {
+                                for r in arr {
+                                    if let Some(uri) = r.get("folderUri").and_then(|v| v.as_str()) {
+                                        if let Some(decoded) =
+                                            crate::antigravity_native::decode_antigravity_file_uri(
+                                                uri,
+                                            )
+                                        {
+                                            reg_project(self, &decoded, pname);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ag_sum_db = home_root
+            .join(".gemini")
+            .join("antigravity")
+            .join("conversation_summaries.db");
+        if ag_sum_db.is_file() {
+            if let Ok(ro) = Connection::open_with_flags(
+                &ag_sum_db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(400));
+                if let Ok(mut stmt) = ro.prepare(
+                    "SELECT conversation_id, group_id FROM conversation_summaries WHERE COALESCE(group_id, '') != ''",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for (cid, gid) in rows.flatten() {
+                            if let Ok(canon_sid) =
+                                self.resolve_canonical_session_id("antigravity", &cid)
+                            {
+                                let _ = self.upsert_section_membership(
+                                    &gid,
+                                    &gid,
+                                    "antigravity",
+                                    &canon_sid,
+                                    Some(&cid),
+                                    now_ms,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. Antigravity `annotations/*.pbtxt` (`tags:"section:<Name>"` & `conversation_group_id`)
+        let ag_ann_dir = home_root
+            .join(".gemini")
+            .join("antigravity")
+            .join("annotations");
+        if ag_ann_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&ag_ann_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("pbtxt") {
+                        continue;
+                    }
+                    let Some(cid) = p.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Some(ann) =
+                        crate::antigravity_native::parse_antigravity_annotation_pbtxt(&p)
+                    else {
+                        continue;
+                    };
+                    let sec_tag_name = ann
+                        .tags
+                        .iter()
+                        .find_map(|t| t.strip_prefix("section:"))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let group_ref = ann
+                        .conversation_group_id
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ann.group_id.filter(|s| !s.trim().is_empty()));
+                    if sec_tag_name.is_none() && group_ref.is_none() {
+                        continue;
+                    }
+                    let canon_opt = self
+                        .resolve_canonical_session_id("antigravity", cid)
+                        .ok()
+                        .or_else(|| {
+                            self.resolve_canonical_session_id("antigravity-acp", cid)
+                                .ok()
+                        });
+                    if let Some(canon_sid) = canon_opt {
+                        let sec_name = sec_tag_name
+                            .clone()
+                            .or_else(|| group_ref.clone())
+                            .unwrap_or_default();
+                        // Reuse existing canonical `section_id` when a section with the same name
+                        // already exists (e.g. "Destruction Era" across Codex and Antigravity)!
+                        let existing_by_name: Option<String> = self
+                            .conn
+                            .query_row(
+                                "SELECT section_id FROM section_groups WHERE lower(name) = lower(?1) LIMIT 1",
+                                [&sec_name],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten();
+                        let sec_id = existing_by_name.or(group_ref).unwrap_or_else(|| {
+                            uuid5_namespace_url(&format!("ag-section:{sec_name}"))
+                        });
+                        let _ = self.upsert_section_membership(
+                            &sec_id,
+                            &sec_name,
+                            "antigravity",
+                            &canon_sid,
+                            Some(cid),
+                            now_ms,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. T3 Code `statev2.sqlite` (`projection_projects`, strictly READ-ONLY!)
+        let t3_db = home_root
+            .join(".t3")
+            .join("userdata")
+            .join("statev2.sqlite");
+        if t3_db.is_file() {
+            if let Ok(ro) = Connection::open_with_flags(
+                &t3_db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = ro.busy_timeout(std::time::Duration::from_millis(400));
+                if let Ok(mut stmt) = ro.prepare(
+                    "SELECT title, workspace_root FROM projection_projects WHERE COALESCE(workspace_root, '') != ''",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for (title, ws) in rows.flatten() {
+                            reg_project(self, &ws, &title);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Backfill missing/default `project_id` on any canonical session whose `workspace_cwd`
+        //    matches a registered project root!
+        let missing_proj_sessions: Vec<(String, String)> = self
+            .conn
+            .prepare(
+                "SELECT session_id, workspace_cwd FROM sessions
+                 WHERE COALESCE(workspace_cwd, '') != ''
+                   AND (project_id IS NULL OR project_id = '' OR project_id = 'default')",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for (sid, raw_ws) in missing_proj_sessions {
+            let canon = crate::adapters::canonicalize_workspace_cwd(&raw_ws);
+            if canon.is_empty() || canon == "." || canon == "/" {
+                continue;
+            }
+            if let Ok(Some(pid)) = self
+                .conn
+                .query_row(
+                    "SELECT project_id FROM projects WHERE canonical_root_path = ?1 AND project_id != 'default' LIMIT 1",
+                    [&canon],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let _ = self.assign_session_project(&sid, &pid, Some(&canon), now_ms);
+            }
+        }
+
+        // 4b. Prune any stale orphan `section_memberships` whose `section_id` was merged or removed
+        let _ = self.conn.execute(
+            "DELETE FROM section_memberships WHERE section_id NOT IN (SELECT section_id FROM section_groups)",
+            [],
+        );
+
+        // 5. Propagate canonical section memberships bidirectionally into Antigravity
+        //    (`conversation_summaries.group_id` + `annotations/<cid>.pbtxt`) and Codex
+        //    (`state_5.sqlite` `thread_sections` + `threads.thread_section_id`) for bound sessions!
+        let sec_links: Vec<(String, String, String)> = self
+            .conn
+            .prepare(
+                "SELECT m.session_id, g.section_id, g.name
+                 FROM section_memberships m
+                 JOIN section_groups g ON g.section_id = m.section_id",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        if !sec_links.is_empty() {
+            let ag_root = home_root.join(".gemini").join("antigravity");
+            let ag_sum_db = ag_root.join("conversation_summaries.db");
+            let cx_state5 = home_root.join(".codex").join("state_5.sqlite");
+            for (canon_sid, sec_id, sec_name) in sec_links {
+                let ag_native_id = self
+                    .get_binding(&canon_sid, "antigravity")
+                    .ok()
+                    .flatten()
+                    .map(|b| b.native_session_id)
+                    .unwrap_or_else(|| canon_sid.clone());
+                if ag_sum_db.is_file() {
+                    if let Ok(rw) = Connection::open_with_flags(
+                        &ag_sum_db,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    ) {
+                        let _ = rw.busy_timeout(std::time::Duration::from_millis(300));
+                        let updated = rw
+                            .execute(
+                                "UPDATE conversation_summaries SET group_id = ?1
+                                 WHERE conversation_id = ?2 AND COALESCE(group_id, '') = ''",
+                                params![&sec_id, &ag_native_id],
+                            )
+                            .unwrap_or(0);
+                        let row_exists = updated > 0
+                            || rw
+                                .query_row(
+                                    "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
+                                    [&ag_native_id],
+                                    |_| Ok(true),
+                                )
+                                .optional()
+                                .ok()
+                                .flatten()
+                                .unwrap_or(false);
+                        if row_exists {
+                            let ann_path = ag_root
+                                .join("annotations")
+                                .join(format!("{ag_native_id}.pbtxt"));
+                            let has_tag = ann_path.is_file()
+                                && crate::antigravity_native::parse_antigravity_annotation_pbtxt(
+                                    &ann_path,
+                                )
+                                .map(|a| a.tags.iter().any(|t| t == &format!("section:{sec_name}")))
+                                .unwrap_or(false);
+                            if !has_tag {
+                                let title = self
+                                    .session_title(&canon_sid)
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| {
+                                        rw.query_row(
+                                            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                                            [&ag_native_id],
+                                            |r| r.get::<_, String>(0),
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or_else(|| ag_native_id.clone());
+                                let _ =
+                                    crate::antigravity_native::write_antigravity_annotation_with_meta(
+                                        &ag_root,
+                                        &ag_native_id,
+                                        &title,
+                                        None,
+                                        Some(&sec_id),
+                                        Some(&sec_name),
+                                        now_ms,
+                                    );
+                            }
+                        }
+                    }
+                }
+                let cx_native_id = self
+                    .get_binding(&canon_sid, "codex")
+                    .ok()
+                    .flatten()
+                    .map(|b| b.native_session_id)
+                    .unwrap_or_else(|| canon_sid.clone());
+                if cx_state5.is_file() {
+                    if let Ok(rw) = Connection::open_with_flags(
+                        &cx_state5,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    ) {
+                        let _ = rw.busy_timeout(std::time::Duration::from_millis(300));
+                        let has_sec: bool = rw
+                            .query_row(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_sections'",
+                                [],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .unwrap_or(None)
+                            .unwrap_or(false);
+                        if has_sec {
+                            let now_s = now_ms / 1_000;
+                            let _ = rw.execute(
+                                "INSERT OR IGNORE INTO thread_sections(id, name, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?3)",
+                                params![&sec_id, &sec_name, now_s],
+                            );
+                            let _ = rw.execute(
+                                "UPDATE threads SET thread_section_id = ?1
+                                 WHERE id = ?2 AND COALESCE(thread_section_id, '') = ''",
+                                params![&sec_id, &cx_native_id],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One-time safe upgrade (v3) for pre-v1.6 canonical sessions, multi-provider sessions whose
+    /// `antigravity-acp` segment lacked full tool/thinking steps (e.g. `01a0b8fc` / `eee14a11.db`),
+    /// mid-stream truncated Markdown fragments, and canonical `tool_call`/`tool_result` pairing gaps!
+    pub fn backfill_rich_fidelity_epoch_v2(
+        &mut self,
+        home_root: &Path,
+        now_ms: i64,
+        probe: &dyn ProcessLivenessProbe,
+    ) -> Result<usize, StoreError> {
+        const EPOCH_KEY: &str = "rich_fidelity_epoch_v3_done";
+        if self.get_coordinator_meta_text(EPOCH_KEY)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let session_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT session_id FROM sessions ORDER BY updated_at_ms DESC")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            rows
+        };
+
+        let mut upgraded = 0usize;
+        for sid in session_ids {
+            let events = match self.list_session(&sid) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+
+            // Measure canonical pairing health (`missing_res` / `orphan_res`)!
+            let mut tc_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut tr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for e in &events {
+                if e.event_type != "message.appended" {
+                    continue;
+                }
+                let role = e.payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                let cid = e
+                    .payload
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !cid.is_empty() {
+                    if role == "tool_call" {
+                        tc_ids.insert(cid.to_string());
+                    } else if role == "tool_result" {
+                        tr_ids.insert(cid.to_string());
+                    }
+                }
+            }
+            let missing_res_cnt = tc_ids.difference(&tr_ids).count();
+            let orphan_res_cnt = tr_ids.difference(&tc_ids).count();
+            let has_pairing_gap = missing_res_cnt > 0 || orphan_res_cnt > 0;
+
+            let mut rebuilt_source_harness: Option<String> = None;
+
+            // Prefer `antigravity-acp` `.db`, then standalone `antigravity` `.db`
+            let source_binding = self
+                .get_binding(&sid, "antigravity-acp")
+                .ok()
+                .flatten()
+                .or_else(|| self.get_binding(&sid, "antigravity").ok().flatten())
+                .filter(|b| {
+                    let p = Path::new(&b.native_locator);
+                    p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("db")
+                });
+            if let Some(src_b) = source_binding {
+                let src_path = PathBuf::from(&src_b.native_locator);
+                let src_h = src_b.harness_id.as_str();
+                // Count canonical events belonging SPECIFICALLY to `src_h` vs OTHER harnesses!
+                let other_events: Vec<crate::SessionEvent> = events
+                    .iter()
+                    .filter(|e| {
+                        let sh = e
+                            .payload
+                            .get("source_harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        !sh.is_empty() && sh != src_h
+                    })
+                    .cloned()
+                    .collect();
+                let is_multi_provider = !other_events.is_empty();
+                let canon_src_rich_cnt = events
+                    .iter()
+                    .filter(|e| {
+                        let sh = e
+                            .payload
+                            .get("source_harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(src_h);
+                        sh == src_h
+                            && e.event_type == "message.appended"
+                            && matches!(
+                                e.payload.get("role").and_then(|v| v.as_str()),
+                                Some("tool_call" | "tool_result" | "thinking")
+                            )
+                    })
+                    .count();
+                let canon_src_asst_chars: usize = events
+                    .iter()
+                    .filter(|e| {
+                        let sh = e
+                            .payload
+                            .get("source_harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(src_h);
+                        sh == src_h
+                            && e.event_type == "message.appended"
+                            && e.payload.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                    })
+                    .map(|e| {
+                        e.payload
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(str::len)
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                let canon_src_msg_cnt = events
+                    .iter()
+                    .filter(|e| {
+                        let sh = e
+                            .payload
+                            .get("source_harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(src_h);
+                        sh == src_h
+                            && e.event_type == "message.appended"
+                            && matches!(
+                                e.payload.get("role").and_then(|v| v.as_str()),
+                                Some("user" | "assistant")
+                            )
+                    })
+                    .count();
+
+                // Guard against blindly scanning a 461 MB preserved target DB when no ACP source exists
+                let preserve_key = format!("preserve:ag:{}", src_path.display());
+                let is_preserved_target_db = src_h == "antigravity"
+                    && self
+                        .get_coordinator_meta_text(&preserve_key)
+                        .ok()
+                        .flatten()
+                        .map(|s| s != "none" && !s.is_empty())
+                        .unwrap_or(false);
+
+                if !is_preserved_target_db {
+                    if let Ok((decoded, _)) =
+                        crate::antigravity_native::read_antigravity_conv_db_steps(
+                            &src_path, -1, now_ms,
+                        )
+                    {
+                        let rich_cnt = decoded
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    s.kind,
+                                    crate::antigravity_native::AntigravityDecodedStepKind::Thinking
+                                        | crate::antigravity_native::AntigravityDecodedStepKind::ToolCall
+                                        | crate::antigravity_native::AntigravityDecodedStepKind::ToolResult
+                                )
+                            })
+                            .count();
+                        let src_msg_cnt = decoded
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    s.kind,
+                                    crate::antigravity_native::AntigravityDecodedStepKind::UserInput
+                                        | crate::antigravity_native::AntigravityDecodedStepKind::Assistant
+                                )
+                            })
+                            .count();
+                        let src_asst_chars: usize = decoded
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    s.kind,
+                                    crate::antigravity_native::AntigravityDecodedStepKind::Assistant
+                                )
+                            })
+                            .map(|s| s.text.len())
+                            .sum();
+                        let needs_rich_upgrade = rich_cnt > canon_src_rich_cnt + 20;
+                        let needs_truncation_heal = src_asst_chars > canon_src_asst_chars + 200
+                            && src_asst_chars * 10 > canon_src_asst_chars * 12;
+                        let needs_rebuild =
+                            needs_rich_upgrade || needs_truncation_heal || has_pairing_gap;
+
+                        if needs_rebuild
+                            && (canon_src_msg_cnt == 0 || src_msg_cnt + 2 >= canon_src_msg_cnt)
+                        {
+                            let prev_meta = self.session_metadata(&sid).ok().flatten();
+                            let cleared = {
+                                let tx = self.conn.transaction_with_behavior(
+                                    rusqlite::TransactionBehavior::Immediate,
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM session_events WHERE session_id = ?1",
+                                    [&sid],
+                                )?;
+                                let _ = tx.execute(
+                                    "DELETE FROM session_events_fts WHERE session_id = ?1",
+                                    [&sid],
+                                );
+                                // If multi-provider (e.g. `01a0b8fc` with 6,839 Codex events + ACP DB),
+                                // replay all non-ACP events first while repairing any orphan tool_result!
+                                if is_multi_provider {
+                                    let mut replayed_tc: std::collections::HashSet<String> =
+                                        std::collections::HashSet::new();
+                                    let mut replayed_tr: std::collections::HashSet<String> =
+                                        std::collections::HashSet::new();
+                                    for ev in &other_events {
+                                        if ev.event_type == "message.appended"
+                                            && ev.payload.get("role").and_then(|v| v.as_str())
+                                                == Some("tool_result")
+                                        {
+                                            if let Some(cid) =
+                                                ev.payload.get("call_id").and_then(|v| v.as_str())
+                                            {
+                                                if !cid.is_empty() && !replayed_tc.contains(cid) {
+                                                    replayed_tc.insert(cid.to_string());
+                                                    let mut cp = std::collections::BTreeMap::new();
+                                                    cp.insert(
+                                                        "role".into(),
+                                                        serde_json::Value::String(
+                                                            "tool_call".into(),
+                                                        ),
+                                                    );
+                                                    cp.insert(
+                                                        "call_id".into(),
+                                                        serde_json::Value::String(cid.to_string()),
+                                                    );
+                                                    cp.insert(
+                                                        "tool_name".into(),
+                                                        serde_json::Value::String(
+                                                            ev.payload
+                                                                .get("tool_name")
+                                                                .and_then(|v| v.as_str())
+                                                                .unwrap_or("tool")
+                                                                .to_string(),
+                                                        ),
+                                                    );
+                                                    cp.insert(
+                                                        "arguments_json".into(),
+                                                        serde_json::Value::String("{}".into()),
+                                                    );
+                                                    cp.insert(
+                                                        "text".into(),
+                                                        serde_json::Value::String(
+                                                            "tool:tool".into(),
+                                                        ),
+                                                    );
+                                                    if let Some(sh) =
+                                                        ev.payload.get("source_harness")
+                                                    {
+                                                        cp.insert(
+                                                            "source_harness".into(),
+                                                            sh.clone(),
+                                                        );
+                                                    }
+                                                    let _ = Self::append_in_tx(
+                                                        &tx,
+                                                        crate::EventDraft {
+                                                            event_id: format!(
+                                                                "repair-tc-{sid}-{cid}"
+                                                            ),
+                                                            session_id: sid.clone(),
+                                                            actor_id: ev.actor_id.clone(),
+                                                            fencing_token: ev.fencing_token.clone(),
+                                                            event_type: "message.appended".into(),
+                                                            recorded_at: ev.recorded_at.clone(),
+                                                            payload: cp,
+                                                        },
+                                                    );
+                                                }
+                                                replayed_tr.insert(cid.to_string());
+                                            }
+                                        } else if ev.event_type == "message.appended"
+                                            && ev.payload.get("role").and_then(|v| v.as_str())
+                                                == Some("tool_call")
+                                        {
+                                            if let Some(cid) =
+                                                ev.payload.get("call_id").and_then(|v| v.as_str())
+                                            {
+                                                if !cid.is_empty() {
+                                                    replayed_tc.insert(cid.to_string());
+                                                }
+                                            }
+                                        }
+                                        let _ = Self::append_in_tx(
+                                            &tx,
+                                            crate::EventDraft {
+                                                event_id: ev.event_id.clone(),
+                                                session_id: sid.clone(),
+                                                actor_id: ev.actor_id.clone(),
+                                                fencing_token: ev.fencing_token.clone(),
+                                                event_type: ev.event_type.clone(),
+                                                recorded_at: ev.recorded_at.clone(),
+                                                payload: ev.payload.clone(),
+                                            },
+                                        );
+                                    }
+                                    // Pair any remaining unmatched tool_call in other_events
+                                    for missing_cid in replayed_tc.difference(&replayed_tr) {
+                                        let mut rp = std::collections::BTreeMap::new();
+                                        rp.insert(
+                                            "role".into(),
+                                            serde_json::Value::String("tool_result".into()),
+                                        );
+                                        rp.insert(
+                                            "call_id".into(),
+                                            serde_json::Value::String(missing_cid.clone()),
+                                        );
+                                        rp.insert(
+                                            "text".into(),
+                                            serde_json::Value::String(
+                                                "[Tool call terminated without recorded output]"
+                                                    .into(),
+                                            ),
+                                        );
+                                        rp.insert("is_error".into(), serde_json::Value::Bool(true));
+                                        rp.insert(
+                                            "source_harness".into(),
+                                            serde_json::Value::String("codex".into()),
+                                        );
+                                        let _ = Self::append_in_tx(
+                                            &tx,
+                                            crate::EventDraft {
+                                                event_id: format!("repair-tr-{sid}-{missing_cid}"),
+                                                session_id: sid.clone(),
+                                                actor_id: "ingest:codex".into(),
+                                                fencing_token: "1".into(),
+                                                event_type: "message.appended".into(),
+                                                recorded_at: crate::time_util::epoch_ms_to_rfc3339(
+                                                    now_ms,
+                                                )
+                                                .unwrap_or_else(|_| {
+                                                    crate::time_util::now_rfc3339_utc()
+                                                }),
+                                                payload: rp,
+                                            },
+                                        );
+                                    }
+                                }
+                                tx.execute(
+                                    "UPDATE harness_session_bindings
+                                     SET ingest_byte_offset = 0
+                                     WHERE session_id = ?1 AND harness_id = ?2",
+                                    params![&sid, &src_b.harness_id],
+                                )?;
+                                // Invalidate incremental projection cursors for this session so
+                                // mirrors rebuild cleanly with full recovered history!
+                                let _ = tx.execute(
+                                    "DELETE FROM coordinator_meta WHERE meta_key LIKE 'inc:%'",
+                                    [],
+                                );
+                                tx.commit().is_ok()
+                            };
+                            if cleared
+                                && self
+                                    .ingest_antigravity_conv_db(
+                                        &sid,
+                                        &src_b.harness_id,
+                                        &src_b.native_session_id,
+                                        &src_path,
+                                        None,
+                                        now_ms,
+                                        probe,
+                                    )
+                                    .is_ok()
+                            {
+                                if let Some(pm) = prev_meta {
+                                    if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
+                                        let _ = self.assign_session_project(
+                                            &sid,
+                                            &pid,
+                                            pm.workspace_cwd.as_deref(),
+                                            now_ms,
+                                        );
+                                    }
+                                    if !pm.title.trim().is_empty() {
+                                        let _ = self.conn.execute(
+                                            "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
+                                            params![&pm.title, &sid],
+                                        );
+                                    }
+                                }
+                                rebuilt_source_harness = Some(src_b.harness_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if rebuilt_source_harness.is_none() {
+                continue;
+            }
+
+            // Re-project writable sibling mirrors with full rich fidelity (`step_type=132`,
+            // Codex `thread_items`, Claude chronological `thinking`/`tool_use`/`tool_result`)!
+            let siblings: Vec<_> = self
+                .list_bindings()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| b.session_id == sid)
+                .collect();
+            let ws_cwd = self
+                .session_metadata(&sid)
+                .ok()
+                .flatten()
+                .and_then(|m| m.workspace_cwd)
+                .unwrap_or_default();
+            for sib in siblings {
+                if rebuilt_source_harness.as_deref() == Some(sib.harness_id.as_str())
+                    || sib.sync_mode == "read_only_source"
+                    || sib.harness_id == "antigravity-acp"
+                {
+                    continue;
+                }
+                let raw_loc = sib
+                    .native_locator
+                    .split('#')
+                    .next()
+                    .unwrap_or(&sib.native_locator);
+                let sib_path = PathBuf::from(raw_loc);
+                let extra_home = if matches!(
+                    sib.harness_id.as_str(),
+                    "claude-desktop" | "claude-desktop-3p-code"
+                ) {
+                    Some(home_root.to_path_buf())
+                } else {
+                    infer_extra_home_from_locator(&sib.harness_id, &sib.native_locator)
+                };
+                let _ = self.project_harness_session_guarded(
+                    &sid,
+                    &sib.harness_id,
+                    &sib.native_session_id,
+                    &sib_path,
+                    extra_home.as_deref(),
+                    &ws_cwd,
+                    now_ms,
+                    &crate::runtime_guards::OsGuiProcessProbe,
+                );
+                if let Ok(Some(fresh)) = self.get_binding(&sid, &sib.harness_id) {
+                    crate::watcher::prime_binding_cursor_pub(self, &fresh, now_ms);
+                }
+            }
+            self.shrink_memory();
+            upgraded += 1;
+        }
+        let _ = self.set_coordinator_meta_text(EPOCH_KEY, "1");
+        self.shrink_memory();
+        Ok(upgraded)
+    }
+
+    /// One-time canonical tool-call/result identity hygiene across ALL sessions:
+    /// guarantees ZERO duplicate `call_id`s, ZERO orphan `tool_result`s, and ZERO historical
+    /// unmatched `tool_call`s across the entire canonical database, then refreshes affected mirrors.
+    pub fn repair_canonical_tool_pairing_epoch_v1(
+        &mut self,
+        home_root: &Path,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        const EPOCH_KEY: &str = "canonical_pairing_epoch_v1_done";
+        if self.get_coordinator_meta_text(EPOCH_KEY)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let session_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT session_id FROM sessions ORDER BY updated_at_ms DESC")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            rows
+        };
+
+        let mut repaired = 0usize;
+        for sid in session_ids {
+            let events = match self.list_session_unchecked_fast(&sid) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let mut tc_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut tr_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for ev in &events {
+                if ev.event_type != "message.appended" {
+                    continue;
+                }
+                let role = ev
+                    .payload
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cid = ev
+                    .payload
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if cid.is_empty() {
+                    continue;
+                }
+                if role == "tool_call" {
+                    *tc_counts.entry(cid.to_string()).or_default() += 1;
+                } else if role == "tool_result" {
+                    *tr_counts.entry(cid.to_string()).or_default() += 1;
+                }
+            }
+            let has_dup_tc = tc_counts.values().any(|&c| c > 1);
+            let has_dup_tr = tr_counts.values().any(|&c| c > 1);
+            let has_missing = tc_counts.keys().any(|k| !tr_counts.contains_key(k));
+            let has_orphan = tr_counts.keys().any(|k| !tc_counts.contains_key(k));
+            if !has_dup_tc && !has_dup_tr && !has_missing && !has_orphan {
+                continue;
+            }
+
+            let prev_meta = self.session_metadata(&sid).ok().flatten();
+            let mut seen_tc: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut seen_tr: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut pending_tc_meta: Vec<(String, String, String, String)> = Vec::new();
+            let mut clean_drafts: Vec<crate::EventDraft> = Vec::with_capacity(events.len());
+            for ev in &events {
+                if ev.event_type == "message.appended" {
+                    let role = ev
+                        .payload
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !cid.is_empty() && role == "tool_call" {
+                        if !seen_tc.insert(cid.to_string()) {
+                            continue;
+                        }
+                        let tname = ev
+                            .payload
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let sh = ev
+                            .payload
+                            .get("source_harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        pending_tc_meta.push((cid.to_string(), tname, sh, ev.recorded_at.clone()));
+                    } else if !cid.is_empty() && role == "tool_result" {
+                        if !seen_tr.insert(cid.to_string()) {
+                            continue;
+                        }
+                        if seen_tc.insert(cid.to_string()) {
+                            let mut cp = std::collections::BTreeMap::new();
+                            cp.insert("role".into(), serde_json::Value::String("tool_call".into()));
+                            cp.insert("call_id".into(), serde_json::Value::String(cid.to_string()));
+                            let tname = ev
+                                .payload
+                                .get("tool_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool");
+                            cp.insert(
+                                "tool_name".into(),
+                                serde_json::Value::String(tname.to_string()),
+                            );
+                            cp.insert(
+                                "arguments_json".into(),
+                                serde_json::Value::String("{}".into()),
+                            );
+                            cp.insert(
+                                "text".into(),
+                                serde_json::Value::String(format!("tool:{tname}")),
+                            );
+                            if let Some(sh) = ev.payload.get("source_harness") {
+                                cp.insert("source_harness".into(), sh.clone());
+                            }
+                            clean_drafts.push(crate::EventDraft {
+                                event_id: format!("pair-tc-{sid}-{cid}"),
+                                session_id: sid.clone(),
+                                actor_id: ev.actor_id.clone(),
+                                fencing_token: ev.fencing_token.clone(),
+                                event_type: "message.appended".into(),
+                                recorded_at: ev.recorded_at.clone(),
+                                payload: cp,
+                            });
+                        }
+                    }
+                }
+                clean_drafts.push(crate::EventDraft {
+                    event_id: ev.event_id.clone(),
+                    session_id: sid.clone(),
+                    actor_id: ev.actor_id.clone(),
+                    fencing_token: ev.fencing_token.clone(),
+                    event_type: ev.event_type.clone(),
+                    recorded_at: ev.recorded_at.clone(),
+                    payload: ev.payload.clone(),
+                });
+            }
+            let last_tok = events
+                .last()
+                .map(|e| e.fencing_token.clone())
+                .unwrap_or_else(|| "1".into());
+            for (cid, tname, sh, ts) in pending_tc_meta {
+                if !seen_tr.contains(&cid) {
+                    let mut rp = std::collections::BTreeMap::new();
+                    rp.insert(
+                        "role".into(),
+                        serde_json::Value::String("tool_result".into()),
+                    );
+                    rp.insert("call_id".into(), serde_json::Value::String(cid.clone()));
+                    rp.insert("tool_name".into(), serde_json::Value::String(tname));
+                    rp.insert(
+                        "text".into(),
+                        serde_json::Value::String(
+                            "[Tool call terminated without recorded output]".into(),
+                        ),
+                    );
+                    rp.insert("is_error".into(), serde_json::Value::Bool(true));
+                    rp.insert("source_harness".into(), serde_json::Value::String(sh));
+                    clean_drafts.push(crate::EventDraft {
+                        event_id: format!("pair-tr-{sid}-{cid}"),
+                        session_id: sid.clone(),
+                        actor_id: "ingest:pairing-hygiene".into(),
+                        fencing_token: last_tok.clone(),
+                        event_type: "message.appended".into(),
+                        recorded_at: ts,
+                        payload: rp,
+                    });
+                }
+            }
+
+            let committed = {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM session_events WHERE session_id = ?1", [&sid])?;
+                let _ = tx.execute(
+                    "DELETE FROM session_events_fts WHERE session_id = ?1",
+                    [&sid],
+                );
+                for d in clean_drafts {
+                    let _ = Self::append_in_tx(&tx, d)?;
+                }
+                let _ = tx.execute(
+                    "DELETE FROM coordinator_meta WHERE meta_key LIKE 'inc:%'",
+                    [],
+                );
+                tx.commit().is_ok()
+            };
+            if committed {
+                if let Some(pm) = prev_meta {
+                    if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
+                        let _ = self.assign_session_project(
+                            &sid,
+                            &pid,
+                            pm.workspace_cwd.as_deref(),
+                            now_ms,
+                        );
+                    }
+                    if !pm.title.trim().is_empty() {
+                        let _ = self.conn.execute(
+                            "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
+                            params![&pm.title, &sid],
+                        );
+                    }
+                }
+                let siblings: Vec<_> = self
+                    .list_bindings()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| b.session_id == sid)
+                    .collect();
+                let ws_cwd = self
+                    .session_metadata(&sid)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.workspace_cwd)
+                    .unwrap_or_default();
+                for sib in siblings {
+                    if sib.sync_mode == "read_only_source" || sib.harness_id == "antigravity-acp" {
+                        continue;
+                    }
+                    let raw_loc = sib
+                        .native_locator
+                        .split('#')
+                        .next()
+                        .unwrap_or(&sib.native_locator);
+                    let sib_path = PathBuf::from(raw_loc);
+                    let extra_home = if matches!(
+                        sib.harness_id.as_str(),
+                        "claude-desktop" | "claude-desktop-3p-code"
+                    ) {
+                        Some(home_root.to_path_buf())
+                    } else {
+                        infer_extra_home_from_locator(&sib.harness_id, &sib.native_locator)
+                    };
+                    let _ = self.project_harness_session_guarded(
+                        &sid,
+                        &sib.harness_id,
+                        &sib.native_session_id,
+                        &sib_path,
+                        extra_home.as_deref(),
+                        &ws_cwd,
+                        now_ms,
+                        &crate::runtime_guards::OsGuiProcessProbe,
+                    );
+                    if let Ok(Some(fresh)) = self.get_binding(&sid, &sib.harness_id) {
+                        crate::watcher::prime_binding_cursor_pub(self, &fresh, now_ms);
+                    }
+                }
+                self.shrink_memory();
+                repaired += 1;
+            }
+        }
+        let _ = self.set_coordinator_meta_text(EPOCH_KEY, "1");
+        self.shrink_memory();
+        Ok(repaired)
     }
 }
 

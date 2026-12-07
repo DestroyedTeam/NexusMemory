@@ -1789,3 +1789,424 @@ fn antigravity_and_antigravity_acp_shared_session_zero_conflict_and_prefix_dedup
         "cursor must advance even when all turns deduplicated to empty"
     );
 }
+
+#[test]
+fn full_fidelity_steps_thinking_tools_markdown_projects_and_sections_across_four_harnesses() {
+    use nexus_memory_system_core::antigravity_native::{
+        read_antigravity_conv_db_steps, write_antigravity_conv_db_steps_with_preserve,
+        AntigravityDecodedStepKind, AntigravityToolCallSpec, AntigravityWriteGenericTool,
+        AntigravityWriteStep,
+    };
+
+    let tmp = TempDirGuard::new("full-fidelity-4h");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let ws = tmp.path().join("workspace/demo-repo");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().to_string();
+    let ws_uri = nexus_memory_system_core::antigravity_native::encode_antigravity_file_uri(&ws_str);
+
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let probe = nexus_memory_system_core::coordinator::OsProcessProbe;
+    let now_ms = 1_796_600_000_000i64;
+
+    // ── 1. Seed rich Antigravity 2.x ACP `.db` (thinking + run_command ok/err + MCP + Markdown) ──
+    let sid = "01a9f001-1111-7000-8000-000000000001";
+    let acp_db = home.join(format!("acp/conversations/{sid}.db"));
+    let final_md = "## 审计结论\n\n- 状态：**通过**\n\n```rust\nfn ok() -> bool { true }\n```\n\n| 项 | 结果 |\n|---|---|\n| 同步 | 100% |";
+    let rich_steps = vec![
+        AntigravityWriteStep::UserInput {
+            text: "请检查仓库并运行测试\n- 保留所有中间步骤".into(),
+            timestamp: "2026-12-07T08:00:00Z".into(),
+        },
+        AntigravityWriteStep::PlannerResponse {
+            text: "我先检查 Git 状态、运行测试并拉取项目列表。".into(),
+            thinking: Some("**Planning checks**\n1. Inspect git status\n2. Run failing test\n3. Query MCP projects".into()),
+            tool_calls: vec![
+                AntigravityToolCallSpec {
+                    call_id: "call_cmd_ok".into(),
+                    tool_name: "run_command".into(),
+                    arguments_json: json!({"CommandLine": "git status -sb", "cwd": ws_str}).to_string(),
+                },
+                AntigravityToolCallSpec {
+                    call_id: "call_cmd_err".into(),
+                    tool_name: "run_command".into(),
+                    arguments_json: json!({"CommandLine": "cargo test broken", "cwd": ws_str}).to_string(),
+                },
+                AntigravityToolCallSpec {
+                    call_id: "call_mcp_proj".into(),
+                    tool_name: "mcp_t3-code_t3_project_list".into(),
+                    arguments_json: json!({"limit": 10}).to_string(),
+                },
+            ],
+            phase_code: 1,
+            timestamp: "2026-12-07T08:00:02Z".into(),
+        },
+        AntigravityWriteStep::GenericTool(AntigravityWriteGenericTool {
+            call_id: "call_cmd_ok".into(),
+            tool_name: "run_command".into(),
+            arguments_json: json!({"CommandLine": "git status -sb", "cwd": ws_str}).to_string(),
+            output: "## main...origin/main\n M src/lib.rs\n".into(),
+            command: Some("git status -sb".into()),
+            cwd: Some(ws_str.clone()),
+            exit_code: Some(0),
+            is_error: false,
+            summary: Some("Check git status".into()),
+            verb: Some("Ran".into()),
+            icon: Some("terminal".into()),
+            category: Some("terminal".into()),
+            timestamp: "2026-12-07T08:00:03Z".into(),
+        }),
+        AntigravityWriteStep::GenericTool(AntigravityWriteGenericTool {
+            call_id: "call_cmd_err".into(),
+            tool_name: "run_command".into(),
+            arguments_json: json!({"CommandLine": "cargo test broken", "cwd": ws_str}).to_string(),
+            output: "error: test `broken` failed (exit code 2)\n".into(),
+            command: Some("cargo test broken".into()),
+            cwd: Some(ws_str.clone()),
+            exit_code: Some(2),
+            is_error: true,
+            summary: Some("Run broken test".into()),
+            verb: Some("Ran".into()),
+            icon: Some("terminal".into()),
+            category: Some("terminal".into()),
+            timestamp: "2026-12-07T08:00:04Z".into(),
+        }),
+        AntigravityWriteStep::GenericTool(AntigravityWriteGenericTool {
+            call_id: "call_mcp_proj".into(),
+            tool_name: "mcp_t3-code_t3_project_list".into(),
+            arguments_json: json!({"limit": 10}).to_string(),
+            output: "{\"projects\":[{\"title\":\"demo-repo\"}]}".into(),
+            command: None,
+            cwd: None,
+            exit_code: None,
+            is_error: false,
+            summary: Some("List T3 projects".into()),
+            verb: Some("Executed".into()),
+            icon: Some("build".into()),
+            category: Some("actions".into()),
+            timestamp: "2026-12-07T08:00:05Z".into(),
+        }),
+        AntigravityWriteStep::PlannerResponse {
+            text: final_md.into(),
+            thinking: Some("All tool outputs collected; writing Markdown summary.".into()),
+            tool_calls: Vec::new(),
+            phase_code: 2,
+            timestamp: "2026-12-07T08:00:08Z".into(),
+        },
+    ];
+    write_antigravity_conv_db_steps_with_preserve(
+        &acp_db,
+        sid,
+        sid,
+        "proj-demo",
+        &ws_uri,
+        &rich_steps,
+        now_ms,
+        now_ms + 8_000,
+        None,
+    )
+    .unwrap();
+
+    // Ingest into canonical store
+    let ing = store
+        .ingest_antigravity_conv_db(
+            sid,
+            "antigravity-acp",
+            sid,
+            &acp_db,
+            None,
+            now_ms + 9_000,
+            &probe,
+        )
+        .unwrap();
+    assert!(
+        ing.events_appended >= 9,
+        "must ingest user, thinking, commentary, 3 tool_calls, 3 tool_results, final_md; got {}",
+        ing.events_appended
+    );
+
+    // Attach canonical Project + Section Group
+    store
+        .upsert_project("proj-demo", &ws_str, "demo-repo", None, now_ms + 9_000)
+        .unwrap();
+    store
+        .assign_session_project(sid, "proj-demo", Some(&ws_str), now_ms + 9_000)
+        .unwrap();
+    store
+        .upsert_section_membership(
+            "sec-destruction",
+            "Destruction Era",
+            "codex",
+            sid,
+            Some(sid),
+            now_ms + 9_000,
+        )
+        .unwrap();
+
+    // ── 2. Project to Standalone Antigravity 2.x and verify ZERO loss of steps/thinking/tools/group_id ──
+    let ag_root = home.join(".gemini/antigravity");
+    let ag_sum_db = ag_root.join("conversation_summaries.db");
+    init_antigravity_summaries_db(&ag_sum_db);
+    let ag_brain_dir = ag_root.join("brain").join(sid);
+    store
+        .project_to_antigravity(sid, sid, &ag_brain_dir, &ws_str, now_ms + 10_000)
+        .unwrap();
+
+    let ag_proj_db = ag_root.join("conversations").join(format!("{sid}.db"));
+    let (decoded_ag, _) = read_antigravity_conv_db_steps(&ag_proj_db, -1, now_ms).unwrap();
+    assert_eq!(
+        decoded_ag
+            .iter()
+            .filter(|s| s.kind == AntigravityDecodedStepKind::UserInput)
+            .count(),
+        1
+    );
+    assert_eq!(
+        decoded_ag
+            .iter()
+            .filter(|s| s.kind == AntigravityDecodedStepKind::Thinking)
+            .count(),
+        2,
+        "both thinking blocks must survive Antigravity projection"
+    );
+    assert_eq!(
+        decoded_ag
+            .iter()
+            .filter(|s| s.kind == AntigravityDecodedStepKind::ToolCall)
+            .count(),
+        3,
+        "all 3 tool calls must survive Antigravity step_type=15/132 projection"
+    );
+    let trs: Vec<_> = decoded_ag
+        .iter()
+        .filter(|s| s.kind == AntigravityDecodedStepKind::ToolResult)
+        .collect();
+    assert_eq!(trs.len(), 3);
+    assert_eq!(trs[0].command.as_deref(), Some("git status -sb"));
+    assert_eq!(trs[0].exit_code, Some(0));
+    assert!(trs[0].text.contains("M src/lib.rs"));
+    assert_eq!(trs[1].exit_code, Some(2));
+    assert!(trs[1].is_error);
+    assert!(trs[2].text.contains("demo-repo"));
+    assert!(
+        decoded_ag
+            .iter()
+            .any(|s| s.kind == AntigravityDecodedStepKind::Assistant && s.text == final_md),
+        "exact Markdown formatting must survive verbatim"
+    );
+    {
+        let sconn = Connection::open(&ag_sum_db).unwrap();
+        let (scnt, gid): (i64, String) = sconn
+            .query_row(
+                "SELECT step_count, group_id FROM conversation_summaries WHERE conversation_id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(scnt, 6, "step_count must include all 14/15/132 steps");
+        assert_eq!(
+            gid, "sec-destruction",
+            "section group_id must propagate to Antigravity"
+        );
+    }
+
+    // ── 3. Project to Codex (rollout + thread_history_1.sqlite + state_5.sqlite sections/projects) ──
+    let codex_home = home.join(".codex");
+    init_codex_0173_dbs(&codex_home, "existing-proj", "/tmp/other");
+    // Add `thread_sections` + `thread_section_id` columns matching Codex 0.173+ live schema
+    {
+        let s5 = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        s5.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thread_sections (id TEXT PRIMARY KEY, name TEXT NOT NULL, appearance TEXT);
+             CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+             ALTER TABLE threads ADD COLUMN thread_section_id TEXT;",
+        )
+        .unwrap();
+    }
+    let rollout_path = codex_home.join(format!(
+        "sessions/2026/12/07/rollout-2026-12-07T08-00-00-{sid}.jsonl"
+    ));
+    store
+        .project_to_codex(
+            sid,
+            sid,
+            &rollout_path,
+            Some(&codex_home),
+            &ws_str,
+            now_ms + 11_000,
+        )
+        .unwrap();
+    {
+        let hconn = Connection::open(codex_home.join("thread_history_1.sqlite")).unwrap();
+        let types: Vec<String> = hconn
+            .prepare("SELECT item_type FROM thread_items WHERE thread_id = ?1 ORDER BY rollout_ordinal ASC")
+            .unwrap()
+            .query_map([sid], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            types.contains(&"userMessage".to_string()),
+            "missing userMessage: {types:?}"
+        );
+        assert!(
+            types.contains(&"reasoning".to_string()),
+            "missing reasoning: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| t.as_str() == "commandExecution")
+                .count(),
+            2,
+            "both shell commands must appear as native commandExecution items: {types:?}"
+        );
+        assert_eq!(
+            types.iter().filter(|t| t.as_str() == "mcpToolCall").count(),
+            1,
+            "MCP call must appear as native mcpToolCall item: {types:?}"
+        );
+        assert!(types.contains(&"agentMessage".to_string()));
+
+        let s5 = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        let sec_name: String = s5
+            .query_row(
+                "SELECT name FROM thread_sections WHERE id = 'sec-destruction'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sec_name, "Destruction Era");
+        let (t_sec, t_proj): (Option<String>, Option<String>) = s5
+            .query_row(
+                "SELECT thread_section_id, project_id FROM threads WHERE id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(t_sec.as_deref(), Some("sec-destruction"));
+        assert!(
+            t_proj.is_some(),
+            "Codex project_id must be auto-registered for workspace"
+        );
+    }
+
+    // ── 4. Project to Claude Code and verify chronological thinking + tool_use + tool_result + Markdown ──
+    let cc_path = home.join(format!(".claude/projects/-demo/{sid}.jsonl"));
+    store
+        .project_to_claude_code(sid, sid, &cc_path, &ws_str, now_ms + 12_000)
+        .unwrap();
+    let cc_raw = fs::read_to_string(&cc_path).unwrap();
+    let cc_recs: Vec<Value> = cc_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Expect chronological order: user -> assistant(thinking+text+3 tool_use) -> user(3 tool_result) -> assistant(thinking+final_md) -> custom-title
+    assert_eq!(cc_recs[0]["type"], "user");
+    assert_eq!(cc_recs[1]["type"], "assistant");
+    assert_eq!(cc_recs[1]["message"]["stop_reason"], "tool_use");
+    let b1 = cc_recs[1]["message"]["content"].as_array().unwrap();
+    assert!(b1.iter().any(|b| b["type"] == "thinking"));
+    assert_eq!(b1.iter().filter(|b| b["type"] == "tool_use").count(), 3);
+    assert_eq!(cc_recs[2]["type"], "user");
+    let b2 = cc_recs[2]["message"]["content"].as_array().unwrap();
+    assert_eq!(b2.iter().filter(|b| b["type"] == "tool_result").count(), 3);
+    assert_eq!(b2[1]["is_error"], true);
+    assert_eq!(cc_recs[3]["type"], "assistant");
+    let b3 = cc_recs[3]["message"]["content"].as_array().unwrap();
+    assert!(b3
+        .iter()
+        .any(|b| b["type"] == "text" && b["text"] == final_md));
+
+    // ── 5. Reverse check: Codex reasoning + custom_tool_call + web_search_call -> Canonical -> Antigravity ──
+    let sid_rev = "01a9f002-2222-7000-8000-000000000002";
+    let cx_src = codex_home.join(format!(
+        "sessions/2026/12/07/rollout-2026-12-07T09-00-00-{sid_rev}.jsonl"
+    ));
+    let cx_lines = [
+        json!({"timestamp":"2026-12-07T09:00:00Z","type":"session_meta","payload":{"id":sid_rev,"cwd":ws_str,"title":"Codex Rich Source"}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Patch file and search docs"}]}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:02Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Checking patch target first"}]}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"ct_1","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:04Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"ct_1","output":"Success. Updated 1 file."}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:05Z","type":"response_item","payload":{"type":"web_search_call","id":"ws_1","action":{"query":"rust rusqlite wal"}}}).to_string(),
+        json!({"timestamp":"2026-12-07T09:00:06Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done patching!"}]}}).to_string(),
+    ];
+    fs::write(&cx_src, cx_lines.join("\n") + "\n").unwrap();
+    store
+        .ingest_jsonl_delta(
+            sid_rev,
+            "codex",
+            sid_rev,
+            &cx_src,
+            None,
+            now_ms + 20_000,
+            &probe,
+        )
+        .unwrap();
+    let rev_events = store.list_session(sid_rev).unwrap();
+    assert!(rev_events
+        .iter()
+        .any(|e| e.payload.get("role").and_then(Value::as_str) == Some("thinking")));
+    assert!(rev_events
+        .iter()
+        .any(|e| e.payload.get("tool_name").and_then(Value::as_str) == Some("apply_patch")));
+    assert!(rev_events
+        .iter()
+        .any(|e| e.payload.get("tool_name").and_then(Value::as_str) == Some("web_search")));
+    assert!(rev_events
+        .iter()
+        .any(
+            |e| e.payload.get("role").and_then(Value::as_str) == Some("tool_result")
+                && e.payload.get("text").and_then(Value::as_str)
+                    == Some("Success. Updated 1 file.")
+        ));
+
+    // ── 6. T3 Code `orchestration_v2_projection_turn_items` read-only ingest ──
+    let t3_db = home.join(".t3/userdata/statev2.sqlite");
+    fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
+    let t3_tid = "01a9f003-3333-7000-8000-000000000003";
+    {
+        let tc = Connection::open(&t3_db).unwrap();
+        tc.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, \"type\" TEXT, status TEXT, updated_at TEXT, payload_json TEXT);",
+        ).unwrap();
+        tc.execute(
+            "INSERT INTO projection_projects VALUES ('p1', 'demo-repo', ?1)",
+            [&ws_str],
+        )
+        .unwrap();
+        tc.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p1', 'T3 Rich Thread', '2026-12-07T09:10:00Z', NULL, '{\"tags\":[\"Sprint-1\"]}')", [t3_tid]).unwrap();
+        tc.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti1', ?1, 1, 'user_message', 'completed', '2026-12-07T09:10:01Z', '{\"text\":\"Check build\"}')", [t3_tid]).unwrap();
+        tc.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti2', ?1, 2, 'reasoning', 'completed', '2026-12-07T09:10:02Z', '{\"text\":\"Inspecting Cargo.toml\"}')", [t3_tid]).unwrap();
+        tc.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti3', ?1, 3, 'command_execution', 'completed', '2026-12-07T09:10:03Z', '{\"title\":\"Build\",\"input\":\"cargo check\",\"output\":\"Finished dev\",\"exitCode\":0}')", [t3_tid]).unwrap();
+        tc.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti4', ?1, 4, 'assistant_message', 'completed', '2026-12-07T09:10:04Z', '{\"text\":\"Build is green!\"}')", [t3_tid]).unwrap();
+    }
+    store
+        .ingest_t3code_thread(t3_tid, t3_tid, &t3_db, None, now_ms + 30_000, &probe)
+        .unwrap();
+    let t3_evs = store.list_session(t3_tid).unwrap();
+    assert!(t3_evs
+        .iter()
+        .any(|e| e.payload.get("role").and_then(Value::as_str) == Some("thinking")));
+    assert!(t3_evs
+        .iter()
+        .any(|e| e.payload.get("tool_name").and_then(Value::as_str) == Some("run_command")));
+    assert!(t3_evs
+        .iter()
+        .any(
+            |e| e.payload.get("role").and_then(Value::as_str) == Some("tool_result")
+                && e.payload.get("text").and_then(Value::as_str) == Some("Finished dev")
+        ));
+    assert!(t3_evs
+        .iter()
+        .any(
+            |e| e.payload.get("role").and_then(Value::as_str) == Some("assistant")
+                && e.payload.get("text").and_then(Value::as_str) == Some("Build is green!")
+        ));
+}

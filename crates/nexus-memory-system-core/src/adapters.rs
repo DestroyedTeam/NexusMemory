@@ -18,7 +18,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -266,6 +266,103 @@ pub(crate) fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), std::
     }
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// Stream-copy `0..prefix_len` bytes of `path` (inserting a trailing `\n` if needed) + `delta`
+/// into an atomic temp file, hashing with SHA-256 on the fly using a fixed 64 KiB buffer so
+/// multi-hundred-MB or multi-GB preserved rollouts NEVER spike RAM!
+pub(crate) fn atomic_write_prefix_plus_delta(
+    path: &Path,
+    prefix_len: u64,
+    delta: &[u8],
+) -> Result<(u64, String), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                let mut p = fs::metadata(parent)?.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(parent, p);
+            }
+        }
+    }
+    let tmp_name = format!(
+        ".{}.nms-tmp-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "out".into()),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut hasher = Sha256::new();
+    let mut total_written = 0u64;
+    {
+        let mut out = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            let mut p = out.metadata()?.permissions();
+            p.set_mode(0o600);
+            out.set_permissions(p)?;
+        }
+        let mut last_byte: Option<u8> = None;
+        if prefix_len > 0 && path.is_file() {
+            let mut src = File::open(path)?.take(prefix_len);
+            let mut buf = [0u8; 65_536];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                total_written += n as u64;
+                last_byte = Some(buf[n - 1]);
+            }
+        }
+        if let Some(b) = last_byte {
+            if b != b'\n' {
+                out.write_all(b"\n")?;
+                hasher.update(b"\n");
+                total_written += 1;
+            }
+        }
+        if !delta.is_empty() {
+            out.write_all(delta)?;
+            hasher.update(delta);
+            total_written += delta.len() as u64;
+        }
+        out.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok((total_written, format!("{:x}", hasher.finalize())))
+}
+
+/// Check if byte `prefix_len - 1` of `path` is `\n` without reading the whole file.
+pub(crate) fn prefix_effective_len_with_newline(path: &Path, prefix_len: u64) -> u64 {
+    if prefix_len == 0 || !path.is_file() {
+        return 0;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return prefix_len;
+    };
+    let Ok(actual_len) = f.metadata().map(|m| m.len()) else {
+        return prefix_len;
+    };
+    let eff = prefix_len.min(actual_len);
+    if eff == 0 {
+        return 0;
+    }
+    let mut last = [0u8; 1];
+    if f.seek(SeekFrom::Start(eff - 1)).is_ok() && f.read_exact(&mut last).is_ok() {
+        if last[0] == b'\n' {
+            eff
+        } else {
+            eff + 1
+        }
+    } else {
+        eff
+    }
 }
 
 pub(crate) fn extract_content_text(val: &Value) -> String {
@@ -1207,11 +1304,53 @@ impl EventStore {
         cwd: &str,
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
-        let events = self.list_session(session_id)?;
-        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
+        #[derive(Serialize, Deserialize)]
+        struct ClaudeCodeIncCursor {
+            last_seq: u64,
+            content_end_byte: u64,
+            total_file_len: u64,
+            last_uuid: Option<String>,
+            last_role: String,
+            seq_idx: usize,
+        }
+        let head_seq = self.session_head_sequence(session_id)?;
         let title = self
             .session_title(session_id)?
             .unwrap_or_else(|| session_id.into());
+        let inc_key = format!("inc:cc:{}", target_path.display());
+
+        // Fast O(delta) incremental append path: loads ONLY events after `inc.last_seq` (4 KB
+        // instead of 21 MB!) and appends directly onto the existing `.jsonl` when no role merge
+        // with the prior record is needed!
+        let inc_fast: Option<(ClaudeCodeIncCursor, Vec<SessionEvent>)> = self
+            .get_coordinator_meta_text(&inc_key)?
+            .and_then(|raw| serde_json::from_str::<ClaudeCodeIncCursor>(&raw).ok())
+            .filter(|inc| {
+                inc.last_seq > 0
+                    && inc.last_seq < head_seq
+                    && target_path.is_file()
+                    && fs::metadata(target_path)
+                        .map(|m| m.len() == inc.total_file_len && m.len() >= inc.content_end_byte)
+                        .unwrap_or(false)
+            })
+            .and_then(|inc| {
+                let delta = self.list_session_since(session_id, inc.last_seq).ok()?;
+                let first_role = delta.iter().find_map(|e| {
+                    if e.event_type != "message.appended" {
+                        return None;
+                    }
+                    match e.payload.get("role").and_then(Value::as_str)? {
+                        "user" => Some("user"),
+                        "assistant" | "thinking" | "tool_call" | "tool_result" => Some("assistant"),
+                        _ => None,
+                    }
+                });
+                match first_role {
+                    Some(r) if r != inc.last_role.as_str() => Some((inc, delta)),
+                    None => Some((inc, delta)),
+                    _ => None,
+                }
+            });
 
         // Non-destructive in-place continuation watermark for pre-existing native Claude Code
         // `.jsonl` files (preserves 100% of original native `thinking`/`tool_use`/`api-request`
@@ -1223,178 +1362,383 @@ impl EventStore {
             base_canonical_seq: u64,
         }
         let preserve_key = format!("preserve:cc:{}", target_path.display());
-        let preserve_base: Option<ClaudeCodePreserveBase> =
-            match self.get_coordinator_meta_text(&preserve_key)? {
-                Some(raw) if raw == "none" => None,
-                Some(raw) => serde_json::from_str::<ClaudeCodePreserveBase>(&raw).ok(),
-                None => {
-                    let mut detected: Option<ClaudeCodePreserveBase> = None;
-                    if target_path.is_file() {
-                        if let Ok(meta) = fs::metadata(target_path) {
-                            let file_len = meta.len();
-                            if file_len > 0 {
-                                let mut last_uuid: Option<String> = None;
-                                if let Ok(f) = File::open(target_path) {
-                                    use std::io::{BufRead, BufReader};
-                                    for ln in BufReader::new(f).lines().map_while(Result::ok) {
-                                        let t = ln.trim();
-                                        if t.is_empty() {
-                                            continue;
-                                        }
-                                        if let Ok(v) = serde_json::from_str::<Value>(t) {
-                                            if let Some(u) = v
-                                                .get("uuid")
-                                                .and_then(Value::as_str)
-                                                .filter(|s| !s.trim().is_empty())
-                                            {
-                                                last_uuid = Some(u.to_string());
+        let (preserve_base, render_events, mut parent_uuid, mut seq_idx, inc_append_offset): (
+            Option<ClaudeCodePreserveBase>,
+            Vec<SessionEvent>,
+            Option<String>,
+            usize,
+            Option<u64>,
+        ) = if let Some((inc, delta)) = inc_fast {
+            (
+                None,
+                delta,
+                inc.last_uuid,
+                inc.seq_idx,
+                Some(inc.content_end_byte),
+            )
+        } else {
+            let events = self.list_session_unchecked_fast(session_id)?;
+            let pb: Option<ClaudeCodePreserveBase> =
+                match self.get_coordinator_meta_text(&preserve_key)? {
+                    Some(raw) if raw == "none" => None,
+                    Some(raw) => serde_json::from_str::<ClaudeCodePreserveBase>(&raw).ok(),
+                    None => {
+                        let mut detected: Option<ClaudeCodePreserveBase> = None;
+                        if target_path.is_file() {
+                            if let Ok(meta) = fs::metadata(target_path) {
+                                let file_len = meta.len();
+                                if file_len > 0 {
+                                    let mut last_uuid: Option<String> = None;
+                                    if let Ok(f) = File::open(target_path) {
+                                        use std::io::{BufRead, BufReader};
+                                        for ln in BufReader::new(f).lines().map_while(Result::ok) {
+                                            let t = ln.trim();
+                                            if t.is_empty() {
+                                                continue;
+                                            }
+                                            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                                                if let Some(u) = v
+                                                    .get("uuid")
+                                                    .and_then(Value::as_str)
+                                                    .filter(|s| !s.trim().is_empty())
+                                                {
+                                                    last_uuid = Some(u.to_string());
+                                                }
                                             }
                                         }
                                     }
+                                    let base_seq = self
+                                        .get_binding(session_id, "claude-code")?
+                                        .map(|b| b.projected_sequence)
+                                        .unwrap_or(0);
+                                    detected = Some(ClaudeCodePreserveBase {
+                                        base_byte_len: file_len,
+                                        last_uuid,
+                                        base_canonical_seq: base_seq,
+                                    });
                                 }
-                                let base_seq = self
-                                    .get_binding(session_id, "claude-code")?
-                                    .map(|b| b.projected_sequence)
-                                    .unwrap_or(0);
-                                detected = Some(ClaudeCodePreserveBase {
-                                    base_byte_len: file_len,
-                                    last_uuid,
-                                    base_canonical_seq: base_seq,
-                                });
                             }
                         }
-                    }
-                    if let Some(ref b) = detected {
-                        if let Ok(enc) = serde_json::to_string(b) {
-                            let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                        if let Some(ref b) = detected {
+                            if let Ok(enc) = serde_json::to_string(b) {
+                                let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                            }
+                        } else {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, "none");
                         }
-                    } else {
-                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                        detected
                     }
-                    detected
-                }
+                };
+            let re: Vec<SessionEvent> = if let Some(ref base) = pb {
+                events
+                    .into_iter()
+                    .filter(|e| e.sequence > base.base_canonical_seq)
+                    .collect()
+            } else {
+                events
             };
-        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
-            events
-                .iter()
-                .filter(|e| e.sequence > base.base_canonical_seq)
-                .cloned()
-                .collect()
-        } else {
-            events
+            let pu = pb.as_ref().and_then(|b| b.last_uuid.clone());
+            (pb, re, pu, 0usize, None)
         };
 
-        // Coalesce consecutive user/assistant messages for strict API role alternation,
-        // AND preserve paired `tool_call` + `tool_result` (e.g. from Codex `function_call`/`function_call_output`)
-        // as valid Anthropic `assistant(tool_use)` + `user(tool_result)` blocks!
-        let mut call_ids = HashSet::new();
-        let mut out_ids = HashSet::new();
+        // Full-fidelity chronological Claude Code projection: preserves exact turn order for
+        // `user`, `thinking`, `assistant` (text + Markdown), `tool_use`, and `tool_result`
+        // (including unpaired calls/results!) while maintaining Anthropic's strict role alternation
+        // and `tool_use` -> `tool_result` adjacency so Claude Code / Desktop can resume seamlessly!
+        let (_, merged_count) = coalesce_turns_from_events(&render_events);
+        let mut results_by_cid: HashMap<String, Vec<&SessionEvent>> = HashMap::new();
         for ev in &render_events {
-            if ev.event_type == "message.appended" {
-                match ev.payload.get("role").and_then(Value::as_str) {
-                    Some("tool_call") => {
-                        if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
-                            if !cid.is_empty() {
-                                call_ids.insert(cid.to_string());
-                            }
-                        }
+            if ev.event_type == "message.appended"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("tool_result")
+            {
+                if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
+                    if !cid.is_empty() {
+                        results_by_cid.entry(cid.to_string()).or_default().push(ev);
                     }
-                    Some("tool_result") => {
-                        if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
-                            if !cid.is_empty() {
-                                out_ids.insert(cid.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
-        let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
-
-        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
+        let mut consumed_result_seqs: HashSet<u64> = HashSet::new();
         let mut lines: Vec<String> = Vec::new();
-        let mut parent_uuid: Option<String> =
-            preserve_base.as_ref().and_then(|b| b.last_uuid.clone());
-        let mut seq_idx = 0usize;
+        let id_pfx = if preserve_base.is_some() || inc_append_offset.is_some() {
+            "cc-cont"
+        } else {
+            "cc"
+        };
 
-        for turn in turns {
-            seq_idx += 1;
-            let rec_uuid = if preserve_base.is_some() {
-                deterministic_uuid_v4(&format!("cc-cont-turn:{native_session_id}:{seq_idx}"))
-            } else {
-                deterministic_uuid_v4(&format!("cc-turn:{native_session_id}:{seq_idx}"))
-            };
-            let record = if turn.role == "user" {
-                json!({
-                    "parentUuid": parent_uuid,
-                    "isSidechain": false,
-                    "userType": "external",
-                    "cwd": cwd,
-                    "sessionId": native_session_id,
-                    "version": "2.1.335",
-                    "gitBranch": "",
-                    "uuid": rec_uuid,
-                    "timestamp": turn.timestamp,
-                    "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": turn.text
-                    }
-                })
-            } else {
-                json!({
-                    "parentUuid": parent_uuid,
-                    "isSidechain": false,
-                    "userType": "external",
-                    "cwd": cwd,
-                    "sessionId": native_session_id,
-                    "version": "2.1.335",
-                    "gitBranch": "",
-                    "uuid": rec_uuid,
-                    "timestamp": turn.timestamp,
-                    "type": "assistant",
-                    "message": {
-                        "id": format!("msg_nexus_{}_{}", native_session_id, seq_idx),
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-sonnet-4-5",
-                        "content": [{"type": "text", "text": turn.text}],
-                        "stop_reason": "end_turn",
-                        "stop_sequence": Value::Null,
-                        "usage": {
-                            "input_tokens": 0,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": 0,
-                            "output_tokens": 0
+        let mut pending_asst_blocks: Vec<Value> = Vec::new();
+        let mut pending_tool_results: Vec<Value> = Vec::new();
+        let mut pending_asst_ts: Option<String> = None;
+        let mut pending_tr_ts: Option<String> = None;
+        let mut last_emitted_role: Option<&'static str> = None;
+
+        let flush_assistant =
+            |lines: &mut Vec<String>,
+             parent_uuid: &mut Option<String>,
+             seq_idx: &mut usize,
+             pending_asst_blocks: &mut Vec<Value>,
+             pending_tool_results: &mut Vec<Value>,
+             pending_asst_ts: &mut Option<String>,
+             pending_tr_ts: &mut Option<String>,
+             last_emitted_role: &mut Option<&'static str>| {
+                if pending_asst_blocks.is_empty() && pending_tool_results.is_empty() {
+                    return;
+                }
+                let asst_ts = pending_asst_ts.take().unwrap_or_else(|| {
+                    epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc())
+                });
+                let blocks = std::mem::take(pending_asst_blocks);
+                let tr_blocks = std::mem::take(pending_tool_results);
+                let tr_ts = pending_tr_ts.take().unwrap_or_else(|| asst_ts.clone());
+
+                if !blocks.is_empty() {
+                    let has_tool_use = blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+                    let stop_reason = if has_tool_use { "tool_use" } else { "end_turn" };
+                    let merged_prev = if *last_emitted_role == Some("assistant") {
+                        if let Some(last_str) = lines.last_mut() {
+                            if let Ok(mut last_val) = serde_json::from_str::<Value>(last_str) {
+                                if let Some(arr) = last_val
+                                    .pointer_mut("/message/content")
+                                    .and_then(Value::as_array_mut)
+                                {
+                                    arr.extend(blocks.clone());
+                                    if has_tool_use {
+                                        if let Some(mobj) = last_val
+                                            .get_mut("message")
+                                            .and_then(Value::as_object_mut)
+                                        {
+                                            mobj.insert(
+                                                "stop_reason".into(),
+                                                Value::String("tool_use".into()),
+                                            );
+                                        }
+                                    }
+                                    *last_str = serde_json::to_string(&last_val).unwrap();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !merged_prev {
+                        *seq_idx += 1;
+                        let rec_uuid = deterministic_uuid_v4(&format!(
+                            "{id_pfx}-turn:{native_session_id}:{}",
+                            *seq_idx
+                        ));
+                        lines.push(
+                            serde_json::to_string(&json!({
+                                "parentUuid": *parent_uuid,
+                                "isSidechain": false,
+                                "userType": "external",
+                                "cwd": cwd,
+                                "sessionId": native_session_id,
+                                "version": "2.1.335",
+                                "gitBranch": "",
+                                "uuid": rec_uuid,
+                                "timestamp": asst_ts,
+                                "type": "assistant",
+                                "message": {
+                                    "id": format!("msg_nexus_{}_{}", native_session_id, *seq_idx),
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": "claude-sonnet-4-5",
+                                    "content": blocks,
+                                    "stop_reason": stop_reason,
+                                    "stop_sequence": Value::Null,
+                                    "usage": {
+                                        "input_tokens": 0,
+                                        "cache_creation_input_tokens": 0,
+                                        "cache_read_input_tokens": 0,
+                                        "output_tokens": 0
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        );
+                        *parent_uuid = Some(rec_uuid);
+                        *last_emitted_role = Some("assistant");
                     }
-                })
-            };
-            lines.push(serde_json::to_string(&record).unwrap());
-            parent_uuid = Some(rec_uuid);
-        }
+                }
 
-        // Preserve paired tool calls/results symmetrically (Codex -> Claude Code!)
-        if !paired_ids.is_empty() {
-            let mut tool_use_blocks: Vec<Value> = Vec::new();
-            let mut tool_result_blocks: Vec<Value> = Vec::new();
-            let mut tool_ts = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
-            for ev in &render_events {
-                if ev.event_type != "message.appended" {
-                    continue;
+                if !tr_blocks.is_empty() {
+                    *seq_idx += 1;
+                    let tr_uuid = deterministic_uuid_v4(&format!(
+                        "{id_pfx}-toolres:{native_session_id}:{}",
+                        *seq_idx
+                    ));
+                    lines.push(
+                        serde_json::to_string(&json!({
+                            "parentUuid": *parent_uuid,
+                            "isSidechain": false,
+                            "userType": "external",
+                            "cwd": cwd,
+                            "sessionId": native_session_id,
+                            "version": "2.1.335",
+                            "gitBranch": "",
+                            "uuid": tr_uuid,
+                            "timestamp": tr_ts,
+                            "type": "user",
+                            "message": {
+                                "role": "user",
+                                "content": tr_blocks
+                            }
+                        }))
+                        .unwrap(),
+                    );
+                    *parent_uuid = Some(tr_uuid);
+                    *last_emitted_role = Some("user");
                 }
-                let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
-                let cid = ev
-                    .payload
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !paired_ids.contains(cid) {
-                    continue;
+            };
+
+        for ev in &render_events {
+            if ev.event_type != "message.appended" {
+                continue;
+            }
+            let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    flush_assistant(
+                        &mut lines,
+                        &mut parent_uuid,
+                        &mut seq_idx,
+                        &mut pending_asst_blocks,
+                        &mut pending_tool_results,
+                        &mut pending_asst_ts,
+                        &mut pending_tr_ts,
+                        &mut last_emitted_role,
+                    );
+                    let merged_user = if last_emitted_role == Some("user") {
+                        if let Some(last_str) = lines.last_mut() {
+                            if let Ok(mut last_val) = serde_json::from_str::<Value>(last_str) {
+                                if let Some(prev_txt) = last_val
+                                    .pointer("/message/content")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                                {
+                                    if let Some(mobj) =
+                                        last_val.get_mut("message").and_then(Value::as_object_mut)
+                                    {
+                                        mobj.insert(
+                                            "content".into(),
+                                            Value::String(format!("{prev_txt}\n\n{txt}")),
+                                        );
+                                        *last_str = serde_json::to_string(&last_val).unwrap();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !merged_user {
+                        seq_idx += 1;
+                        let rec_uuid = deterministic_uuid_v4(&format!(
+                            "{id_pfx}-turn:{native_session_id}:{seq_idx}"
+                        ));
+                        lines.push(
+                            serde_json::to_string(&json!({
+                                "parentUuid": parent_uuid,
+                                "isSidechain": false,
+                                "userType": "external",
+                                "cwd": cwd,
+                                "sessionId": native_session_id,
+                                "version": "2.1.335",
+                                "gitBranch": "",
+                                "uuid": rec_uuid,
+                                "timestamp": ev.recorded_at,
+                                "type": "user",
+                                "message": {
+                                    "role": "user",
+                                    "content": txt
+                                }
+                            }))
+                            .unwrap(),
+                        );
+                        parent_uuid = Some(rec_uuid);
+                        last_emitted_role = Some("user");
+                    }
                 }
-                tool_ts = ev.recorded_at.clone();
-                if role == "tool_call" {
+                "thinking" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if !pending_tool_results.is_empty() {
+                        flush_assistant(
+                            &mut lines,
+                            &mut parent_uuid,
+                            &mut seq_idx,
+                            &mut pending_asst_blocks,
+                            &mut pending_tool_results,
+                            &mut pending_asst_ts,
+                            &mut pending_tr_ts,
+                            &mut last_emitted_role,
+                        );
+                    }
+                    if pending_asst_ts.is_none() {
+                        pending_asst_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_asst_blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": txt
+                    }));
+                }
+                "assistant" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if !pending_tool_results.is_empty() {
+                        flush_assistant(
+                            &mut lines,
+                            &mut parent_uuid,
+                            &mut seq_idx,
+                            &mut pending_asst_blocks,
+                            &mut pending_tool_results,
+                            &mut pending_asst_ts,
+                            &mut pending_tr_ts,
+                            &mut last_emitted_role,
+                        );
+                    }
+                    if pending_asst_ts.is_none() {
+                        pending_asst_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_asst_blocks.push(json!({
+                        "type": "text",
+                        "text": txt
+                    }));
+                }
+                "tool_call" => {
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("toolu_nexus_{}", ev.sequence));
                     let name = ev
                         .payload
                         .get("tool_name")
@@ -1405,154 +1749,176 @@ impl EventStore {
                         .get("arguments_json")
                         .and_then(Value::as_str)
                         .unwrap_or("{}");
-                    let input_val: Value =
-                        serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-                    tool_use_blocks.push(json!({
+                    let input_val: Value = serde_json::from_str(args_raw)
+                        .unwrap_or_else(|_| json!({ "raw": args_raw }));
+                    if pending_asst_ts.is_none() {
+                        pending_asst_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_asst_blocks.push(json!({
                         "type": "tool_use",
                         "id": cid,
                         "name": name,
                         "input": input_val
                     }));
-                } else if role == "tool_result" {
-                    let out_txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
-                    tool_result_blocks.push(json!({
+                    let matched = results_by_cid.get(&cid).and_then(|v| {
+                        v.iter()
+                            .copied()
+                            .find(|r| !consumed_result_seqs.contains(&r.sequence))
+                    });
+                    let (out_txt, is_err, r_ts) = if let Some(res_ev) = matched {
+                        consumed_result_seqs.insert(res_ev.sequence);
+                        (
+                            res_ev
+                                .payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            res_ev
+                                .payload
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            res_ev.recorded_at.clone(),
+                        )
+                    } else {
+                        (String::new(), false, ev.recorded_at.clone())
+                    };
+                    pending_tr_ts = Some(r_ts);
+                    let mut tr_obj = json!({
                         "type": "tool_result",
                         "tool_use_id": cid,
                         "content": out_txt
-                    }));
-                }
-            }
-            if !tool_use_blocks.is_empty() && !tool_result_blocks.is_empty() {
-                // Maintain strict Anthropic role alternation: if the previous emitted line is already
-                // `assistant`, attach `tool_use` blocks right into its `content` array!
-                let merged_into_prev = if let Some(last_str) = lines.last_mut() {
-                    if let Ok(mut last_val) = serde_json::from_str::<Value>(last_str) {
-                        if last_val.get("type").and_then(Value::as_str) == Some("assistant") {
-                            if let Some(arr) = last_val
-                                .pointer_mut("/message/content")
-                                .and_then(Value::as_array_mut)
-                            {
-                                arr.extend(tool_use_blocks.clone());
-                                if let Some(mobj) =
-                                    last_val.get_mut("message").and_then(Value::as_object_mut)
-                                {
-                                    mobj.insert(
-                                        "stop_reason".into(),
-                                        Value::String("tool_use".into()),
-                                    );
-                                }
-                                *last_str = serde_json::to_string(&last_val).unwrap();
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
+                    });
+                    if is_err {
+                        if let Some(m) = tr_obj.as_object_mut() {
+                            m.insert("is_error".into(), Value::Bool(true));
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
-                };
-
-                if !merged_into_prev {
-                    seq_idx += 1;
-                    let tu_uuid = format!("{native_session_id}-tooluse-{seq_idx}");
-                    lines.push(
-                        serde_json::to_string(&json!({
-                            "parentUuid": parent_uuid,
-                            "isSidechain": false,
-                            "userType": "external",
-                            "cwd": cwd,
-                            "sessionId": native_session_id,
-                            "version": "2.1.172",
-                            "gitBranch": "",
-                            "uuid": tu_uuid,
-                            "timestamp": tool_ts,
-                            "type": "assistant",
-                            "message": {
-                                "id": format!("msg_nexus_tu_{}_{}", native_session_id, seq_idx),
-                                "type": "message",
-                                "role": "assistant",
-                                "model": "claude-sonnet-4-5",
-                                "content": tool_use_blocks,
-                                "stop_reason": "tool_use",
-                                "stop_sequence": Value::Null,
-                                "usage": {
-                                    "input_tokens": 0,
-                                    "cache_creation_input_tokens": 0,
-                                    "cache_read_input_tokens": 0,
-                                    "output_tokens": 0
-                                }
-                            }
-                        }))
-                        .unwrap(),
-                    );
-                    parent_uuid = Some(tu_uuid);
+                    pending_tool_results.push(tr_obj);
                 }
-
-                seq_idx += 1;
-                let tr_uuid = format!("{native_session_id}-toolres-{seq_idx}");
-                lines.push(
-                    serde_json::to_string(&json!({
-                        "parentUuid": parent_uuid,
-                        "isSidechain": false,
-                        "userType": "external",
-                        "cwd": cwd,
-                        "sessionId": native_session_id,
-                        "version": "2.1.172",
-                        "gitBranch": "",
-                        "uuid": tr_uuid,
-                        "timestamp": tool_ts,
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": tool_result_blocks
+                "tool_result" => {
+                    if consumed_result_seqs.contains(&ev.sequence) {
+                        continue;
+                    }
+                    consumed_result_seqs.insert(ev.sequence);
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("toolu_res_{}", ev.sequence));
+                    let name = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let out_txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    let is_err = ev
+                        .payload
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if pending_asst_ts.is_none() {
+                        pending_asst_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_asst_blocks.push(json!({
+                        "type": "tool_use",
+                        "id": cid,
+                        "name": name,
+                        "input": {}
+                    }));
+                    pending_tr_ts = Some(ev.recorded_at.clone());
+                    let mut tr_obj = json!({
+                        "type": "tool_result",
+                        "tool_use_id": cid,
+                        "content": out_txt
+                    });
+                    if is_err {
+                        if let Some(m) = tr_obj.as_object_mut() {
+                            m.insert("is_error".into(), Value::Bool(true));
                         }
-                    }))
-                    .unwrap(),
-                );
+                    }
+                    pending_tool_results.push(tr_obj);
+                }
+                _ => {}
             }
         }
-
-        lines.push(
-            serde_json::to_string(&json!({
-                "type": "custom-title",
-                "customTitle": title,
-                "sessionId": native_session_id
-            }))
-            .unwrap(),
+        flush_assistant(
+            &mut lines,
+            &mut parent_uuid,
+            &mut seq_idx,
+            &mut pending_asst_blocks,
+            &mut pending_tool_results,
+            &mut pending_asst_ts,
+            &mut pending_tr_ts,
+            &mut last_emitted_role,
         );
 
-        let payload_bytes = if let Some(ref base) = preserve_base {
-            if base.base_byte_len > 0 && target_path.is_file() {
-                let mut combined = Vec::with_capacity((base.base_byte_len as usize) + 1024);
-                {
-                    let f = File::open(target_path)?;
-                    f.take(base.base_byte_len).read_to_end(&mut combined)?;
-                }
-                if !combined.is_empty() && !combined.ends_with(b"\n") {
-                    combined.push(b'\n');
-                }
-                if !lines.is_empty() {
-                    combined.extend_from_slice(lines.join("\n").as_bytes());
-                    combined.push(b'\n');
-                }
-                combined
-            } else {
-                let mut b = lines.join("\n").into_bytes();
-                b.push(b'\n');
-                b
-            }
+        let mut content_delta_bytes = if lines.is_empty() {
+            Vec::new()
         } else {
             let mut b = lines.join("\n").into_bytes();
             b.push(b'\n');
             b
         };
-        self.maybe_record_initial_backup_once(target_path, now_ms);
-        atomic_write_private(target_path, &payload_bytes)?;
-        let digest = sha256_hex(&payload_bytes);
+        let title_line = serde_json::to_string(&json!({
+            "type": "custom-title",
+            "customTitle": title,
+            "sessionId": native_session_id
+        }))
+        .unwrap();
+        let content_delta_len = content_delta_bytes.len() as u64;
+        content_delta_bytes.extend_from_slice(title_line.as_bytes());
+        content_delta_bytes.push(b'\n');
+
+        let (written_bytes_u64, digest, new_content_end_byte) = if let Some(append_off) =
+            inc_append_offset
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(target_path)?;
+            f.set_len(append_off)?;
+            f.seek(SeekFrom::Start(append_off))?;
+            f.write_all(&content_delta_bytes)?;
+            f.sync_all()?;
+            drop(f);
+            let (d, total_len) = streaming_file_sha256(target_path)?;
+            (total_len, d, append_off + content_delta_len)
+        } else if let Some(ref base) = preserve_base {
+            if base.base_byte_len > 0 && target_path.is_file() {
+                self.maybe_record_initial_backup_once(target_path, now_ms);
+                let eff_prefix = prefix_effective_len_with_newline(target_path, base.base_byte_len);
+                let (total_len, d) = atomic_write_prefix_plus_delta(
+                    target_path,
+                    base.base_byte_len,
+                    &content_delta_bytes,
+                )?;
+                (total_len, d, eff_prefix + content_delta_len)
+            } else {
+                self.maybe_record_initial_backup_once(target_path, now_ms);
+                atomic_write_private(target_path, &content_delta_bytes)?;
+                let len = content_delta_bytes.len() as u64;
+                (len, sha256_hex(&content_delta_bytes), content_delta_len)
+            }
+        } else {
+            self.maybe_record_initial_backup_once(target_path, now_ms);
+            atomic_write_private(target_path, &content_delta_bytes)?;
+            let len = content_delta_bytes.len() as u64;
+            (len, sha256_hex(&content_delta_bytes), content_delta_len)
+        };
+        if let Some(last_role) = last_emitted_role {
+            let inc_cur = ClaudeCodeIncCursor {
+                last_seq: head_seq,
+                content_end_byte: new_content_end_byte,
+                total_file_len: written_bytes_u64,
+                last_uuid: parent_uuid,
+                last_role: last_role.to_string(),
+                seq_idx,
+            };
+            if let Ok(enc) = serde_json::to_string(&inc_cur) {
+                let _ = self.set_coordinator_meta_text(&inc_key, &enc);
+            }
+        }
         let locator = target_path.to_string_lossy().into_owned();
 
         self.record_projection_state(
@@ -1560,7 +1926,7 @@ impl EventStore {
             "claude-code",
             native_session_id,
             &locator,
-            payload_bytes.len() as u64,
+            written_bytes_u64,
             head_seq,
             &digest,
             now_ms,
@@ -1571,7 +1937,7 @@ impl EventStore {
             target_harness: "claude-code".into(),
             native_locator: locator,
             projected_sequence: head_seq,
-            written_bytes: payload_bytes.len(),
+            written_bytes: written_bytes_u64 as usize,
             content_sha256: digest,
             merged_consecutive_turns: merged_count,
         })
@@ -1588,8 +1954,18 @@ impl EventStore {
         cwd: &str,
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
-        let events = self.list_session(session_id)?;
-        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
+        #[derive(Serialize, Deserialize)]
+        struct CodexIncCursor {
+            last_seq: u64,
+            file_len: u64,
+            next_ordinal: i64,
+            next_turn_idx: usize,
+            rollout_path: String,
+            rollout_exists: bool,
+            created_ms: i64,
+            first_user_msg: String,
+        }
+        let head_seq = self.session_head_sequence(session_id)?;
         let title = self
             .session_title(session_id)?
             .unwrap_or_else(|| session_id.into());
@@ -1600,19 +1976,26 @@ impl EventStore {
         } else {
             canon_cwd
         };
-        let first_user_msg = events
-            .iter()
-            .find(|e| {
-                e.event_type == "message.appended"
-                    && e.payload.get("role").and_then(Value::as_str) == Some("user")
+        let target_rollout_str = target_rollout_path.to_string_lossy().into_owned();
+        let inc_key = format!("inc:codex:{native_thread_id}");
+
+        let inc_fast: Option<(CodexIncCursor, Vec<SessionEvent>)> = self
+            .get_coordinator_meta_text(&inc_key)?
+            .and_then(|raw| serde_json::from_str::<CodexIncCursor>(&raw).ok())
+            .filter(|inc| {
+                inc.last_seq > 0
+                    && inc.last_seq < head_seq
+                    && inc.rollout_path == target_rollout_str
+                    && (!inc.rollout_exists
+                        || (target_rollout_path.is_file()
+                            && fs::metadata(target_rollout_path)
+                                .map(|m| m.len() == inc.file_len)
+                                .unwrap_or(false)))
             })
-            .and_then(|e| e.payload.get("text").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let created_ms = events
-            .first()
-            .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
-            .unwrap_or(now_ms);
+            .and_then(|inc| {
+                let delta = self.list_session_since(session_id, inc.last_seq).ok()?;
+                Some((inc, delta))
+            });
 
         // Non-destructive in-place continuation watermark for pre-existing native Codex sessions
         // (`thread_history_1.sqlite` rows and/or `.jsonl` rollout on disk): preserves 100% of
@@ -1628,166 +2011,159 @@ impl EventStore {
             base_canonical_seq: u64,
         }
         let preserve_key = format!("preserve:codex:{native_thread_id}");
-        let preserve_base: Option<CodexPreserveBase> = match self
-            .get_coordinator_meta_text(&preserve_key)?
-        {
-            Some(raw) if raw == "none" => None,
-            Some(raw) => serde_json::from_str::<CodexPreserveBase>(&raw).ok(),
-            None => {
-                let mut detected: Option<CodexPreserveBase> = None;
-                let rollout_existed = target_rollout_path.is_file();
-                let base_file_len = if rollout_existed {
-                    fs::metadata(target_rollout_path)
-                        .map(|m| m.len())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let mut hist_max_ord: i64 = -1;
-                let mut hist_next_ord: i64 = 0;
-                let mut hist_next_byte: i64 = 0;
-                let mut has_hist_rows = false;
-                if let Some(chome) = codex_home {
-                    let hist_db = chome.join("thread_history_1.sqlite");
-                    if hist_db.is_file() {
-                        if let Ok(ro) = rusqlite::Connection::open_with_flags(
-                            &hist_db,
-                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                        ) {
-                            let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
-                            let turns_max: i64 = ro
+        let (preserve_base, render_events, first_user_msg, created_ms, inc_cursor_opt): (
+            Option<CodexPreserveBase>,
+            Vec<SessionEvent>,
+            String,
+            i64,
+            Option<CodexIncCursor>,
+        ) = if let Some((inc, delta)) = inc_fast {
+            let fmsg = inc.first_user_msg.clone();
+            let cms = inc.created_ms;
+            (None, delta, fmsg, cms, Some(inc))
+        } else {
+            let events = self.list_session_unchecked_fast(session_id)?;
+            let fmsg = events
+                .iter()
+                .find(|e| {
+                    e.event_type == "message.appended"
+                        && e.payload.get("role").and_then(Value::as_str) == Some("user")
+                })
+                .and_then(|e| e.payload.get("text").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let cms = events
+                .first()
+                .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
+                .unwrap_or(now_ms);
+            let pb: Option<CodexPreserveBase> = match self
+                .get_coordinator_meta_text(&preserve_key)?
+            {
+                Some(raw) if raw == "none" => None,
+                Some(raw) => serde_json::from_str::<CodexPreserveBase>(&raw).ok(),
+                None => {
+                    let mut detected: Option<CodexPreserveBase> = None;
+                    let rollout_existed = target_rollout_path.is_file();
+                    let base_file_len = if rollout_existed {
+                        fs::metadata(target_rollout_path)
+                            .map(|m| m.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let mut hist_max_ord: i64 = -1;
+                    let mut hist_next_ord: i64 = 0;
+                    let mut hist_next_byte: i64 = 0;
+                    let mut has_hist_rows = false;
+                    if let Some(chome) = codex_home {
+                        let hist_db = chome.join("thread_history_1.sqlite");
+                        if hist_db.is_file() {
+                            if let Ok(ro) = rusqlite::Connection::open_with_flags(
+                                &hist_db,
+                                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            ) {
+                                let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                                let turns_max: i64 = ro
                                     .query_row(
                                         "SELECT COALESCE(MAX(rollout_end_ordinal), -1) FROM thread_turns WHERE thread_id = ?1",
                                         [native_thread_id],
                                         |r| r.get(0),
                                     )
                                     .unwrap_or(-1);
-                            let items_max: i64 = ro
+                                let items_max: i64 = ro
                                     .query_row(
                                         "SELECT COALESCE(MAX(rollout_ordinal), -1) FROM thread_items WHERE thread_id = ?1",
                                         [native_thread_id],
                                         |r| r.get(0),
                                     )
                                     .unwrap_or(-1);
-                            if turns_max >= 0 || items_max >= 0 {
-                                has_hist_rows = true;
-                                hist_max_ord = turns_max.max(items_max);
-                            }
-                            if let Ok(Some((nb, no))) = ro
-                                .query_row::<(i64, i64), _, _>(
-                                    "SELECT next_rollout_byte_offset, next_rollout_ordinal
-                                         FROM thread_history_projection_state WHERE thread_id = ?1",
-                                    [native_thread_id],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
-                                )
-                                .optional()
-                            {
-                                if no > 0 || nb > 0 {
+                                if turns_max >= 0 || items_max >= 0 {
                                     has_hist_rows = true;
-                                    hist_next_byte = nb;
-                                    hist_next_ord = no;
-                                    hist_max_ord = hist_max_ord.max(no - 1);
+                                    hist_max_ord = turns_max.max(items_max);
+                                }
+                                if let Ok(Some((nb, no))) = ro
+                                    .query_row::<(i64, i64), _, _>(
+                                        "SELECT next_rollout_byte_offset, next_rollout_ordinal
+                                         FROM thread_history_projection_state WHERE thread_id = ?1",
+                                        [native_thread_id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()
+                                {
+                                    if no > 0 || nb > 0 {
+                                        has_hist_rows = true;
+                                        hist_next_byte = nb;
+                                        hist_next_ord = no;
+                                        hist_max_ord = hist_max_ord.max(no - 1);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if has_hist_rows || (rollout_existed && base_file_len > 0) {
-                    let (eff_max_ord, eff_next_ord, eff_next_byte) = if has_hist_rows {
-                        let no = hist_next_ord.max(hist_max_ord + 1);
-                        let nb = if rollout_existed && base_file_len > 0 {
-                            hist_next_byte.max(base_file_len as i64)
+                    if has_hist_rows || (rollout_existed && base_file_len > 0) {
+                        let (eff_max_ord, eff_next_ord, eff_next_byte) = if has_hist_rows {
+                            let no = hist_next_ord.max(hist_max_ord + 1);
+                            let nb = if rollout_existed && base_file_len > 0 {
+                                hist_next_byte.max(base_file_len as i64)
+                            } else {
+                                hist_next_byte
+                            };
+                            (hist_max_ord, no, nb)
                         } else {
-                            hist_next_byte
+                            let line_cnt: i64 = File::open(target_rollout_path)
+                                .map(|f| {
+                                    use std::io::{BufRead, BufReader};
+                                    BufReader::new(f)
+                                        .lines()
+                                        .map_while(Result::ok)
+                                        .filter(|l| !l.trim().is_empty())
+                                        .count() as i64
+                                })
+                                .unwrap_or(0);
+                            ((line_cnt - 1).max(0), line_cnt.max(1), base_file_len as i64)
                         };
-                        (hist_max_ord, no, nb)
-                    } else {
-                        let line_cnt: i64 = File::open(target_rollout_path)
-                            .map(|f| {
-                                use std::io::{BufRead, BufReader};
-                                BufReader::new(f)
-                                    .lines()
-                                    .map_while(Result::ok)
-                                    .filter(|l| !l.trim().is_empty())
-                                    .count() as i64
-                            })
+                        let base_seq = self
+                            .get_binding(session_id, "codex")?
+                            .map(|b| b.projected_sequence)
                             .unwrap_or(0);
-                        ((line_cnt - 1).max(0), line_cnt.max(1), base_file_len as i64)
-                    };
-                    let base_seq = self
-                        .get_binding(session_id, "codex")?
-                        .map(|b| b.projected_sequence)
-                        .unwrap_or(0);
-                    detected = Some(CodexPreserveBase {
-                        base_max_ordinal: eff_max_ord,
-                        base_next_ordinal: eff_next_ord,
-                        base_next_byte_offset: eff_next_byte,
-                        base_file_len,
-                        rollout_existed,
-                        base_canonical_seq: base_seq,
-                    });
-                }
-                if let Some(ref b) = detected {
-                    if let Ok(enc) = serde_json::to_string(b) {
-                        let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                        detected = Some(CodexPreserveBase {
+                            base_max_ordinal: eff_max_ord,
+                            base_next_ordinal: eff_next_ord,
+                            base_next_byte_offset: eff_next_byte,
+                            base_file_len,
+                            rollout_existed,
+                            base_canonical_seq: base_seq,
+                        });
                     }
-                } else {
-                    let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                    if let Some(ref b) = detected {
+                        if let Ok(enc) = serde_json::to_string(b) {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, &enc);
+                        }
+                    } else {
+                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                    }
+                    detected
                 }
-                detected
-            }
+            };
+            let re: Vec<SessionEvent> = if let Some(ref base) = pb {
+                events
+                    .into_iter()
+                    .filter(|e| e.sequence > base.base_canonical_seq)
+                    .collect()
+            } else {
+                events
+            };
+            (pb, re, fmsg, cms, None)
         };
 
-        let render_events: Vec<SessionEvent> = if let Some(ref base) = preserve_base {
-            events
-                .iter()
-                .filter(|e| e.sequence > base.base_canonical_seq)
-                .cloned()
-                .collect()
-        } else {
-            events
-        };
-
-        // Pre-compute paired tool call IDs so we NEVER emit an unpaired function_call or function_call_output!
-        let mut call_ids = HashSet::new();
-        let mut out_ids = HashSet::new();
-        for ev in &render_events {
-            if ev.event_type == "message.appended" {
-                match ev.payload.get("role").and_then(Value::as_str) {
-                    Some("tool_call") => {
-                        if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
-                            if !cid.is_empty() {
-                                call_ids.insert(cid.to_string());
-                            }
-                        }
-                    }
-                    Some("tool_result") => {
-                        if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
-                            if !cid.is_empty() {
-                                out_ids.insert(cid.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let paired_ids: HashSet<String> = call_ids.intersection(&out_ids).cloned().collect();
-
-        // If preserving an existing rollout file on disk, read its exact original `0..base_file_len`
-        // prefix now so we know whether a separator newline byte is needed before computing offsets!
-        let preserved_rollout_prefix: Option<Vec<u8>> = if let Some(ref base) = preserve_base {
+        // Stream-friendly prefix sizing (NEVER reads 1.5 GB rollout into RAM!)
+        let preserved_prefix_len_opt: Option<u64> = if let Some(ref base) = preserve_base {
             if base.rollout_existed && base.base_file_len > 0 && target_rollout_path.is_file() {
-                let mut buf = Vec::with_capacity(base.base_file_len as usize + 1);
-                {
-                    let f = File::open(target_rollout_path)?;
-                    f.take(base.base_file_len).read_to_end(&mut buf)?;
-                }
-                if !buf.is_empty() && !buf.ends_with(b"\n") {
-                    buf.push(b'\n');
-                }
-                Some(buf)
+                Some(prefix_effective_len_with_newline(
+                    target_rollout_path,
+                    base.base_file_len,
+                ))
             } else {
                 None
             }
@@ -1796,13 +2172,19 @@ impl EventStore {
         };
 
         let profile = read_codex_runtime_profile(codex_home);
-        let ordinal_offset: i64 = preserve_base
-            .as_ref()
-            .map(|b| b.base_next_ordinal)
-            .unwrap_or(0);
+        let ordinal_offset: i64 = if let Some(ref inc) = inc_cursor_opt {
+            inc.next_ordinal
+        } else {
+            preserve_base
+                .as_ref()
+                .map(|b| b.base_next_ordinal)
+                .unwrap_or(0)
+        };
         let mut lines: Vec<String> = Vec::new();
-        let mut cur_byte_offset: u64 = if let Some(ref prefix) = preserved_rollout_prefix {
-            prefix.len() as u64
+        let mut cur_byte_offset: u64 = if let Some(ref inc) = inc_cursor_opt {
+            inc.file_len
+        } else if let Some(pref_len) = preserved_prefix_len_opt {
+            pref_len
         } else if let Some(ref base) = preserve_base {
             base.base_next_byte_offset.max(0) as u64
         } else {
@@ -1821,7 +2203,7 @@ impl EventStore {
             (ordinal, start_off, cur_byte_offset)
         };
 
-        if preserve_base.is_none() {
+        if preserve_base.is_none() && inc_cursor_opt.is_none() {
             let mut session_meta_payload = serde_json::Map::new();
             if profile.creator_user_id.is_some() || profile.creator_account_id.is_some() {
                 session_meta_payload.insert("account_scoped".into(), json!(true));
@@ -1857,51 +2239,314 @@ impl EventStore {
             }));
         }
 
-        // Group coalesced user/assistant exchanges into real Codex 0.173+ turns so BOTH
-        // `codex app-server thread/read(includeTurns=true)` AND `thread_history_1.sqlite`
-        // reconstruct every turn and item immediately with zero `turns=[]` failures!
-        let (turns, merged_count) = coalesce_turns_from_events(&render_events);
+        // Group chronological canonical events into full-fidelity Codex 0.173+ turns preserving
+        // EVERY intermediate step (`reasoning`, `commandExecution`, `mcpToolCall`, commentary &
+        // final `agentMessage`) in BOTH rollout `.jsonl` AND `thread_history_1.sqlite` `thread_items`!
+        let (_, merged_count) = coalesce_turns_from_events(&render_events);
+        let mut results_by_cid: HashMap<String, Vec<&SessionEvent>> = HashMap::new();
+        for ev in &render_events {
+            if ev.event_type == "message.appended"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("tool_result")
+            {
+                if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
+                    if !cid.is_empty() {
+                        results_by_cid.entry(cid.to_string()).or_default().push(ev);
+                    }
+                }
+            }
+        }
+        let mut consumed_result_seqs: HashSet<u64> = HashSet::new();
+
+        enum CodexStepItem {
+            Thinking {
+                text: String,
+                ts: String,
+            },
+            Assistant {
+                text: String,
+                phase: String,
+                ts: String,
+            },
+            Tool {
+                call_id: String,
+                tool_name: String,
+                arguments_json: String,
+                output: String,
+                command: Option<String>,
+                cwd: Option<String>,
+                exit_code: Option<i64>,
+                is_error: bool,
+                ts: String,
+            },
+        }
+        struct CodexRichTurn {
+            user_text: String,
+            user_ts: String,
+            steps: Vec<CodexStepItem>,
+        }
+
+        let mut rich_turns: Vec<CodexRichTurn> = Vec::new();
+        for ev in &render_events {
+            if ev.event_type != "message.appended" {
+                continue;
+            }
+            let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(last) = rich_turns.last_mut() {
+                        if last.steps.is_empty() {
+                            last.user_text.push_str("\n\n");
+                            last.user_text.push_str(txt);
+                            continue;
+                        }
+                    }
+                    rich_turns.push(CodexRichTurn {
+                        user_text: txt.to_string(),
+                        user_ts: ev.recorded_at.clone(),
+                        steps: Vec::new(),
+                    });
+                }
+                "thinking" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if rich_turns.is_empty() {
+                        rich_turns.push(CodexRichTurn {
+                            user_text: String::new(),
+                            user_ts: ev.recorded_at.clone(),
+                            steps: Vec::new(),
+                        });
+                    }
+                    rich_turns
+                        .last_mut()
+                        .unwrap()
+                        .steps
+                        .push(CodexStepItem::Thinking {
+                            text: txt.to_string(),
+                            ts: ev.recorded_at.clone(),
+                        });
+                }
+                "assistant" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    let ph = ev
+                        .payload
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("final_answer")
+                        .to_string();
+                    if rich_turns.is_empty() {
+                        rich_turns.push(CodexRichTurn {
+                            user_text: String::new(),
+                            user_ts: ev.recorded_at.clone(),
+                            steps: Vec::new(),
+                        });
+                    }
+                    rich_turns
+                        .last_mut()
+                        .unwrap()
+                        .steps
+                        .push(CodexStepItem::Assistant {
+                            text: txt.to_string(),
+                            phase: ph,
+                            ts: ev.recorded_at.clone(),
+                        });
+                }
+                "tool_call" => {
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("call_nexus_{}", ev.sequence));
+                    let name = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args = ev
+                        .payload
+                        .get("arguments_json")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string();
+                    let matched = results_by_cid.get(&cid).and_then(|v| {
+                        v.iter()
+                            .copied()
+                            .find(|r| !consumed_result_seqs.contains(&r.sequence))
+                    });
+                    let (out_txt, exit_code, is_err, r_cmd, r_cwd, r_ts) =
+                        if let Some(res_ev) = matched {
+                            consumed_result_seqs.insert(res_ev.sequence);
+                            (
+                                res_ev
+                                    .payload
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                res_ev.payload.get("exit_code").and_then(Value::as_i64),
+                                res_ev
+                                    .payload
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                res_ev
+                                    .payload
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                res_ev
+                                    .payload
+                                    .get("cwd")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                res_ev.recorded_at.clone(),
+                            )
+                        } else {
+                            (
+                                String::new(),
+                                None,
+                                false,
+                                None,
+                                None,
+                                ev.recorded_at.clone(),
+                            )
+                        };
+                    let cmd = r_cmd
+                        .or_else(|| {
+                            ev.payload
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .or_else(|| crate::antigravity_native::extract_command_from_args(&args));
+                    let cw = r_cwd.or_else(|| {
+                        ev.payload
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    if rich_turns.is_empty() {
+                        rich_turns.push(CodexRichTurn {
+                            user_text: String::new(),
+                            user_ts: ev.recorded_at.clone(),
+                            steps: Vec::new(),
+                        });
+                    }
+                    rich_turns
+                        .last_mut()
+                        .unwrap()
+                        .steps
+                        .push(CodexStepItem::Tool {
+                            call_id: cid,
+                            tool_name: name,
+                            arguments_json: args,
+                            output: out_txt,
+                            command: cmd,
+                            cwd: cw,
+                            exit_code,
+                            is_error: is_err || exit_code.unwrap_or(0) != 0,
+                            ts: r_ts,
+                        });
+                }
+                "tool_result" => {
+                    if consumed_result_seqs.contains(&ev.sequence) {
+                        continue;
+                    }
+                    consumed_result_seqs.insert(ev.sequence);
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("res_nexus_{}", ev.sequence));
+                    let name = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let out_txt = ev
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let exit_code = ev.payload.get("exit_code").and_then(Value::as_i64);
+                    let is_err = ev
+                        .payload
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || exit_code.unwrap_or(0) != 0;
+                    if rich_turns.is_empty() {
+                        rich_turns.push(CodexRichTurn {
+                            user_text: String::new(),
+                            user_ts: ev.recorded_at.clone(),
+                            steps: Vec::new(),
+                        });
+                    }
+                    rich_turns
+                        .last_mut()
+                        .unwrap()
+                        .steps
+                        .push(CodexStepItem::Tool {
+                            call_id: cid,
+                            tool_name: name,
+                            arguments_json: "{}".into(),
+                            output: out_txt,
+                            command: ev
+                                .payload
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            cwd: ev
+                                .payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            exit_code,
+                            is_error: is_err,
+                            ts: ev.recorded_at.clone(),
+                        });
+                }
+                _ => {}
+            }
+        }
+
         let mut history_turns: Vec<CodexHistoryTurnRecord> = Vec::new();
-        let mut t_idx: usize = 0;
-        let mut i: usize = 0;
-        let id_ns = if preserve_base.is_some() {
+        let id_ns = if preserve_base.is_some() || inc_cursor_opt.is_some() {
             "codex-cont"
         } else {
             "codex"
         };
-        while i < turns.len() {
-            let user_turn = &turns[i];
-            let assistant_turn = if i + 1 < turns.len() && turns[i + 1].role == "assistant" {
-                let a = &turns[i + 1];
-                i += 2;
-                Some(a)
-            } else {
-                i += 1;
-                None
-            };
-
+        let turn_idx_offset = inc_cursor_opt
+            .as_ref()
+            .map(|i| i.next_turn_idx)
+            .unwrap_or(0);
+        for (rel_t_idx, rturn) in rich_turns.iter().enumerate() {
+            let t_idx = turn_idx_offset + rel_t_idx;
             let turn_id =
                 deterministic_uuid_v4(&format!("{id_ns}-turn:{native_thread_id}:{t_idx}"));
             let user_item_id =
                 deterministic_uuid_v4(&format!("{id_ns}-uitem:{native_thread_id}:{t_idx}"));
-            let agent_item_id = format!(
-                "msg_{}",
-                &sha256_hex(format!("{id_ns}-aitem:{native_thread_id}:{t_idx}").as_bytes())[..24]
-            );
-            let start_ms = rfc3339_to_epoch_ms(&user_turn.timestamp).unwrap_or(created_ms);
-            let end_ms = assistant_turn
-                .and_then(|a| rfc3339_to_epoch_ms(&a.timestamp).ok())
-                .unwrap_or(start_ms)
-                .max(start_ms);
-            let start_sec = start_ms / 1_000;
-            let end_sec = end_ms / 1_000;
-            let dur_ms = (end_ms - start_ms).max(0);
-            let end_ts = assistant_turn
-                .map(|a| a.timestamp.as_str())
-                .unwrap_or(user_turn.timestamp.as_str());
+            let start_ms = rfc3339_to_epoch_ms(&rturn.user_ts).unwrap_or(created_ms);
+            let mut end_ms = start_ms;
+            let mut end_ts = rturn.user_ts.clone();
 
             let (start_ord, start_byte, _) = push_line(&json!({
-                "timestamp": user_turn.timestamp,
+                "timestamp": rturn.user_ts,
                 "type": "event_msg",
                 "payload": {
                     "type": "task_started",
@@ -1914,13 +2559,13 @@ impl EventStore {
                     },
                     "turn_id": turn_id,
                     "root_turn_id": turn_id,
-                    "started_at": start_sec,
+                    "started_at": start_ms / 1_000,
                     "collaboration_mode_kind": "default"
                 }
             }));
 
             let _ = push_line(&json!({
-                "timestamp": user_turn.timestamp,
+                "timestamp": rturn.user_ts,
                 "type": "turn_context",
                 "payload": {
                     "turn_id": turn_id,
@@ -1940,132 +2585,315 @@ impl EventStore {
                 }
             }));
 
-            let _ = push_line(&json!({
-                "timestamp": user_turn.timestamp,
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": user_turn.text}]
-                }
-            }));
-
-            let _ = push_line(&json!({
-                "timestamp": user_turn.timestamp,
-                "type": "event_msg",
-                "payload": {
-                    "type": "user_message",
-                    "message": user_turn.text,
-                    "images": [],
-                    "local_images": [],
-                    "text_elements": []
-                }
-            }));
-
-            let (user_item_ord, _, _) = push_line(&json!({
-                "timestamp": user_turn.timestamp,
-                "type": "event_msg",
-                "payload": {
-                    "type": "item_completed",
-                    "thread_id": native_thread_id,
-                    "turn_id": turn_id,
-                    "item": {
-                        "type": "UserMessage",
-                        "id": user_item_id,
-                        "content": [{"type": "text", "text": user_turn.text}]
-                    },
-                    "started_at_ms": start_ms,
-                    "completed_at_ms": start_ms
-                }
-            }));
-
-            let mut items = vec![CodexHistoryItemRecord {
-                item_id: user_item_id.clone(),
-                rollout_ordinal: user_item_ord,
-                created_at_ms: start_ms,
-                started_at_ms: start_ms,
-                completed_at_ms: start_ms,
-                item_type: "userMessage".into(),
-                item_json: serde_json::to_string(&json!({
-                    "type": "userMessage",
-                    "id": user_item_id,
-                    "clientId": Value::Null,
-                    "content": [{
-                        "type": "text",
-                        "text": user_turn.text,
-                        "text_elements": []
-                    }]
-                }))
-                .unwrap(),
-            }];
-
-            let mut final_agent_id: Option<String> = None;
-            let mut last_agent_msg: Option<String> = None;
-            if let Some(a_turn) = assistant_turn {
+            let mut items: Vec<CodexHistoryItemRecord> = Vec::new();
+            if !rturn.user_text.trim().is_empty() {
                 let _ = push_line(&json!({
-                    "timestamp": a_turn.timestamp,
-                    "type": "event_msg",
+                    "timestamp": rturn.user_ts,
+                    "type": "response_item",
                     "payload": {
-                        "type": "agent_message",
-                        "message": a_turn.text,
-                        "phase": "final_answer"
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": rturn.user_text}]
                     }
                 }));
-                let (agent_item_ord, _, _) = push_line(&json!({
-                    "timestamp": a_turn.timestamp,
+                let _ = push_line(&json!({
+                    "timestamp": rturn.user_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "user_message",
+                        "message": rturn.user_text,
+                        "images": [],
+                        "local_images": [],
+                        "text_elements": []
+                    }
+                }));
+                let (user_item_ord, _, _) = push_line(&json!({
+                    "timestamp": rturn.user_ts,
                     "type": "event_msg",
                     "payload": {
                         "type": "item_completed",
                         "thread_id": native_thread_id,
                         "turn_id": turn_id,
                         "item": {
-                            "type": "AgentMessage",
-                            "id": agent_item_id,
-                            "content": [{"type": "Text", "text": a_turn.text}],
-                            "phase": "final_answer"
+                            "type": "UserMessage",
+                            "id": user_item_id,
+                            "content": [{"type": "text", "text": rturn.user_text}]
                         },
-                        "started_at_ms": end_ms,
-                        "completed_at_ms": end_ms
-                    }
-                }));
-                let _ = push_line(&json!({
-                    "timestamp": a_turn.timestamp,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "status": "completed",
-                        "id": agent_item_id,
-                        "role": "assistant",
-                        "content": [{
-                            "type": "output_text",
-                            "text": a_turn.text,
-                            "annotations": [],
-                            "logprobs": []
-                        }],
-                        "phase": "final_answer"
+                        "started_at_ms": start_ms,
+                        "completed_at_ms": start_ms
                     }
                 }));
                 items.push(CodexHistoryItemRecord {
-                    item_id: agent_item_id.clone(),
-                    rollout_ordinal: agent_item_ord,
-                    created_at_ms: end_ms,
-                    started_at_ms: end_ms,
-                    completed_at_ms: end_ms,
-                    item_type: "agentMessage".into(),
+                    item_id: user_item_id.clone(),
+                    rollout_ordinal: user_item_ord,
+                    created_at_ms: start_ms,
+                    started_at_ms: start_ms,
+                    completed_at_ms: start_ms,
+                    item_type: "userMessage".into(),
                     item_json: serde_json::to_string(&json!({
-                        "type": "agentMessage",
-                        "id": agent_item_id,
-                        "text": a_turn.text,
-                        "phase": "final_answer",
-                        "memoryCitation": Value::Null,
-                        "delivery": Value::Null
+                        "type": "userMessage",
+                        "id": user_item_id,
+                        "clientId": Value::Null,
+                        "content": [{
+                            "type": "text",
+                            "text": rturn.user_text,
+                            "text_elements": []
+                        }]
                     }))
                     .unwrap(),
                 });
-                final_agent_id = Some(agent_item_id);
-                last_agent_msg = Some(a_turn.text.clone());
             }
 
+            let last_assistant_pos = rturn
+                .steps
+                .iter()
+                .rposition(|s| matches!(s, CodexStepItem::Assistant { .. }));
+            let mut final_agent_id: Option<String> = None;
+            let mut last_agent_msg: Option<String> = None;
+
+            for (s_idx, step) in rturn.steps.iter().enumerate() {
+                match step {
+                    CodexStepItem::Thinking { text, ts } => {
+                        let sms = rfc3339_to_epoch_ms(ts).unwrap_or(end_ms).max(start_ms);
+                        end_ms = end_ms.max(sms);
+                        end_ts = ts.clone();
+                        let rs_id = format!(
+                            "rs_{}",
+                            &sha256_hex(
+                                format!("{id_ns}-rs:{native_thread_id}:{t_idx}:{s_idx}").as_bytes()
+                            )[..24]
+                        );
+                        let (ord, _, _) = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "reasoning",
+                                "id": rs_id,
+                                "summary": [{"type": "summary_text", "text": text}],
+                                "content": [{"type": "reasoning_text", "text": text}]
+                            }
+                        }));
+                        items.push(CodexHistoryItemRecord {
+                            item_id: rs_id.clone(),
+                            rollout_ordinal: ord,
+                            created_at_ms: sms,
+                            started_at_ms: sms,
+                            completed_at_ms: sms,
+                            item_type: "reasoning".into(),
+                            item_json: serde_json::to_string(&json!({
+                                "type": "reasoning",
+                                "id": rs_id,
+                                "summary": [text],
+                                "content": [text]
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    CodexStepItem::Tool {
+                        call_id,
+                        tool_name,
+                        arguments_json,
+                        output,
+                        command,
+                        cwd: t_cwd,
+                        exit_code,
+                        is_error,
+                        ts,
+                    } => {
+                        let sms = rfc3339_to_epoch_ms(ts).unwrap_or(end_ms).max(start_ms);
+                        end_ms = end_ms.max(sms);
+                        end_ts = ts.clone();
+                        let (call_ord, _, _) = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "function_call",
+                                "name": tool_name,
+                                "call_id": call_id,
+                                "arguments": arguments_json
+                            }
+                        }));
+                        let _ = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "function_call_output",
+                                "call_id": call_id,
+                                "output": output
+                            }
+                        }));
+                        let item_id = format!(
+                            "exec-{}",
+                            deterministic_uuid_v4(&format!(
+                                "{id_ns}-tool:{native_thread_id}:{t_idx}:{s_idx}:{call_id}"
+                            ))
+                        );
+                        let status_str = if *is_error { "failed" } else { "completed" };
+                        let is_shell = crate::antigravity_native::is_shell_tool_name(tool_name)
+                            || command.is_some();
+                        if is_shell {
+                            let cmd_str = command
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(tool_name);
+                            let eff_tool_cwd = t_cwd
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&effective_cwd);
+                            let ec = exit_code.unwrap_or(if *is_error { 1 } else { 0 });
+                            items.push(CodexHistoryItemRecord {
+                                item_id: item_id.clone(),
+                                rollout_ordinal: call_ord,
+                                created_at_ms: sms,
+                                started_at_ms: sms,
+                                completed_at_ms: sms,
+                                item_type: "commandExecution".into(),
+                                item_json: serde_json::to_string(&json!({
+                                    "type": "commandExecution",
+                                    "id": item_id,
+                                    "pluginId": Value::Null,
+                                    "scriptPath": Value::Null,
+                                    "command": cmd_str,
+                                    "cwd": eff_tool_cwd,
+                                    "processId": Value::Null,
+                                    "source": "unifiedExecStartup",
+                                    "status": status_str,
+                                    "commandActions": [],
+                                    "aggregatedOutput": output,
+                                    "exitCode": ec,
+                                    "durationMs": 0
+                                }))
+                                .unwrap(),
+                            });
+                        } else {
+                            let args_val: Value = serde_json::from_str(arguments_json)
+                                .unwrap_or_else(|_| json!({ "raw": arguments_json }));
+                            let (server, tool) = if let Some(rest) = tool_name.strip_prefix("mcp_")
+                            {
+                                rest.split_once('_')
+                                    .map(|(s, t)| (s.to_string(), t.to_string()))
+                                    .unwrap_or_else(|| ("mcp".into(), rest.into()))
+                            } else {
+                                ("nexus".into(), tool_name.clone())
+                            };
+                            let err_val = if *is_error {
+                                json!({ "message": output })
+                            } else {
+                                Value::Null
+                            };
+                            items.push(CodexHistoryItemRecord {
+                                item_id: item_id.clone(),
+                                rollout_ordinal: call_ord,
+                                created_at_ms: sms,
+                                started_at_ms: sms,
+                                completed_at_ms: sms,
+                                item_type: "mcpToolCall".into(),
+                                item_json: serde_json::to_string(&json!({
+                                    "type": "mcpToolCall",
+                                    "id": item_id,
+                                    "server": server,
+                                    "tool": tool,
+                                    "status": status_str,
+                                    "arguments": args_val,
+                                    "appContext": Value::Null,
+                                    "pluginId": Value::Null,
+                                    "readOnlyHint": Value::Null,
+                                    "result": {
+                                        "content": [{"type": "text", "text": output}]
+                                    },
+                                    "error": err_val,
+                                    "durationMs": 0
+                                }))
+                                .unwrap(),
+                            });
+                        }
+                    }
+                    CodexStepItem::Assistant { text, phase, ts } => {
+                        let sms = rfc3339_to_epoch_ms(ts).unwrap_or(end_ms).max(start_ms);
+                        end_ms = end_ms.max(sms);
+                        end_ts = ts.clone();
+                        let eff_phase =
+                            if last_assistant_pos == Some(s_idx) && phase != "commentary" {
+                                "final_answer"
+                            } else {
+                                "commentary"
+                            };
+                        let agent_item_id = format!(
+                            "msg_{}",
+                            &sha256_hex(
+                                format!("{id_ns}-aitem:{native_thread_id}:{t_idx}:{s_idx}")
+                                    .as_bytes()
+                            )[..24]
+                        );
+                        let _ = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "agent_message",
+                                "message": text,
+                                "phase": eff_phase
+                            }
+                        }));
+                        let (agent_item_ord, _, _) = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "item_completed",
+                                "thread_id": native_thread_id,
+                                "turn_id": turn_id,
+                                "item": {
+                                    "type": "AgentMessage",
+                                    "id": agent_item_id,
+                                    "content": [{"type": "Text", "text": text}],
+                                    "phase": eff_phase
+                                },
+                                "started_at_ms": sms,
+                                "completed_at_ms": sms
+                            }
+                        }));
+                        let _ = push_line(&json!({
+                            "timestamp": ts,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "status": "completed",
+                                "id": agent_item_id,
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": text,
+                                    "annotations": [],
+                                    "logprobs": []
+                                }],
+                                "phase": eff_phase
+                            }
+                        }));
+                        items.push(CodexHistoryItemRecord {
+                            item_id: agent_item_id.clone(),
+                            rollout_ordinal: agent_item_ord,
+                            created_at_ms: sms,
+                            started_at_ms: sms,
+                            completed_at_ms: sms,
+                            item_type: "agentMessage".into(),
+                            item_json: serde_json::to_string(&json!({
+                                "type": "agentMessage",
+                                "id": agent_item_id,
+                                "text": text,
+                                "phase": eff_phase,
+                                "memoryCitation": Value::Null,
+                                "delivery": Value::Null
+                            }))
+                            .unwrap(),
+                        });
+                        final_agent_id = Some(agent_item_id);
+                        last_agent_msg = Some(text.clone());
+                    }
+                }
+            }
+
+            let start_sec = start_ms / 1_000;
+            let end_sec = end_ms / 1_000;
+            let dur_ms = (end_ms - start_ms).max(0);
             let (end_ord, _, end_byte) = push_line(&json!({
                 "timestamp": end_ts,
                 "type": "event_msg",
@@ -2093,56 +2921,6 @@ impl EventStore {
                 final_agent_item_id: final_agent_id,
                 items,
             });
-            t_idx += 1;
-        }
-
-        // Also preserve paired tool calls/outputs with sequential ordinals
-        for ev in &render_events {
-            if ev.event_type != "message.appended" {
-                continue;
-            }
-            let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
-            let cid = ev
-                .payload
-                .get("call_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !paired_ids.contains(cid) {
-                continue;
-            }
-            if role == "tool_call" {
-                let name = ev
-                    .payload
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let args = ev
-                    .payload
-                    .get("arguments_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let _ = push_line(&json!({
-                    "timestamp": ev.recorded_at,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call",
-                        "name": name,
-                        "call_id": cid,
-                        "arguments": args
-                    }
-                }));
-            } else if role == "tool_result" {
-                let out_txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
-                let _ = push_line(&json!({
-                    "timestamp": ev.recorded_at,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call_output",
-                        "call_id": cid,
-                        "output": out_txt
-                    }
-                }));
-            }
         }
 
         let next_rollout_ordinal = ordinal_offset + (lines.len() as i64);
@@ -2150,23 +2928,42 @@ impl EventStore {
         if !delta_bytes.is_empty() {
             delta_bytes.push(b'\n');
         }
-        let (written_len, digest, next_rollout_byte_offset) =
-            if let Some(mut combined) = preserved_rollout_prefix {
-                // Existing native rollout `.jsonl` on disk: preserve exact `0..base_file_len`
-                // bytes verbatim and atomically append continuation lines!
-                combined.extend_from_slice(&delta_bytes);
-                self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
-                atomic_write_private(target_rollout_path, &combined)?;
-                let len = combined.len();
-                let d = sha256_hex(&combined);
-                (len, d, len as i64)
-            } else if preserve_base.is_some() {
-                // Pre-existing paginated Codex thread whose original `.jsonl` was compressed/removed
-                // (all native turns live in `thread_history_1.sqlite`): DO NOT create a truncated
-                // `.jsonl` file that would mismatch `next_rollout_byte_offset`! Update SQLite only.
-                let len = delta_bytes.len();
-                let d = sha256_hex(&delta_bytes);
-                (len, d, cur_byte_offset as i64)
+        let (written_len, digest, next_rollout_byte_offset, rollout_exists_now) =
+            if let Some(ref inc) = inc_cursor_opt {
+                if inc.rollout_exists {
+                    if !delta_bytes.is_empty() {
+                        let mut f = fs::OpenOptions::new()
+                            .append(true)
+                            .open(target_rollout_path)?;
+                        f.write_all(&delta_bytes)?;
+                        f.sync_all()?;
+                    }
+                    let (d, len) = streaming_file_sha256(target_rollout_path)?;
+                    (len as usize, d, len as i64, true)
+                } else {
+                    let len = delta_bytes.len();
+                    let d = sha256_hex(&delta_bytes);
+                    (len, d, cur_byte_offset as i64, false)
+                }
+            } else if let Some(ref base) = preserve_base {
+                if preserved_prefix_len_opt.is_some() {
+                    // Existing native rollout `.jsonl` on disk: stream-copy `0..base_file_len`
+                    // in 64 KiB chunks (ZERO 1.5 GB RAM allocation!) + append continuation lines!
+                    self.maybe_record_initial_backup_once(target_rollout_path, now_ms);
+                    let (len, d) = atomic_write_prefix_plus_delta(
+                        target_rollout_path,
+                        base.base_file_len,
+                        &delta_bytes,
+                    )?;
+                    (len as usize, d, len as i64, true)
+                } else {
+                    // Pre-existing paginated Codex thread whose original `.jsonl` was compressed/removed
+                    // (all native turns live in `thread_history_1.sqlite`): DO NOT create a truncated
+                    // `.jsonl` file that would mismatch `next_rollout_byte_offset`! Update SQLite only.
+                    let len = delta_bytes.len();
+                    let d = sha256_hex(&delta_bytes);
+                    (len, d, cur_byte_offset as i64, false)
+                }
             } else {
                 if delta_bytes.is_empty() {
                     delta_bytes.push(b'\n');
@@ -2175,9 +2972,9 @@ impl EventStore {
                 atomic_write_private(target_rollout_path, &delta_bytes)?;
                 let len = delta_bytes.len();
                 let d = sha256_hex(&delta_bytes);
-                (len, d, len as i64)
+                (len, d, len as i64, true)
             };
-        let locator = target_rollout_path.to_string_lossy().into_owned();
+        let locator = target_rollout_str.clone();
 
         // Losslessly merge `session_index.jsonl` if `codex_home` is given
         if let Some(chome) = codex_home {
@@ -2219,7 +3016,11 @@ impl EventStore {
             if state5.is_file() {
                 let canon_rollout = fs::canonicalize(target_rollout_path)
                     .unwrap_or_else(|_| target_rollout_path.to_path_buf());
-                upsert_codex_state_5_thread_inner(
+                let sections = self.list_session_sections(session_id).unwrap_or_default();
+                let first_sec = sections
+                    .first()
+                    .map(|(sid, sname)| (sid.as_str(), sname.as_str()));
+                upsert_codex_state_5_thread_with_section(
                     &state5,
                     native_thread_id,
                     &canon_rollout,
@@ -2229,6 +3030,7 @@ impl EventStore {
                     created_ms,
                     now_ms,
                     preserve_base.is_some(),
+                    first_sec,
                 )?;
             }
 
@@ -2237,15 +3039,34 @@ impl EventStore {
             // loads instantaneously with all user & agent messages!
             let hist_db = chome.join("thread_history_1.sqlite");
             if hist_db.is_file() {
+                let preserve_ord_opt = if let Some(ref inc) = inc_cursor_opt {
+                    Some(inc.next_ordinal - 1)
+                } else {
+                    preserve_base.as_ref().map(|b| b.base_max_ordinal)
+                };
                 upsert_codex_thread_history(
                     &hist_db,
                     native_thread_id,
                     &history_turns,
                     next_rollout_byte_offset,
                     next_rollout_ordinal,
-                    preserve_base.as_ref().map(|b| b.base_max_ordinal),
+                    preserve_ord_opt,
                 )?;
             }
+        }
+
+        let new_inc = CodexIncCursor {
+            last_seq: head_seq,
+            file_len: next_rollout_byte_offset.max(0) as u64,
+            next_ordinal: next_rollout_ordinal,
+            next_turn_idx: turn_idx_offset + rich_turns.len(),
+            rollout_path: target_rollout_str,
+            rollout_exists: rollout_exists_now,
+            created_ms,
+            first_user_msg,
+        };
+        if let Ok(enc) = serde_json::to_string(&new_inc) {
+            let _ = self.set_coordinator_meta_text(&inc_key, &enc);
         }
 
         self.record_projection_state(
@@ -2523,6 +3344,36 @@ fn parse_claude_code_lines_inner(
                     continue;
                 };
                 match bmap.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "thinking" => {
+                        if let Some(th) = bmap
+                            .get("thinking")
+                            .or_else(|| bmap.get("text"))
+                            .and_then(Value::as_str)
+                        {
+                            let cleaned = th.trim();
+                            if !cleaned.is_empty() {
+                                let mut tp = BTreeMap::new();
+                                tp.insert("role".into(), Value::String("thinking".into()));
+                                tp.insert("text".into(), Value::String(cleaned.to_string()));
+                                tp.insert(
+                                    "source_harness".into(),
+                                    Value::String("claude-code".into()),
+                                );
+                                if let Some(ref c) = cwd_opt {
+                                    tp.insert("cwd".into(), Value::String(c.clone()));
+                                }
+                                tool_events.push(EventDraft {
+                                    event_id: format!("cc-{session_id}-{uuid_str}-th-{b_idx}"),
+                                    session_id: session_id.into(),
+                                    actor_id: "ingest:claude-code".into(),
+                                    fencing_token: "1".into(),
+                                    event_type: "message.appended".into(),
+                                    recorded_at: ts.clone(),
+                                    payload: tp,
+                                });
+                            }
+                        }
+                    }
                     "tool_use" => {
                         let cid = bmap
                             .get("id")
@@ -2566,6 +3417,9 @@ fn parse_claude_code_lines_inner(
                         tp.insert("role".into(), Value::String("tool_result".into()));
                         tp.insert("call_id".into(), Value::String(cid.to_string()));
                         tp.insert("text".into(), Value::String(out_txt));
+                        if bmap.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            tp.insert("is_error".into(), Value::Bool(true));
+                        }
                         tp.insert("source_harness".into(), Value::String("claude-code".into()));
                         if let Some(ref c) = cwd_opt {
                             tp.insert("cwd".into(), Value::String(c.clone()));
@@ -2675,6 +3529,7 @@ fn parse_codex_lines_inner(
 ) -> Result<Vec<EventDraft>, StoreError> {
     let text = String::from_utf8_lossy(bytes);
     let mut drafts = Vec::new();
+    let mut seen_call_ids: HashSet<String> = HashSet::new();
     let mut cursor = base_offset;
     for raw_line in text.split_inclusive('\n') {
         let line_offset = cursor;
@@ -2747,6 +3602,9 @@ fn parse_codex_lines_inner(
                 let mut p = BTreeMap::new();
                 p.insert("role".into(), Value::String(role.to_string()));
                 p.insert("text".into(), Value::String(txt));
+                if let Some(ph) = payload_obj.get("phase").and_then(Value::as_str) {
+                    p.insert("phase".into(), Value::String(ph.to_string()));
+                }
                 p.insert("source_harness".into(), Value::String("codex".into()));
                 p.insert("raw_jsonl_line".into(), Value::String(trimmed.to_string()));
                 drafts.push(EventDraft {
@@ -2759,25 +3617,74 @@ fn parse_codex_lines_inner(
                     payload: p,
                 });
             }
-            "function_call" => {
+            "reasoning" => {
+                let mut parts: Vec<String> = Vec::new();
+                for key in ["summary", "content"] {
+                    if let Some(arr) = payload_obj.get(key).and_then(Value::as_array) {
+                        for item in arr {
+                            let t = match item {
+                                Value::String(s) => s.clone(),
+                                _ => extract_content_text(item),
+                            };
+                            if !t.trim().is_empty() && !parts.iter().any(|p| p == t.trim()) {
+                                parts.push(t.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                let joined = parts.join("\n");
+                if !joined.trim().is_empty() {
+                    let mut p = BTreeMap::new();
+                    p.insert("role".into(), Value::String("thinking".into()));
+                    p.insert("text".into(), Value::String(joined));
+                    p.insert("source_harness".into(), Value::String("codex".into()));
+                    drafts.push(EventDraft {
+                        event_id: format!("cdx-{session_id}-rs-{line_offset}-{line_hash}"),
+                        session_id: session_id.into(),
+                        actor_id: "ingest:codex".into(),
+                        fencing_token: "1".into(),
+                        event_type: "message.appended".into(),
+                        recorded_at: ts,
+                        payload: p,
+                    });
+                }
+            }
+            "function_call" | "custom_tool_call" => {
                 let cid = payload_obj
                     .get("call_id")
+                    .or_else(|| payload_obj.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let name = payload_obj
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                let args = match payload_obj.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
+                let args = match payload_obj
+                    .get("arguments")
+                    .or_else(|| payload_obj.get("input"))
+                {
+                    Some(Value::String(s)) => {
+                        if item_type == "custom_tool_call" && !s.trim_start().starts_with('{') {
+                            json!({ "input": s }).to_string()
+                        } else {
+                            s.clone()
+                        }
+                    }
                     Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
                     None => "{}".into(),
                 };
+                let cmd = crate::antigravity_native::extract_command_from_args(&args);
+                if !cid.is_empty() {
+                    seen_call_ids.insert(cid.to_string());
+                }
                 let mut p = BTreeMap::new();
                 p.insert("role".into(), Value::String("tool_call".into()));
                 p.insert("call_id".into(), Value::String(cid.to_string()));
                 p.insert("tool_name".into(), Value::String(name.to_string()));
                 p.insert("arguments_json".into(), Value::String(args));
+                if let Some(c) = cmd {
+                    p.insert("command".into(), Value::String(c));
+                }
                 p.insert("text".into(), Value::String(format!("tool:{name}")));
                 p.insert("source_harness".into(), Value::String("codex".into()));
                 drafts.push(EventDraft {
@@ -2790,11 +3697,32 @@ fn parse_codex_lines_inner(
                     payload: p,
                 });
             }
-            "function_call_output" => {
+            "function_call_output" | "custom_tool_call_output" => {
                 let cid = payload_obj
                     .get("call_id")
+                    .or_else(|| payload_obj.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if base_offset == 0 && !cid.is_empty() && seen_call_ids.insert(cid.to_string()) {
+                    // Synthesize missing preceding tool_call so canonical preserves 1:1 pairing
+                    // even when a Codex rollout begins mid-tool-execution!
+                    let mut cp = BTreeMap::new();
+                    cp.insert("role".into(), Value::String("tool_call".into()));
+                    cp.insert("call_id".into(), Value::String(cid.to_string()));
+                    cp.insert("tool_name".into(), Value::String("tool".into()));
+                    cp.insert("arguments_json".into(), Value::String("{}".into()));
+                    cp.insert("text".into(), Value::String("tool:tool".into()));
+                    cp.insert("source_harness".into(), Value::String("codex".into()));
+                    drafts.push(EventDraft {
+                        event_id: format!("cdx-{session_id}-tc-synth-{line_offset}-{line_hash}"),
+                        session_id: session_id.into(),
+                        actor_id: "ingest:codex".into(),
+                        fencing_token: "1".into(),
+                        event_type: "message.appended".into(),
+                        recorded_at: ts.clone(),
+                        payload: cp,
+                    });
+                }
                 let out_txt = extract_content_text(payload_obj);
                 let mut p = BTreeMap::new();
                 p.insert("role".into(), Value::String("tool_result".into()));
@@ -2803,6 +3731,36 @@ fn parse_codex_lines_inner(
                 p.insert("source_harness".into(), Value::String("codex".into()));
                 drafts.push(EventDraft {
                     event_id: format!("cdx-{session_id}-tr-{line_offset}-{line_hash}"),
+                    session_id: session_id.into(),
+                    actor_id: "ingest:codex".into(),
+                    fencing_token: "1".into(),
+                    event_type: "message.appended".into(),
+                    recorded_at: ts,
+                    payload: p,
+                });
+            }
+            "web_search_call" => {
+                let cid = payload_obj
+                    .get("id")
+                    .or_else(|| payload_obj.get("call_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let query = payload_obj
+                    .pointer("/action/query")
+                    .or_else(|| payload_obj.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let args = json!({ "query": query }).to_string();
+                let mut p = BTreeMap::new();
+                p.insert("role".into(), Value::String("tool_call".into()));
+                p.insert("call_id".into(), Value::String(cid.to_string()));
+                p.insert("tool_name".into(), Value::String("web_search".into()));
+                p.insert("arguments_json".into(), Value::String(args));
+                p.insert("summary".into(), Value::String(query.to_string()));
+                p.insert("text".into(), Value::String("tool:web_search".into()));
+                p.insert("source_harness".into(), Value::String("codex".into()));
+                drafts.push(EventDraft {
+                    event_id: format!("cdx-{session_id}-ws-{line_offset}-{line_hash}"),
                     session_id: session_id.into(),
                     actor_id: "ingest:codex".into(),
                     fencing_token: "1".into(),
@@ -2887,6 +3845,33 @@ fn upsert_codex_state_5_thread_inner(
     updated_at_ms: i64,
     preserve_existing: bool,
 ) -> Result<bool, StoreError> {
+    upsert_codex_state_5_thread_with_section(
+        state5_path,
+        thread_id,
+        rollout_path,
+        cwd,
+        title,
+        first_user_message,
+        created_at_ms,
+        updated_at_ms,
+        preserve_existing,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_codex_state_5_thread_with_section(
+    state5_path: &Path,
+    thread_id: &str,
+    rollout_path: &Path,
+    cwd: &str,
+    title: &str,
+    first_user_message: &str,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    preserve_existing: bool,
+    section: Option<(&str, &str)>,
+) -> Result<bool, StoreError> {
     if !state5_path.is_file() {
         return Ok(false);
     }
@@ -2948,11 +3933,19 @@ fn upsert_codex_state_5_thread_inner(
     let sandbox_policy = "{\"type\":\"danger-full-access\"}";
     let profile = read_codex_runtime_profile(state5_path.parent());
 
-    // Match an existing `project_roots` entry by canonicalized workspace path if present
+    // Match or auto-register `projects` + `project_roots` by canonical workspace path!
     let matched_project_id: Option<String> = {
         let has_pr: bool = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let has_proj: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'",
                 [],
                 |_| Ok(true),
             )
@@ -2973,10 +3966,65 @@ fn upsert_codex_state_5_thread_inner(
                     }
                 }
             }
+            if found.is_none()
+                && has_proj
+                && !canon_target.is_empty()
+                && canon_target != "."
+                && canon_target != "/"
+            {
+                let pid = deterministic_uuid_v4(&format!("codex-proj:{canon_target}"));
+                let pname = Path::new(&canon_target)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Workspace")
+                    .to_string();
+                let next_pos: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(position), -1) + 1 FROM projects",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO projects(id, name, metadata, position, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, '{}', ?3, ?4, ?5)",
+                    params![&pid, &pname, next_pos, created_at_ms, updated_at_ms],
+                );
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO project_roots(project_id, position, path) VALUES (?1, 0, ?2)",
+                    params![&pid, &canon_target],
+                );
+                found = Some(pid);
+            }
             found
         } else {
             None
         }
+    };
+
+    // Upsert canonical section group into `thread_sections` when present in Codex `state_5.sqlite`
+    let matched_section_id: Option<String> = if let Some((sec_id, sec_name)) = section {
+        let has_ts: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_sections'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_ts && !sec_id.trim().is_empty() && !sec_name.trim().is_empty() {
+            let _ = tx.execute(
+                "INSERT INTO thread_sections(id, name) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+                params![sec_id, sec_name],
+            );
+            Some(sec_id.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     // Build dynamic column list so we match Codex 0.154 through Codex 0.173+ schemas cleanly
@@ -3063,6 +4111,12 @@ fn upsert_codex_state_5_thread_inner(
         insert_cols.push("project_id");
         updates.push("project_id = COALESCE(threads.project_id, excluded.project_id)");
     }
+    if cols.contains("thread_section_id") && matched_section_id.is_some() {
+        insert_cols.push("thread_section_id");
+        updates.push(
+            "thread_section_id = COALESCE(threads.thread_section_id, excluded.thread_section_id)",
+        );
+    }
     if cols.contains("originator") {
         insert_cols.push("originator");
     }
@@ -3114,6 +4168,7 @@ fn upsert_codex_state_5_thread_inner(
             "history_mode" => &hist_mode,
             "name" => &title,
             "project_id" => &matched_project_id,
+            "thread_section_id" => &matched_section_id,
             "originator" => &orig,
             "creator_user_id" => &profile.creator_user_id,
             "creator_account_id" => &profile.creator_account_id,
@@ -3223,7 +4278,7 @@ pub(crate) fn upsert_codex_thread_history(
 
     for turn in turns {
         tx.execute(
-            "INSERT INTO thread_turns (
+            "INSERT OR REPLACE INTO thread_turns (
                 thread_id, turn_id, rollout_ordinal, status, error_json,
                 started_at, completed_at, duration_ms,
                 first_user_item_id, final_agent_item_id,
@@ -3245,7 +4300,7 @@ pub(crate) fn upsert_codex_thread_history(
         )?;
         for item in &turn.items {
             tx.execute(
-                "INSERT INTO thread_items (
+                "INSERT OR REPLACE INTO thread_items (
                     thread_id, turn_id, item_id, rollout_ordinal, created_at_ms,
                     item_json, item_type, updated_at_ordinal, started_at_ms, completed_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?8, ?9)",

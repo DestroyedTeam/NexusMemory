@@ -239,6 +239,9 @@ impl EventStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Bound SQLite page cache to ~8 MiB so long-running `nmsd` daemons never accumulate
+        // hundreds of MiB of cached pages when syncing large multi-thousand-event sessions.
+        let _ = conn.pragma_update(None, "cache_size", -8000i64);
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > CURRENT_STORE_SCHEMA_VERSION {
             return Err(StoreError::State(format!(
@@ -614,6 +617,22 @@ impl EventStore {
         Ok(Self { conn, db_dir })
     }
 
+    /// Release unused SQLite page-cache memory and (on macOS) purge empty `libmalloc` zone
+    /// caches back to the OS kernel so `nmsd` RSS stays low after heavy sync ticks.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: Passing NULL asks libmalloc to purge free/empty pages across all zones.
+            unsafe {
+                let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
     pub(crate) fn append_in_tx(
         tx: &Transaction<'_>,
         draft: EventDraft,
@@ -839,6 +858,76 @@ impl EventStore {
             output.push(event);
         }
         Ok(output)
+    }
+
+    /// Read a session's events from the local trusted store without re-serializing and
+    /// SHA-256 re-hashing every historical row (10x faster and far less allocation churn during
+    /// fallback projections; `list_session` retains full cryptographic verification for audits).
+    pub fn list_session_unchecked_fast(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM session_events WHERE session_id = ?1 ORDER BY sequence ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+        let mut output = Vec::new();
+        for row in rows {
+            let raw = row?;
+            let event: SessionEvent = serde_json::from_str(&raw)
+                .map_err(|e| StoreError::State(format!("invalid stored event JSON: {e}")))?;
+            output.push(event);
+        }
+        Ok(output)
+    }
+
+    /// Lightweight SQL projection of ONLY conversational `user`/`assistant` text turns for
+    /// text-only harnesses (e.g. Gemini CLI) without deserializing thousands of tool events
+    /// into RAM. Returns `(head_sequence, first_recorded_at, Vec<(role, text, recorded_at)>)`.
+    #[allow(clippy::type_complexity)]
+    pub fn list_session_text_turns(
+        &self,
+        session_id: &str,
+    ) -> Result<(u64, Option<String>, Vec<(String, String, String)>), StoreError> {
+        let head_seq = self.session_head_sequence(session_id)?;
+        let first_ts: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(event_json, '$.recorded_at')
+                 FROM session_events WHERE session_id = ?1 ORDER BY sequence ASC LIMIT 1",
+                [session_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                json_extract(event_json, '$.payload.role'),
+                json_extract(event_json, '$.payload.text'),
+                json_extract(event_json, '$.recorded_at')
+             FROM session_events
+             WHERE session_id = ?1
+               AND json_extract(event_json, '$.event_type') = 'message.appended'
+               AND json_extract(event_json, '$.payload.role') IN ('user', 'assistant')
+             ORDER BY sequence ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut turns = Vec::new();
+        for row in rows {
+            let (Some(role), Some(text), Some(ts)) = row? else {
+                continue;
+            };
+            if !text.trim().is_empty() {
+                turns.push((role, text, ts));
+            }
+        }
+        Ok((head_seq, first_ts, turns))
     }
 
     /// Read events strictly newer than `after_sequence` while still validating contiguous linkage.

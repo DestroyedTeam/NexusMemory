@@ -155,7 +155,7 @@ def import_graphs_to_canonical_sqlite(
                     continue
                 if redact_secrets:
                     text, _ = redact_text(text)
-                role = node.role if node.role in {"user", "assistant", "system", "tool_call", "tool_result"} else "user"
+                role = node.role if node.role in {"user", "assistant", "thinking", "system", "tool_call", "tool_result", "tool"} else "user"
                 eid = _safe_id(f"{sid}-{node.node_id or idx}", "py")
                 exists = conn.execute(
                     "SELECT 1 FROM session_events WHERE event_id = ?",
@@ -174,6 +174,12 @@ def import_graphs_to_canonical_sqlite(
                     payload["parent_node_id"] = str(node.parent_id)
                 if ws:
                     payload["cwd"] = ws
+                if node.event_type:
+                    payload["event_type"] = node.event_type
+                if isinstance(node.content, dict):
+                    for key in ("call_id", "tool_name", "name", "arguments_json", "arguments", "command", "cwd", "output", "exit_code", "is_error"):
+                        if key in node.content:
+                            payload[key] = node.content[key]
                 seq += 1
                 ev = create_session_event(
                     event_id=eid,
@@ -221,6 +227,22 @@ def import_graphs_to_canonical_sqlite(
                     (proj_id, ws, Path(ws).name or proj_id, now_ms),
                 )
                 projects_upserted += 1
+            # Canonical v5 deployments expose section groups/memberships as
+            # normalized tables; older fixtures omit them, so keep this optional.
+            sec_id = str(graph.metadata.get("section_id") or graph.metadata.get("group_id") or "").strip()
+            sec_name = str(graph.metadata.get("section_name") or graph.metadata.get("group_title") or sec_id).strip()
+            if sec_id and "section_groups" in tables:
+                scols = {r[1] for r in conn.execute("PRAGMA table_info(section_groups)")}
+                vals = {"group_id": sec_id, "section_id": sec_id, "id": sec_id, "name": sec_name, "title": sec_name}
+                active = [k for k in ("group_id", "section_id", "id", "name", "title") if k in scols]
+                if active:
+                    conn.execute(f"INSERT OR IGNORE INTO section_groups ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
+            if sec_id and "section_memberships" in tables:
+                mcols = {r[1] for r in conn.execute("PRAGMA table_info(section_memberships)")}
+                vals = {"session_id": sid, "group_id": sec_id, "section_id": sec_id, "thread_id": sid}
+                active = [k for k in ("session_id", "thread_id", "group_id", "section_id") if k in mcols]
+                if active:
+                    conn.execute(f"INSERT OR IGNORE INTO section_memberships ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
             sessions_imported += 1
 
         conn.commit()
@@ -275,6 +297,8 @@ def export_canonical_sqlite_to_graphs(
             title = sid
             ws: str | None = None
             proj_id: str | None = None
+            section_id: str | None = None
+            section_name: str | None = None
             prev_node_id: str | None = None
 
             for r in rows:
@@ -287,6 +311,10 @@ def export_canonical_sqlite_to_graphs(
                     ws = pl["cwd"].strip()
                 if isinstance(pl.get("project_id"), str) and pl["project_id"].strip():
                     proj_id = pl["project_id"].strip()
+                if isinstance(pl.get("section_id"), str) and pl["section_id"].strip():
+                    section_id = pl["section_id"].strip()
+                if isinstance(pl.get("section_name"), str) and pl["section_name"].strip():
+                    section_name = pl["section_name"].strip()
                 if ev["event_type"] != "message.appended":
                     continue
                 role = str(pl.get("role") or "user")
@@ -301,8 +329,9 @@ def export_canonical_sqlite_to_graphs(
                         role=role,
                         text=text,
                         timestamp=ev["recorded_at"],
-                        content=text,
+                        content={k: pl[k] for k in ("call_id", "tool_name", "name", "arguments_json", "arguments", "command", "cwd", "output", "exit_code", "is_error") if k in pl} or text,
                         raw_record=ev,
+                        event_type=str(pl.get("event_type") or "message"),
                     )
                 )
                 prev_node_id = nid
@@ -318,7 +347,7 @@ def export_canonical_sqlite_to_graphs(
                     nodes=tuple(nodes),
                     root_ids=roots,
                     active_node_id=active,
-                    metadata={"project_id": proj_id, "event_count": len(rows)},
+                    metadata={"project_id": proj_id, "section_id": section_id, "section_name": section_name, "event_count": len(rows)},
                     raw_source={"canonical_session_id": sid},
                 )
             )
