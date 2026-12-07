@@ -1265,8 +1265,22 @@ impl EventStore {
                     Ok(crate::runtime_guards::GuardedProjectOutcome::Deferred { .. }) => {
                         report.siblings_deferred += 1;
                     }
-                    Err(_) => {
+                    Err(err) => {
                         report.projection_errors += 1;
+                        eprintln!(
+                            "[nmsd] lagging sibling projection error {} ({}): {err}",
+                            sib.session_id, sib.harness_id
+                        );
+                        let _ = self.enqueue_deferred_projection(
+                            &sib.session_id,
+                            &sib.harness_id,
+                            &sib.native_session_id,
+                            Path::new(raw_loc),
+                            extra_home.as_deref(),
+                            &ws,
+                            &format!("projection_error_backoff: {err}"),
+                            now_ms,
+                        );
                     }
                 }
             }
@@ -1284,6 +1298,10 @@ impl EventStore {
                 report.siblings_projected += frep.flushed;
                 report.projection_errors += frep.failed;
             }
+        }
+
+        if report.siblings_projected > 0 || report.events_appended > 0 {
+            self.shrink_memory();
         }
 
         Ok(report)

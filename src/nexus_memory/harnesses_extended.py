@@ -835,6 +835,7 @@ def merge_t3code_threads_batch(
             if raw_provider in {"antigravity", "codex", "claudeAgent", "cursor", "opencode", "pi", "kiro"}:
                 provider_id = raw_provider
             messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+            rich_items = payload.get("turnItems") if isinstance(payload.get("turnItems"), list) else messages
 
             if sid in known_threads:
                 if on_collision == "refuse":
@@ -993,6 +994,8 @@ def merge_t3code_threads_batch(
             }
             if tags:
                 thread_payload["tags"] = tags
+            if payload.get("sectionId"):
+                thread_payload["sectionId"] = str(payload["sectionId"])
 
             conn.execute(
                 """
@@ -1023,11 +1026,26 @@ def merge_t3code_threads_batch(
             known_threads.add(sid)
 
             inserted_msgs = 0
-            for m in messages:
+            for m in rich_items:
                 if not isinstance(m, dict):
                     continue
-                role = "assistant" if str(m.get("role") or "").lower() == "assistant" else "user"
-                text = content_text(m.get("content", m.get("text", "")))
+                raw_type = str(m.get("type") or "")
+                if raw_type in {"reasoning", "thinking"}:
+                    role, item_type = "assistant", "reasoning"
+                    text = content_text(m.get("summary", m.get("content", m.get("text", ""))))
+                elif raw_type in {"command_execution", "commandExecution"} or str(m.get("role") or "") == "tool_call":
+                    role, item_type = "assistant", "command_execution"
+                    text = content_text(m.get("command", m.get("text", m.get("content", ""))))
+                elif raw_type in {"dynamic_tool", "dynamicToolCall", "mcpToolCall", "web_search"}:
+                    role, item_type = "assistant", "dynamic_tool"
+                    text = content_text(m.get("text", m.get("name", m.get("content", ""))))
+                elif raw_type in {"file_change", "fileChange", "file_search", "webSearch"}:
+                    role, item_type = "assistant", raw_type.replace("Change", "_change").replace("Search", "_search")
+                    text = content_text(m.get("text", m.get("content", "")))
+                else:
+                    role = "assistant" if str(m.get("role") or "").lower() == "assistant" else "user"
+                    item_type = "assistant_message" if role == "assistant" else "user_message"
+                    text = content_text(m.get("content", m.get("text", "")))
                 if not text.strip():
                     continue
                 ordinal = inserted_msgs + 1
@@ -1089,6 +1107,14 @@ def merge_t3code_threads_batch(
                         "text": text,
                         "attachments": [],
                     }
+                elif item_type == "reasoning":
+                    item_payload = {**common_item, "type": "reasoning", "summary": text, "text": text}
+                elif item_type == "command_execution":
+                    item_payload = {**common_item, "type": "command_execution", "command": m.get("command") or text, "cwd": m.get("cwd"), "exitCode": m.get("exit_code"), "output": m.get("output", "")}
+                elif item_type == "dynamic_tool":
+                    item_payload = {**common_item, "type": "dynamic_tool", "name": m.get("name") or "tool", "arguments": m.get("arguments", m.get("input", {})), "output": m.get("output", "")}
+                elif item_type in {"file_change", "file_search", "web_search"}:
+                    item_payload = {**common_item, "type": item_type, "text": text, **{k: v for k, v in m.items() if k not in {"type", "text"}}}
                 else:
                     item_type = "assistant_message"
                     item_payload = {
@@ -1252,6 +1278,18 @@ def parse_t3code_source(
                             pj = {}
                         md["_payload"] = pj
                         msg_by_tid.setdefault(str(md["thread_id"]), []).append(md)
+                item_by_tid: dict[str, list[dict[str, Any]]] = {}
+                if "orchestration_v2_projection_turn_items" in tables:
+                    for ir in conn.execute(
+                        "SELECT turn_item_id, thread_id, ordinal, type, updated_at, payload_json "
+                        "FROM orchestration_v2_projection_turn_items ORDER BY ordinal ASC, rowid ASC"
+                    ):
+                        item = dict(ir)
+                        try:
+                            item["_payload"] = json.loads(item.get("payload_json") or "{}")
+                        except json.JSONDecodeError:
+                            item["_payload"] = {}
+                        item_by_tid.setdefault(str(item["thread_id"]), []).append(item)
                 scheduled_ephemeral_tids: set[str] = set()
                 if "scheduled_tasks" in tables:
                     try:
@@ -1309,19 +1347,28 @@ def parse_t3code_source(
                     if is_ephemeral_scratch_path(str(ws_val or "")):
                         continue
                     raw_items = []
-                    for idx, m in enumerate(msg_by_tid.get(tid, [])):
-                        pj = m.get("_payload") or {}
-                        text = str(pj.get("text") or "")
-                        raw_items.append(
-                            {
-                                "node_id": str(m.get("message_id") or f"t3-{idx}"),
-                                "role": str(m.get("role") or pj.get("role") or "user"),
-                                "text": text,
-                                "timestamp": m.get("created_at") or pj.get("createdAt"),
-                                "content": text,
-                                "raw_record": pj or m,
-                            }
-                        )
+                    native_items = item_by_tid.get(tid) or []
+                    if native_items:
+                        for idx, m in enumerate(native_items):
+                            pj = m.get("_payload") or {}
+                            text = str(pj.get("text") or pj.get("summary") or pj.get("command") or pj.get("output") or "")
+                            typ = str(m.get("type") or pj.get("type") or "message")
+                            role = "user" if typ == "user_message" else ("assistant" if typ in {"assistant_message", "reasoning", "command_execution", "dynamic_tool", "file_change", "file_search", "web_search"} else typ)
+                            raw_items.append({"node_id": str(m.get("turn_item_id") or f"t3-{idx}"), "role": role, "text": text, "timestamp": m.get("updated_at") or pj.get("updatedAt"), "content": pj, "raw_record": pj, "event_type": typ})
+                    else:
+                        for idx, m in enumerate(msg_by_tid.get(tid, [])):
+                            pj = m.get("_payload") or {}
+                            text = str(pj.get("text") or "")
+                            raw_items.append(
+                                {
+                                    "node_id": str(m.get("message_id") or f"t3-{idx}"),
+                                    "role": str(m.get("role") or pj.get("role") or "user"),
+                                    "text": text,
+                                    "timestamp": m.get("created_at") or pj.get("createdAt"),
+                                    "content": text,
+                                    "raw_record": pj or m,
+                                }
+                            )
                     nodes, roots, active = _chain(raw_items)
                     tags = tp.get("tags") if isinstance(tp.get("tags"), list) else []
                     graphs.append(
@@ -1336,6 +1383,7 @@ def parse_t3code_source(
                             metadata={
                                 "project_id": td.get("project_id"),
                                 "project_name": proj.get("title"),
+                                "section_id": tp.get("sectionId") or tp.get("groupId"),
                                 "section_name": str(tags[0]) if tags else None,
                                 "parent_session_id": parent_tid,
                                 "root_session_id": lineage.get("rootThreadId") or tid,
@@ -1418,6 +1466,7 @@ def build_t3code_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
     nesting_depth = int(graph.metadata.get("nesting_depth") or (1 if parent_src_id else 0))
     subagent_role = graph.metadata.get("subagent_role")
     section_name = graph.metadata.get("section_name")
+    section_id = graph.metadata.get("section_id") or graph.metadata.get("group_id")
 
     mapped_parent_id = (
         _t3code_deterministic_uuid(graph.source_format, str(parent_src_id), 1)
@@ -1446,6 +1495,15 @@ def build_t3code_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
         if len(paths) > 1:
             title = f"{title} [branch {branch_index}]"
         msgs = [{"id": str(uuid.uuid4()), "role": t["role"], "content": "\n\n".join(t["texts"]), "createdAt": t["timestamp"] if isinstance(t["timestamp"], str) else now_iso} for t in turns]
+        rich_items: list[dict[str, Any]] = []
+        for node in path:
+            if not node.text.strip() and node.role not in {"tool_call", "tool_result", "tool"}:
+                continue
+            item_type = node.event_type if node.event_type != "message" else {"user": "user_message", "assistant": "assistant_message", "thinking": "reasoning", "tool_call": "command_execution", "tool_result": "dynamic_tool", "tool": "dynamic_tool"}.get(node.role or "", "assistant_message")
+            item: dict[str, Any] = {"id": str(uuid.uuid4()), "type": item_type, "role": node.role, "text": node.text, "createdAt": node.timestamp if isinstance(node.timestamp, str) else now_iso}
+            if isinstance(node.content, dict):
+                item.update({k: v for k, v in node.content.items() if k not in {"type", "role", "text"}})
+            rich_items.append(item)
         source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
         branch_parent = first_branch_sid if branch_index > 1 else mapped_parent_id
         branch_rel = "fork" if branch_index > 1 else ("subagent" if mapped_parent_id else None)
@@ -1460,6 +1518,7 @@ def build_t3code_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
             "projectId": graph.metadata.get("project_id"),
             "projectName": graph.metadata.get("project_name"),
             "sectionName": section_name,
+            "sectionId": section_id,
             "parentThreadId": branch_parent,
             "rootThreadId": mapped_root_id or first_branch_sid or sid,
             "relationshipToParent": branch_rel,
@@ -1470,6 +1529,7 @@ def build_t3code_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
             "createdAt": created_ts,
             "updatedAt": updated_ts,
             "messages": msgs,
+            "turnItems": rich_items,
         }
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "payload": payload})
     if len(paths) > 1:

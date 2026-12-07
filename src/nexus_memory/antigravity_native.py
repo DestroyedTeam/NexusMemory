@@ -136,6 +136,34 @@ def _pb_first_bytes(fields: list[tuple[int, str, Any]], target: int) -> bytes | 
     return None
 
 
+def _pb_all_bytes(fields: list[tuple[int, str, Any]], target: int) -> list[bytes]:
+    return [val for field, kind, val in fields if field == target and kind == "bytes"]
+
+
+def _pb_first_raw_str(fields: list[tuple[int, str, Any]], target: int) -> str | None:
+    """Return a string field without treating whitespace-only values as absent."""
+    for field, kind, val in fields:
+        if field == target and kind == "bytes":
+            try:
+                return val.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def _pb_first_varint(fields: list[tuple[int, str, Any]], target: int) -> int | None:
+    for field, kind, val in fields:
+        if field == target and kind == "varint":
+            return int(val)
+    return None
+
+
+def _pb_best_str(fields: list[tuple[int, str, Any]], *targets: int) -> str | None:
+    values = [_pb_first_raw_str(fields, target) for target in targets]
+    values = [value for value in values if value and value.strip()]
+    return max(values, key=len) if values else None
+
+
 def _pb_decode_timestamp_ms(blob: bytes) -> int | None:
     try:
         fields = decode_pb_fields(blob)
@@ -222,12 +250,20 @@ def encode_trajectory_metadata_blob(conv_id: str, folder_uri: str, project_id: s
     return bytes(out)
 
 
-def _encode_step_meta_pb(step_uuid: str, ts_ms: int, source_code: int) -> bytes:
-    return (
-        encode_field_bytes(1, encode_timestamp_ms(ts_ms))
-        + encode_field_varint(3, source_code)
-        + encode_field_str(12, step_uuid)
-    )
+def _encode_step_meta_pb(step_uuid: str, ts_ms: int, source_code: int, *, tool_name: str | None = None) -> bytes:
+    ts_pb = encode_timestamp_ms(ts_ms)
+    out = bytearray()
+    out += encode_field_bytes(1, ts_pb)
+    out += encode_field_varint(3, source_code)
+    out += encode_field_bytes(6, ts_pb)
+    out += encode_field_bytes(7, ts_pb)
+    out += encode_field_bytes(8, ts_pb)
+    out += encode_field_str(12, step_uuid)
+    out += encode_field_bytes(32, ts_pb)
+    if tool_name is not None:
+        low = tool_name.strip().lower()
+        out += encode_field_varint(38, 3 if (low.startswith("mcp_") or "mcp" in low) else 1)
+    return bytes(out)
 
 
 def encode_user_step_blobs(text: str, step_uuid: str, ts_ms: int) -> tuple[bytes, bytes]:
@@ -253,6 +289,114 @@ def encode_planner_step_blobs(text: str, step_uuid: str, ts_ms: int) -> tuple[by
         + encode_field_bytes(20, planner)
     )
     return meta, payload
+
+
+def encode_planner_step_blobs_rich(
+    text: str,
+    *,
+    thinking: str | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    message_id: str | None = None,
+    phase: str | int = "final_answer",
+    step_uuid: str,
+    ts_ms: int,
+) -> tuple[bytes, bytes]:
+    """Encode the Antigravity 2.x f20 planner response without losing rich fields."""
+    meta = _encode_step_meta_pb(step_uuid, ts_ms, 2)
+    planner = bytearray()
+    if text:
+        planner += encode_field_str(1, text) + encode_field_str(8, text)
+    if thinking:
+        planner += encode_field_str(3, thinking)
+    if message_id:
+        planner += encode_field_str(6, message_id)
+    for call in tool_calls or []:
+        tc = bytearray()
+        if call.get("call_id") or call.get("id"):
+            tc += encode_field_str(1, str(call.get("call_id") or call.get("id")))
+        if call.get("tool_name") or call.get("name"):
+            tc += encode_field_str(2, str(call.get("tool_name") or call.get("name")))
+        args = call.get("arguments_json", call.get("arguments", call.get("input", {})))
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        tc += encode_field_str(3, args)
+        planner += encode_field_bytes(7, bytes(tc))
+    if thinking:
+        planner += encode_field_bytes(11, encode_field_varint(1, 1))
+    phase_code = 1 if phase in {1, "1", "commentary"} else 2
+    planner += encode_field_varint(12, phase_code)
+    payload = encode_field_varint(1, 15) + encode_field_varint(4, 3) + encode_field_bytes(5, meta) + encode_field_bytes(20, bytes(planner))
+    return meta, payload
+
+
+def encode_generic_tool_step_blobs(
+    tool: dict[str, Any], *, step_uuid: str, ts_ms: int, fallback_folder_uri: str = ""
+) -> tuple[int, bytes, bytes]:
+    """Encode a native step_type=132 tool card, including terminal Any metadata."""
+    name = str(tool.get("tool_name") or tool.get("name") or "tool")
+    call_id = str(tool.get("call_id") or tool.get("id") or "")
+    args = tool.get("arguments_json", tool.get("arguments", tool.get("input", {})))
+    if not isinstance(args, str):
+        args = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    output = str(tool.get("output") or tool.get("text") or "")
+    command = str(tool.get("command") or _command_from_args(args) or "")
+    cwd = str(tool.get("cwd") or "")
+    exit_code = int(tool.get("exit_code") if tool.get("exit_code") is not None else (1 if tool.get("is_error") else 0))
+    status = 7 if bool(tool.get("is_error")) or exit_code != 0 else 3
+    meta = _encode_step_meta_pb(step_uuid, ts_ms, 2, tool_name=name)
+    tc = encode_field_str(1, call_id) + encode_field_str(2, name) + encode_field_str(3, args)
+    # metadata.f4 is the native ToolCall envelope.
+    meta += encode_field_bytes(4, tc)
+    verb, icon, category = _infer_tool_display(name)
+    verb = str(tool.get("verb") or verb)
+    icon = str(tool.get("icon") or icon)
+    category = str(tool.get("category") or category)
+    summary = str(tool.get("summary") or command or name)
+    f3 = encode_field_str(5, verb) + encode_field_str(6, icon) + encode_field_str(7, category)
+    f3 += encode_field_bytes(9, encode_field_str(1, summary[:240]))
+    shell = bool(command) or name.strip().lower() in {"run_command", "bash", "shell", "shell_command", "exec_command", "commandexecution", "command_execution", "execute_command", "terminal"}
+    if shell:
+        cwd_uri = encode_antigravity_file_uri(cwd) if cwd else fallback_folder_uri
+        terminal = encode_field_str(1, command or name)
+        if cwd_uri:
+            terminal += encode_field_str(2, cwd_uri)
+        terminal += encode_field_varint(3, max(0, exit_code))
+        if output:
+            terminal += encode_field_str(4, output)
+        f10 = encode_field_bytes(3, terminal)
+        rc_inner = encode_field_str(5, "zsh") + encode_field_str(6, command or name)
+        f2_any = encode_field_str(1, "type.googleapis.com/exa.cortex.core.tools.RunCommand") + encode_field_bytes(2, rc_inner)
+    else:
+        pretty = args
+        try:
+            pretty = json.dumps(json.loads(args), ensure_ascii=False, indent=2)
+        except (TypeError, json.JSONDecodeError):
+            pass
+        md = ""
+        if pretty.strip() and pretty.strip() != "{}":
+            md = "**Arguments**\n```json\n" + pretty + "\n```"
+        if output:
+            md += ("\n\n" if md else "") + "**Result**\n```\n" + output + "\n```"
+        if not md:
+            md = f"`{name}` completed"
+        f10 = encode_field_str(1, md)
+        f2_any = None
+    f3 += encode_field_bytes(10, f10)
+    f2 = (encode_field_str(1, output) if output else b"") + encode_field_bytes(3, f3)
+    if f2_any:
+        f2 += encode_field_bytes(6, f2_any)
+    f140 = b""
+    try:
+        arg_obj = json.loads(args)
+        if isinstance(arg_obj, dict):
+            for key, value in list(arg_obj.items())[:12]:
+                value_s = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                f140 += encode_field_bytes(1, encode_field_str(1, str(key)) + encode_field_str(2, str(value_s)[:4096]))
+    except (TypeError, json.JSONDecodeError):
+        pass
+    f140 += encode_field_bytes(2, f2)
+    payload = encode_field_varint(1, 132) + encode_field_varint(4, status) + encode_field_bytes(5, meta) + encode_field_bytes(140, f140)
+    return status, meta, payload
 
 
 def encode_raw_summary_blob(
@@ -291,19 +435,269 @@ def encode_raw_summary_blob(
 # ── Native Reader: `conversations/<uuid>.db` ─────────────────────────────────
 
 
-def read_antigravity_conv_db_turns(conv_db_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Decode `(turns, meta)` from an Antigravity 2.x `conversations/<uuid>.db` SQLite store."""
-    turns: list[dict[str, Any]] = []
+def _parse_markdown_tool_card(md: str) -> tuple[str | None, str]:
+    args: str | None = None
+    result = md
+    marker = "**Arguments**"
+    if marker in md:
+        after = md.split(marker, 1)[1]
+        start = after.find("```")
+        if start >= 0:
+            body = after[start + 3 :]
+            if body.startswith("json"):
+                body = body[4:]
+            body = body.lstrip("\r\n")
+            end = body.find("\n```")
+            args = body[:end].strip() if end >= 0 else body.strip().rstrip("`")
+    marker = "**Result**"
+    if marker in md:
+        after = md.split(marker, 1)[1]
+        start = after.find("```")
+        if start >= 0:
+            body = after[start + 3 :]
+            if body.startswith("text"):
+                body = body[4:]
+            body = body.lstrip("\r\n")
+            end = body.rfind("\n```")
+            result = body[:end] if end >= 0 else body.rstrip("`")
+    return args, result
+
+
+def _command_from_args(args_json: str) -> str | None:
+    try:
+        value = json.loads(args_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if isinstance(value, dict):
+        for key in ("CommandLine", "command", "cmd", "script"):
+            if isinstance(value.get(key), str) and value[key].strip():
+                return value[key]
+    return None
+
+
+def _infer_tool_display(tool_name: str) -> tuple[str, str, str]:
+    low = tool_name.strip().lower()
+    if low in {"run_command", "bash", "shell", "shell_command", "exec_command", "commandexecution", "command_execution", "execute_command", "terminal"}:
+        return "Ran", "terminal", "terminal"
+    if any(k in low for k in ("edit", "patch", "replace")):
+        return "Edited", "edit_document", "files"
+    if any(k in low for k in ("write", "create")):
+        return "Created", "edit", "edits"
+    if any(k in low for k in ("read", "view", "cat")):
+        return "Analyzed", "description", "files"
+    if any(k in low for k in ("search", "grep", "find", "glob")):
+        return "Searched", "travel_explore", "actions"
+    if "mcp" in low:
+        return "MCP", "extension", "actions"
+    return "Executed", "build", "actions"
+
+
+def _decode_antigravity_steps(conn: sqlite3.Connection, fallback_ms: int) -> list[dict[str, Any]]:
+    """Decode all rich Antigravity step records in their native chronological order.
+
+    Enforces the streaming watermark barrier: stops immediately at any in-flight/streaming
+    step (`status` in `{0, 1, 2, 8, 9, 11}`) so half-written Markdown fragments are never
+    migrated, accepts completed/compacted/error steps (`{3, 5, 7}`), and skips aborted steps
+    (`{4, 6, 12}`).
+    """
+    out: list[dict[str, Any]] = []
+    emitted_calls: set[str] = set()
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+    has_err_col = "error_details" in cols
+    select_sql = (
+        "SELECT idx, step_type, status, metadata, error_details, step_payload FROM steps ORDER BY idx ASC"
+        if has_err_col
+        else "SELECT idx, step_type, status, metadata, NULL, step_payload FROM steps ORDER BY idx ASC"
+    )
+    rows = conn.execute(select_sql)
+    for idx, step_type, row_status, mblob, err_blob, pblob in rows:
+        top = None
+        if isinstance(pblob, (bytes, bytearray)):
+            try:
+                top = decode_pb_fields(bytes(pblob))
+            except ValueError:
+                top = None
+        top_status = int(_pb_first_varint(top, 4) or 0) if top is not None else 0
+        row_st = int(row_status or 0)
+        eff_status = row_st if row_st > 0 else top_status
+        # Streaming barrier: halt immediately on in-flight non-terminal steps!
+        if eff_status in {0, 1, 2, 8, 9, 11} or top_status in {1, 2, 8, 9, 11}:
+            break
+        # Skip aborted/invalid NON-tool steps cleanly; for step_type=132 fall through so
+        # its paired ToolResult (is_error=True) is still emitted for the planner's ChatToolCall.
+        if eff_status in {4, 6, 12} and step_type != 132:
+            continue
+        if step_type not in {14, 15, 132} or top is None:
+            continue
+        raw_meta = bytes(mblob) if isinstance(mblob, (bytes, bytearray)) else _pb_first_bytes(top, 5)
+        ts_ms = fallback_ms
+        if raw_meta:
+            try:
+                mfields = decode_pb_fields(raw_meta)
+                ts_ms = _pb_decode_timestamp_ms(_pb_first_bytes(mfields, 1) or b"") or fallback_ms
+            except ValueError:
+                pass
+        ts_iso = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def add(role: str, text: str, *, event_type: str | None = None, **extra: Any) -> None:
+            if text is None or (not text.strip() and role not in {"tool_call", "tool_result"}):
+                return
+            rec: dict[str, Any] = {"idx": idx, "role": role, "text": text, "timestamp": ts_iso}
+            if event_type:
+                rec["event_type"] = event_type
+            rec.update(extra)
+            out.append(rec)
+
+        if step_type == 14:
+            ui_b = _pb_first_bytes(top, 19)
+            if not ui_b:
+                continue
+            try:
+                ui_f = decode_pb_fields(ui_b)
+            except ValueError:
+                continue
+            # f19.f2 is the complete prompt in current Antigravity. Older 2.x
+            # stores split it over repeated f19.f3.f1 messages.
+            text = _pb_first_raw_str(ui_f, 2)
+            if not text:
+                parts: list[str] = []
+                for part_b in _pb_all_bytes(ui_f, 3):
+                    try:
+                        part = _pb_first_raw_str(decode_pb_fields(part_b), 1)
+                    except ValueError:
+                        part = None
+                    if part:
+                        parts.append(part)
+                text = "".join(parts)
+            if text and text.strip():
+                add("user", text.strip(), event_type="message")
+        elif step_type == 15:
+            pr_b = _pb_first_bytes(top, 20)
+            if not pr_b:
+                continue
+            try:
+                pr = decode_pb_fields(pr_b)
+            except ValueError:
+                continue
+            thinking = _pb_first_raw_str(pr, 3)
+            if thinking and thinking.strip():
+                add("thinking", thinking.strip(), event_type="thinking", phase=None)
+            text = _pb_best_str(pr, 1, 8)
+            phase_code = _pb_first_varint(pr, 12)
+            phase = "commentary" if phase_code == 1 else "final_answer"
+            if text and text.strip():
+                add("assistant", text.rstrip(), event_type="message", phase=phase)
+            for tc_b in _pb_all_bytes(pr, 7):
+                try:
+                    tc = decode_pb_fields(tc_b)
+                except ValueError:
+                    continue
+                call_id = _pb_first_str(tc, 1) or f"ag-call-{idx}-{len(out)}"
+                tool_name = _pb_first_str(tc, 2) or "tool"
+                args = _pb_first_raw_str(tc, 3) or "{}"
+                emitted_calls.add(call_id)
+                add("tool_call", f"tool:{tool_name}", event_type="tool_use", content={"call_id": call_id, "name": tool_name, "arguments": args}, call_id=call_id, tool_name=tool_name, arguments_json=args, command=_command_from_args(args))
+        else:
+            call_id = tool_name = args_json = None
+            if raw_meta:
+                try:
+                    mf = decode_pb_fields(raw_meta)
+                    tc_b = _pb_first_bytes(mf, 4)
+                    if tc_b:
+                        tc = decode_pb_fields(tc_b)
+                        call_id, tool_name, args_json = _pb_first_str(tc, 1), _pb_first_str(tc, 2), _pb_first_raw_str(tc, 3)
+                except ValueError:
+                    pass
+            kv: dict[str, str] = {}
+            raw_output = verb = icon = category = summary = command = cwd = card_output = None
+            exit_code: int | None = None
+            f140_b = _pb_first_bytes(top, 140)
+            if f140_b:
+                try:
+                    f140 = decode_pb_fields(f140_b)
+                    for kv_b in _pb_all_bytes(f140, 1):
+                        try:
+                            kf = decode_pb_fields(kv_b)
+                            k, v = _pb_first_str(kf, 1), _pb_first_raw_str(kf, 2)
+                            if k and v is not None:
+                                kv[k] = v
+                        except ValueError:
+                            continue
+                    f2_b = _pb_first_bytes(f140, 2)
+                    if f2_b:
+                        f2 = decode_pb_fields(f2_b)
+                        raw_output = _pb_first_raw_str(f2, 1)
+                        f3_b = _pb_first_bytes(f2, 3)
+                        if f3_b:
+                            f3 = decode_pb_fields(f3_b)
+                            verb, icon, category = _pb_first_str(f3, 5), _pb_first_str(f3, 6), _pb_first_str(f3, 7)
+                            for f9_b in _pb_all_bytes(f3, 9):
+                                try:
+                                    f9 = decode_pb_fields(f9_b)
+                                    summary = summary or _pb_first_str(f9, 1)
+                                except ValueError:
+                                    pass
+                            f10_b = _pb_first_bytes(f3, 10)
+                            if f10_b:
+                                f10 = decode_pb_fields(f10_b)
+                                term_b = _pb_first_bytes(f10, 3)
+                                if term_b:
+                                    term = decode_pb_fields(term_b)
+                                    command, cwd, exit_code, card_output = _pb_first_raw_str(term, 1), _pb_first_raw_str(term, 2), _pb_first_varint(term, 3), _pb_first_raw_str(term, 4)
+                                    if cwd:
+                                        cwd = decode_antigravity_file_uri(cwd) or cwd
+                                else:
+                                    md = _pb_first_raw_str(f10, 1)
+                                    if md:
+                                        md_args, card_output = _parse_markdown_tool_card(md)
+                                        args_json = args_json or md_args
+                except ValueError:
+                    pass
+            tool_name = tool_name or "tool"
+            call_id = call_id or f"ag-tool-{idx}"
+            if not args_json:
+                args_json = json.dumps(kv, ensure_ascii=False) if kv else (json.dumps({"CommandLine": command, "cwd": cwd}, ensure_ascii=False) if command else json.dumps({"target": summary}, ensure_ascii=False) if summary else "{}")
+            command = command or _command_from_args(args_json)
+            err_fallback = None
+            raw_err_b = bytes(err_blob) if isinstance(err_blob, (bytes, bytearray)) else _pb_first_bytes(top, 31)
+            if raw_err_b:
+                try:
+                    ef = decode_pb_fields(raw_err_b)
+                    err_fallback = _pb_first_raw_str(ef, 2) or _pb_first_raw_str(ef, 1) or _pb_first_raw_str(ef, 3)
+                except ValueError:
+                    pass
+            status_err_label = {
+                4: "[Tool step invalid]",
+                6: "[Tool step canceled]",
+                12: "[Tool step interrupted]",
+            }.get(eff_status)
+            output = (
+                card_output
+                if card_output is not None and card_output != ""
+                else (raw_output or err_fallback or status_err_label or summary or "")
+            )
+            is_error = eff_status in {4, 6, 7, 12} or top_status == 7 or bool(exit_code and exit_code != 0)
+            if call_id not in emitted_calls:
+                emitted_calls.add(call_id)
+                add("tool_call", f"tool:{tool_name}", event_type="tool_use", content={"call_id": call_id, "name": tool_name, "arguments": args_json}, call_id=call_id, tool_name=tool_name, arguments_json=args_json, command=command, cwd=cwd, summary=summary, verb=verb, icon=icon, category=category)
+            add("tool_result", output, event_type="tool_result", content={"call_id": call_id, "tool_name": tool_name, "output": output, "exit_code": exit_code, "is_error": is_error}, call_id=call_id, tool_name=tool_name, command=command, cwd=cwd, exit_code=exit_code, is_error=is_error, summary=summary, verb=verb, icon=icon, category=category)
+    return out
+
+
+def read_antigravity_conv_db_steps(conv_db_path: Path, *, fallback_ms: int | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read rich step events from an Antigravity 2.x conversation database."""
+    steps: list[dict[str, Any]] = []
     meta: dict[str, Any] = {}
     if not conv_db_path.is_file():
-        return turns, meta
+        return steps, meta
+    fallback_ms = fallback_ms or int(datetime.now(UTC).timestamp() * 1000)
     conn = sqlite3.connect(f"file:{conv_db_path}?mode=ro", uri=True, timeout=2.0)
     try:
         has_steps = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'"
         ).fetchone()
         if not has_steps:
-            return turns, meta
+            return steps, meta
         # Decode trajectory_metadata_blob if present
         try:
             tmb = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
@@ -327,62 +721,16 @@ def read_antigravity_conv_db_turns(conv_db_path: Path) -> tuple[list[dict[str, A
         except (sqlite3.Error, ValueError):
             pass
 
-        for idx, step_type, mblob, pblob in conn.execute(
-            "SELECT idx, step_type, metadata, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC"
-        ):
-            if not isinstance(pblob, (bytes, bytearray)):
-                continue
-            try:
-                top = decode_pb_fields(bytes(pblob))
-            except ValueError:
-                continue
-            ts_ms = None
-            raw_meta = bytes(mblob) if isinstance(mblob, (bytes, bytearray)) else _pb_first_bytes(top, 5)
-            if raw_meta:
-                try:
-                    mfields = decode_pb_fields(raw_meta)
-                    ts_b = _pb_first_bytes(mfields, 1)
-                    if ts_b:
-                        ts_ms = _pb_decode_timestamp_ms(ts_b)
-                except ValueError:
-                    pass
-            ts_iso = (
-                datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                if ts_ms
-                else None
-            )
-            if step_type == 14:
-                ui_b = _pb_first_bytes(top, 19)
-                if not ui_b:
-                    continue
-                try:
-                    ui_f = decode_pb_fields(ui_b)
-                except ValueError:
-                    continue
-                txt = _pb_first_str(ui_f, 2)
-                if not txt:
-                    sub = _pb_first_bytes(ui_f, 3)
-                    if sub:
-                        try:
-                            txt = _pb_first_str(decode_pb_fields(sub), 1)
-                        except ValueError:
-                            txt = None
-                if txt and txt.strip():
-                    turns.append({"idx": idx, "role": "user", "text": txt.strip(), "timestamp": ts_iso})
-            elif step_type == 15:
-                pr_b = _pb_first_bytes(top, 20)
-                if not pr_b:
-                    continue
-                try:
-                    pr_f = decode_pb_fields(pr_b)
-                except ValueError:
-                    continue
-                txt = _pb_first_str(pr_f, 1) or _pb_first_str(pr_f, 8)
-                if txt and txt.strip():
-                    turns.append({"idx": idx, "role": "assistant", "text": txt.strip(), "timestamp": ts_iso})
+        steps = _decode_antigravity_steps(conn, fallback_ms)
     finally:
         conn.close()
-    return turns, meta
+    return steps, meta
+
+
+def read_antigravity_conv_db_turns(conv_db_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Compatibility reader returning only user/assistant turn events."""
+    steps, meta = read_antigravity_conv_db_steps(conv_db_path)
+    return [s for s in steps if s.get("role") in {"user", "assistant"}], meta
 
 
 # ── Native 5-Component Writer for Apply ──────────────────────────────────────
@@ -480,17 +828,30 @@ def write_antigravity_native_conversation(
     conv_id: str,
     title: str,
     workspace: str,
-    turns: list[tuple[str, str, str]],
+    turns: list[tuple[str, str, str] | dict[str, Any]],
     now_ms: int,
+    group_id: str = "",
 ) -> dict[str, Any]:
     """Write native Antigravity 2.x `conversations/<uuid>.db`, `annotations/<uuid>.pbtxt`,
     `config/projects/<project_uuid>.json`, and `conversation_summaries.db` (`raw_summary` + FTS5)."""
+    # Accept the historical tuple API as well as lossless MessageNode-like
+    # dictionaries.  The latter is what the transaction writer uses so rich
+    # intermediate events survive native projection.
+    rich_turns: list[dict[str, Any]] = []
+    for item in turns:
+        if isinstance(item, dict):
+            rich_turns.append(dict(item))
+        else:
+            role, text, ts = item
+            rich_turns.append({"role": role, "text": text, "timestamp": ts})
+    turns = rich_turns
+    group_id = str(group_id or "")
     try:
         effective_ws = str(Path(workspace).expanduser().resolve()) if workspace and workspace != "." else ""
     except OSError:
         effective_ws = workspace or ""
     folder_uri = encode_antigravity_file_uri(effective_ws) if effective_ws else ""
-    created_ms = iso_to_epoch_ms(turns[0][2], now_ms) if turns else now_ms
+    created_ms = iso_to_epoch_ms(str(turns[0].get("timestamp") or ""), now_ms) if turns else now_ms
     traj_id = deterministic_uuid_v4(f"ag-traj:{conv_id}")
 
     summaries_db = ag_root / "conversation_summaries.db"
@@ -545,49 +906,98 @@ def write_antigravity_native_conversation(
         )
         c.execute("INSERT OR REPLACE INTO trajectory_metadata_blob(id, data) VALUES ('main', ?)", (traj_meta_blob,))
         c.execute("DELETE FROM steps")
-        for idx, (role, text, ts_iso) in enumerate(turns):
+        for idx, item in enumerate(turns):
+            role = str(item.get("role") or "assistant")
+            text = str(item.get("text") or "")
+            ts_iso = str(item.get("timestamp") or "")
             step_ms = iso_to_epoch_ms(ts_iso, now_ms + idx)
             step_uuid = deterministic_uuid_v4(f"ag-step:{conv_id}:{idx}")
+            step_status = 3
             if role == "user":
                 stype = 14
                 meta_pb, payload_pb = encode_user_step_blobs(text, step_uuid, step_ms)
+            elif role == "thinking":
+                stype = 15
+                meta_pb, payload_pb = encode_planner_step_blobs_rich("", thinking=text, phase=item.get("phase", "commentary"), step_uuid=step_uuid, ts_ms=step_ms)
+            elif role in {"tool_call", "tool_result", "tool"}:
+                stype = 132
+                tool = dict(item)
+                content = item.get("content")
+                if isinstance(content, dict):
+                    tool = {**content, **tool}
+                if role == "tool_call":
+                    # Tool calls are represented natively by the planner's
+                    # repeated f20.f7; a standalone call still gets a rich
+                    # planner step so no call is lost.
+                    meta_pb, payload_pb = encode_planner_step_blobs_rich("", tool_calls=[tool], phase=item.get("phase", "commentary"), step_uuid=step_uuid, ts_ms=step_ms)
+                    stype = 15
+                else:
+                    step_status, meta_pb, payload_pb = encode_generic_tool_step_blobs(tool, step_uuid=step_uuid, ts_ms=step_ms, fallback_folder_uri=folder_uri)
             else:
                 stype = 15
-                meta_pb, payload_pb = encode_planner_step_blobs(text, step_uuid, step_ms)
+                meta_pb, payload_pb = encode_planner_step_blobs_rich(
+                    text,
+                    thinking=item.get("thinking"),
+                    tool_calls=item.get("tool_calls") if isinstance(item.get("tool_calls"), list) else None,
+                    message_id=item.get("message_id"),
+                    phase=item.get("phase", "final_answer"),
+                    step_uuid=step_uuid,
+                    ts_ms=step_ms,
+                )
             c.execute(
                 """INSERT INTO steps(
                     idx, step_type, status, has_subtrajectory,
                     metadata, error_details, permissions, task_details, render_info,
                     step_payload, step_format
-                ) VALUES (?, ?, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)""",
-                (idx, stype, meta_pb, payload_pb),
+                ) VALUES (?, ?, ?, 0, ?, NULL, NULL, NULL, NULL, ?, 0)""",
+                (idx, stype, step_status, meta_pb, payload_pb),
             )
         c.commit()
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         c.close()
 
-    # 3. `annotations/<uuid>.pbtxt`
+    # 3. `annotations/<uuid>.pbtxt` (read-modify-write to preserve starred/pinned/tags/project_id)
     ann_dir = ensure_private_dir(ag_root / "annotations")
-    escaped = title.replace("\\", "\\\\").replace('"', '\\"')
+    ann_path = ann_dir / f"{conv_id}.pbtxt"
+    escaped = title.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     secs = max(0, now_ms) // 1000
     nanos = (max(0, now_ms) % 1000) * 1_000_000
-    atomic_write_bytes(
-        ann_dir / f"{conv_id}.pbtxt",
-        f'title:"{escaped}"  last_user_view_time:{{seconds:{secs}  nanos:{nanos}}}'.encode("utf-8"),
-        mode=0o600,
-    )
+    ts_token = f"{{seconds:{secs}  nanos:{nanos}}}"
+    existing_raw = ann_path.read_text(encoding="utf-8", errors="replace") if ann_path.is_file() else ""
+    parts_pb: list[str] = [f'title:"{escaped}"', f"last_user_view_time:{ts_token}"]
+    if proj_id:
+        ep = proj_id.replace("\\", "\\\\").replace('"', '\\"')
+        parts_pb.append(f'project_id:"{ep}"')
+    if group_id:
+        eg = group_id.replace("\\", "\\\\").replace('"', '\\"')
+        parts_pb.append(f'conversation_group_id:"{eg}"')
+    for m_line in existing_raw.split("  "):
+        tok = m_line.strip()
+        if not tok or ":" not in tok:
+            continue
+        k = tok.split(":", 1)[0].strip()
+        if k in {"title", "last_user_view_time"}:
+            continue
+        if k == "project_id" and proj_id:
+            continue
+        if k == "conversation_group_id" and group_id:
+            continue
+        parts_pb.append(tok)
+    atomic_write_bytes(ann_path, "  ".join(parts_pb).encode("utf-8"), mode=0o600)
 
     # 4. `conversation_summaries.db` (if initialized by Antigravity)
     summary_updated = False
     if summaries_db.is_file():
         last_user_idx = -1
         last_user_ms = now_ms
-        for idx, (role, _, ts_iso) in enumerate(turns):
+        for idx, item in enumerate(turns):
+            role = str(item.get("role") or "")
+            ts_iso = str(item.get("timestamp") or "")
             if role == "user":
                 last_user_idx = idx
                 last_user_ms = iso_to_epoch_ms(ts_iso, now_ms)
-        preview = (turns[-1][1][:160]) if turns else ""
+        preview = (str(turns[-1].get("text") or "")[:160]) if turns else ""
         raw_summary = encode_raw_summary_blob(
             title=title,
             step_count=len(turns),
@@ -615,25 +1025,27 @@ def write_antigravity_native_conversation(
                             parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
                             not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
                             app_data_dir, raw_summary, group_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', ?, '', '', 0, '', '', 0, 0, ?, ?, ?, ?, '')
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', ?, '', '', 0, '', '', 0, 0, ?, ?, ?, ?, ?)
                         ON CONFLICT(conversation_id) DO UPDATE SET
                             title=excluded.title, preview=excluded.preview, step_count=excluded.step_count,
                             last_modified_time=excluded.last_modified_time, workspace_uris=excluded.workspace_uris,
                             status='CASCADE_RUN_STATUS_IDLE',
                             project_id=CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE conversation_summaries.project_id END,
+                            parent_conversation_id=CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE conversation_summaries.parent_conversation_id END,
                             last_user_input_time=excluded.last_user_input_time,
                             last_user_input_step_index=excluded.last_user_input_step_index,
-                            raw_summary=excluded.raw_summary""",
+                            raw_summary=excluded.raw_summary,
+                            group_id=CASE WHEN excluded.group_id != '' THEN excluded.group_id ELSE conversation_summaries.group_id END""",
                         (
                             conv_id, title, preview, len(turns), last_mod_sql, ws_uris_json,
-                            proj_id, last_user_sql, last_user_idx, ag_root.name or "antigravity", raw_summary,
+                            proj_id, last_user_sql, last_user_idx, ag_root.name or "antigravity", raw_summary, group_id,
                         ),
                     )
                 has_fts = rw.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
                 if has_fts:
                     rw.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (conv_id,))
-                    u_body = "\n".join(t for r, t, _ in turns if r == "user")
-                    a_body = "\n".join(t for r, t, _ in turns if r != "user")
+                    u_body = "\n".join(str(item.get("text") or "") for item in turns if item.get("role") == "user")
+                    a_body = "\n".join(str(item.get("text") or "") for item in turns if item.get("role") != "user")
                     rw.execute(
                         """INSERT INTO conversations_fts (
                             conversation_id, chunk_index, chunk_first_step, chunk_last_step,

@@ -18,7 +18,7 @@ use crate::time_util::{epoch_ms_to_rfc3339, now_rfc3339_utc, rfc3339_to_epoch_ms
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1465,6 +1465,97 @@ impl EventStore {
             .map(|b| b.projected_sequence)
             .unwrap_or(0);
 
+        // Enforce strict canonical 1:1 `(tool_call, call_id)` / `(tool_result, call_id)` identity
+        // invariant across incremental tick boundaries and multi-harness ingests:
+        // - Never emit a duplicate `tool_call` or `tool_result` for an already-committed `call_id`
+        // - Never commit an orphan `tool_result` without a preceding `tool_call` for its `call_id`
+        let has_tool_drafts = drafts.iter().any(|d| {
+            d.event_type == "message.appended"
+                && matches!(
+                    d.payload.get("role").and_then(Value::as_str),
+                    Some("tool_call" | "tool_result")
+                )
+        });
+        let drafts = if has_tool_drafts {
+            let mut existing_tc_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut existing_tr_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if prev_head_seq > 0 {
+                if let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT
+                        json_extract(event_json, '$.payload.role'),
+                        json_extract(event_json, '$.payload.call_id')
+                     FROM session_events
+                     WHERE session_id = ?1
+                       AND json_extract(event_json, '$.event_type') = 'message.appended'
+                       AND json_extract(event_json, '$.payload.role') IN ('tool_call', 'tool_result')
+                       AND COALESCE(json_extract(event_json, '$.payload.call_id'), '') != ''",
+                ) {
+                    if let Ok(rows) = stmt.query_map([session_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for (role, cid) in rows.flatten() {
+                            if role == "tool_call" {
+                                existing_tc_ids.insert(cid);
+                            } else if role == "tool_result" {
+                                existing_tr_ids.insert(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut filtered = Vec::with_capacity(drafts.len());
+            for d in drafts {
+                if d.event_type == "message.appended" {
+                    let role = d.payload.get("role").and_then(Value::as_str).unwrap_or("");
+                    let cid = d
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !cid.is_empty() && role == "tool_call" {
+                        if !existing_tc_ids.insert(cid.to_string()) {
+                            continue;
+                        }
+                    } else if !cid.is_empty() && role == "tool_result" {
+                        if !existing_tr_ids.insert(cid.to_string()) {
+                            continue;
+                        }
+                        if existing_tc_ids.insert(cid.to_string()) {
+                            let mut cp = BTreeMap::new();
+                            cp.insert("role".into(), Value::String("tool_call".into()));
+                            cp.insert("call_id".into(), Value::String(cid.to_string()));
+                            let tname = d
+                                .payload
+                                .get("tool_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            cp.insert("tool_name".into(), Value::String(tname.to_string()));
+                            cp.insert("arguments_json".into(), Value::String("{}".into()));
+                            cp.insert("text".into(), Value::String(format!("tool:{tname}")));
+                            if let Some(sh) = d.payload.get("source_harness") {
+                                cp.insert("source_harness".into(), sh.clone());
+                            }
+                            filtered.push(EventDraft {
+                                event_id: format!("pair-tc-{session_id}-{cid}"),
+                                session_id: d.session_id.clone(),
+                                actor_id: d.actor_id.clone(),
+                                fencing_token: d.fencing_token.clone(),
+                                event_type: "message.appended".into(),
+                                recorded_at: d.recorded_at.clone(),
+                                payload: cp,
+                            });
+                        }
+                    }
+                }
+                filtered.push(d);
+            }
+            filtered
+        } else {
+            drafts
+        };
+
         let mut appended = 0usize;
         if let Some(lid) = lease_id {
             let (actor_id, fencing_token): (String, String) = self
@@ -2320,30 +2411,312 @@ impl EventStore {
             )
             .optional()?;
 
-        let mut msg_stmt = ro.prepare(
-            "SELECT message_id, role, created_at, payload_json
-             FROM orchestration_v2_projection_messages
-             WHERE thread_id = ?1 AND streaming = 0
-             ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let msg_rows = msg_stmt.query_map([&tid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        let mut messages = Vec::new();
+        let has_turn_items: bool = ro
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_turn_items'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        #[derive(Clone)]
+        struct T3ParsedItem {
+            item_id: String,
+            role: String,
+            ts: String,
+            text: String,
+            tool_name: Option<String>,
+            call_id: Option<String>,
+            arguments_json: Option<String>,
+            command: Option<String>,
+            exit_code: Option<i64>,
+            is_error: bool,
+            summary: Option<String>,
+        }
+
+        let mut parsed_items: Vec<T3ParsedItem> = Vec::new();
         let mut digest_buf = Vec::new();
         digest_buf.extend_from_slice(title.as_bytes());
         digest_buf.push(b'\n');
-        for mr in msg_rows {
-            let (mid, role, cts, pjson) = mr?;
-            digest_buf.extend_from_slice(mid.as_bytes());
-            digest_buf.extend_from_slice(pjson.as_bytes());
-            digest_buf.push(b'\n');
-            messages.push((mid, role, cts, pjson));
+
+        let mut seen_t3_msg_ids: HashSet<String> = HashSet::new();
+        let mut used_turn_items = false;
+        if has_turn_items {
+            let mut ti_stmt = ro.prepare(
+                "SELECT turn_item_id, \"type\", status, updated_at, payload_json
+                 FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1
+                 ORDER BY ordinal ASC, rowid ASC",
+            )?;
+            let ti_rows = ti_stmt.query_map([&tid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for tr in ti_rows {
+                let (item_id, itype, status, uts, pjson) = tr?;
+                let pj: Value = serde_json::from_str(&pjson).unwrap_or(Value::Null);
+                if pj.get("streaming").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(mid) = pj.get("messageId").and_then(Value::as_str) {
+                    seen_t3_msg_ids.insert(mid.to_string());
+                }
+                digest_buf.extend_from_slice(item_id.as_bytes());
+                digest_buf.extend_from_slice(pjson.as_bytes());
+                digest_buf.push(b'\n');
+                used_turn_items = true;
+                let ts_str = pj
+                    .get("completedAt")
+                    .or_else(|| pj.get("startedAt"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or(uts);
+                let is_err = status == "failed" || status == "error";
+                match itype.as_str() {
+                    "user_message" => {
+                        let raw_text = pj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        let text = unwrap_tag_block(raw_text, "<user_request>", "</user_request>")
+                            .unwrap_or(raw_text)
+                            .trim()
+                            .to_string();
+                        if !text.is_empty() {
+                            parsed_items.push(T3ParsedItem {
+                                item_id,
+                                role: "user".into(),
+                                ts: ts_str,
+                                text,
+                                tool_name: None,
+                                call_id: None,
+                                arguments_json: None,
+                                command: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                            });
+                        }
+                    }
+                    "assistant_message" => {
+                        let text = pj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !text.is_empty() {
+                            parsed_items.push(T3ParsedItem {
+                                item_id,
+                                role: "assistant".into(),
+                                ts: ts_str,
+                                text,
+                                tool_name: None,
+                                call_id: None,
+                                arguments_json: None,
+                                command: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                            });
+                        }
+                    }
+                    "reasoning" => {
+                        let text = pj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !text.is_empty() {
+                            parsed_items.push(T3ParsedItem {
+                                item_id,
+                                role: "thinking".into(),
+                                ts: ts_str,
+                                text,
+                                tool_name: None,
+                                call_id: None,
+                                arguments_json: None,
+                                command: None,
+                                exit_code: None,
+                                is_error: false,
+                                summary: None,
+                            });
+                        }
+                    }
+                    "command_execution" => {
+                        let cmd = pj
+                            .get("input")
+                            .or_else(|| pj.get("command"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let out = pj
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let exit_c = pj.get("exitCode").and_then(Value::as_i64);
+                        let summ = pj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let args = json!({ "CommandLine": cmd }).to_string();
+                        let cid = format!("t3-cmd-{item_id}");
+                        parsed_items.push(T3ParsedItem {
+                            item_id: format!("{item_id}-tc"),
+                            role: "tool_call".into(),
+                            ts: ts_str.clone(),
+                            text: "tool:run_command".into(),
+                            tool_name: Some("run_command".into()),
+                            call_id: Some(cid.clone()),
+                            arguments_json: Some(args),
+                            command: Some(cmd.clone()),
+                            exit_code: None,
+                            is_error: false,
+                            summary: summ.clone(),
+                        });
+                        parsed_items.push(T3ParsedItem {
+                            item_id: format!("{item_id}-tr"),
+                            role: "tool_result".into(),
+                            ts: ts_str,
+                            text: out,
+                            tool_name: Some("run_command".into()),
+                            call_id: Some(cid),
+                            arguments_json: None,
+                            command: Some(cmd),
+                            exit_code: exit_c,
+                            is_error: is_err || exit_c.unwrap_or(0) != 0,
+                            summary: summ,
+                        });
+                    }
+                    "dynamic_tool" | "file_change" | "file_search" | "web_search" => {
+                        let tname = pj
+                            .get("toolName")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| itype.clone());
+                        let args = pj
+                            .get("input")
+                            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+                            .unwrap_or_else(|| {
+                                if let Some(f) = pj.get("fileName").and_then(Value::as_str) {
+                                    json!({ "path": f }).to_string()
+                                } else if let Some(pat) = pj.get("pattern").and_then(Value::as_str)
+                                {
+                                    json!({ "pattern": pat }).to_string()
+                                } else if let Some(pats) = pj.get("patterns") {
+                                    json!({ "patterns": pats }).to_string()
+                                } else {
+                                    "{}".into()
+                                }
+                            });
+                        let out = pj
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .or_else(|| pj.get("result").and_then(Value::as_str))
+                            .or_else(|| pj.get("title").and_then(Value::as_str))
+                            .unwrap_or("")
+                            .to_string();
+                        let summ = pj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .or_else(|| pj.get("fileName").and_then(Value::as_str))
+                            .map(ToString::to_string);
+                        let cid = format!("t3-tool-{item_id}");
+                        parsed_items.push(T3ParsedItem {
+                            item_id: format!("{item_id}-tc"),
+                            role: "tool_call".into(),
+                            ts: ts_str.clone(),
+                            text: format!("tool:{tname}"),
+                            tool_name: Some(tname.clone()),
+                            call_id: Some(cid.clone()),
+                            arguments_json: Some(args),
+                            command: None,
+                            exit_code: None,
+                            is_error: false,
+                            summary: summ.clone(),
+                        });
+                        parsed_items.push(T3ParsedItem {
+                            item_id: format!("{item_id}-tr"),
+                            role: "tool_result".into(),
+                            ts: ts_str,
+                            text: out,
+                            tool_name: Some(tname),
+                            call_id: Some(cid),
+                            arguments_json: None,
+                            command: None,
+                            exit_code: None,
+                            is_error: is_err,
+                            summary: summ,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        {
+            let mut msg_stmt = ro.prepare(
+                "SELECT message_id, role, created_at, payload_json
+                 FROM orchestration_v2_projection_messages
+                 WHERE thread_id = ?1 AND streaming = 0
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let msg_rows = msg_stmt.query_map([&tid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for mr in msg_rows {
+                let (mid, role, cts, pjson) = mr?;
+                if used_turn_items && seen_t3_msg_ids.contains(&mid) {
+                    continue;
+                }
+                digest_buf.extend_from_slice(mid.as_bytes());
+                digest_buf.extend_from_slice(pjson.as_bytes());
+                digest_buf.push(b'\n');
+                let pj: Value = serde_json::from_str(&pjson).unwrap_or(Value::Null);
+                let raw_text = pj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                let text = unwrap_tag_block(raw_text, "<user_request>", "</user_request>")
+                    .unwrap_or(raw_text)
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let norm_role = if role == "assistant" {
+                    "assistant".to_string()
+                } else {
+                    "user".to_string()
+                };
+                if used_turn_items
+                    && parsed_items
+                        .iter()
+                        .any(|it| it.role == norm_role && it.text == text)
+                {
+                    continue;
+                }
+                parsed_items.push(T3ParsedItem {
+                    item_id: mid,
+                    role: norm_role,
+                    ts: cts,
+                    text,
+                    tool_name: None,
+                    call_id: None,
+                    arguments_json: None,
+                    command: None,
+                    exit_code: None,
+                    is_error: false,
+                    summary: None,
+                });
+            }
         }
 
         let locator = format!("{}#thread={tid}", db_path.display());
@@ -2353,9 +2726,41 @@ impl EventStore {
             "t3code",
             &locator,
             &digest,
-            messages.len() as u64,
+            parsed_items.len() as u64,
         )? {
             return Ok(suppressed);
+        }
+        // Also check `orchestration_v2_projection_messages` echo digest when reading from
+        // `turn_items`, so immediately re-ingesting a thread projected by `project_to_t3code`
+        // preserves strict echo-loop immunity!
+        if used_turn_items {
+            if let Ok(mut mstmt) = ro.prepare(
+                "SELECT message_id, payload_json
+                 FROM orchestration_v2_projection_messages
+                 WHERE thread_id = ?1 AND streaming = 0
+                 ORDER BY created_at ASC, rowid ASC",
+            ) {
+                if let Ok(mrows) = mstmt.query_map([&tid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    let mut mbuf = Vec::new();
+                    mbuf.extend_from_slice(title.as_bytes());
+                    mbuf.push(b'\n');
+                    let mut mcnt = 0u64;
+                    for (mid, pjson) in mrows.flatten() {
+                        mbuf.extend_from_slice(mid.as_bytes());
+                        mbuf.extend_from_slice(pjson.as_bytes());
+                        mbuf.push(b'\n');
+                        mcnt += 1;
+                    }
+                    let mdigest = sha256_hex(&mbuf);
+                    if let Some(suppressed) =
+                        self.check_echo_guard(session_id, "t3code", &locator, &mdigest, mcnt)?
+                    {
+                        return Ok(suppressed);
+                    }
+                }
+            }
         }
 
         let tp_val: Value = serde_json::from_str(&thread_payload_raw).unwrap_or(Value::Null);
@@ -2423,30 +2828,11 @@ impl EventStore {
                 .map(|t| (t.role, t.text.trim().to_string()))
                 .collect();
 
-        let mut parsed_msgs: Vec<(String, String, String, String)> = Vec::new();
-        for (mid, role, cts, pjson) in messages {
-            let pj: Value = serde_json::from_str(&pjson).unwrap_or(Value::Null);
-            let raw_text = pj.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            let text = unwrap_tag_block(raw_text, "<user_request>", "</user_request>")
-                .unwrap_or(raw_text)
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                continue;
-            }
-            let norm_role = if role == "assistant" {
-                "assistant".to_string()
-            } else {
-                "user".to_string()
-            };
-            parsed_msgs.push((mid, norm_role, cts, text));
-        }
-
-        let total_msgs = parsed_msgs.len();
+        let total_msgs = parsed_items.len();
         let match_prefix = |pairs: &[(String, String)]| -> usize {
             let mut k = 0usize;
-            while k < pairs.len() && k < parsed_msgs.len() {
-                if pairs[k].0 == parsed_msgs[k].1 && pairs[k].1 == parsed_msgs[k].3 {
+            while k < pairs.len() && k < parsed_items.len() {
+                if pairs[k].0 == parsed_items[k].role && pairs[k].1 == parsed_items[k].text {
                     k += 1;
                 } else {
                     break;
@@ -2475,19 +2861,43 @@ impl EventStore {
             });
         }
 
-        for (mid, norm_role, cts, text) in parsed_msgs.into_iter().skip(matched_prefix) {
+        for item in parsed_items.into_iter().skip(matched_prefix) {
             let mut p = BTreeMap::new();
-            p.insert("role".into(), Value::String(norm_role));
-            p.insert("text".into(), Value::String(text));
+            p.insert("role".into(), Value::String(item.role));
+            p.insert("text".into(), Value::String(item.text));
             p.insert("source_harness".into(), Value::String("t3code".into()));
-            p.insert("source_record_id".into(), Value::String(mid.clone()));
+            p.insert(
+                "source_record_id".into(),
+                Value::String(item.item_id.clone()),
+            );
+            if let Some(tn) = item.tool_name {
+                p.insert("tool_name".into(), Value::String(tn));
+            }
+            if let Some(cid) = item.call_id {
+                p.insert("call_id".into(), Value::String(cid));
+            }
+            if let Some(args) = item.arguments_json {
+                p.insert("arguments_json".into(), Value::String(args));
+            }
+            if let Some(cmd) = item.command {
+                p.insert("command".into(), Value::String(cmd));
+            }
+            if let Some(ec) = item.exit_code {
+                p.insert("exit_code".into(), Value::Number(ec.into()));
+            }
+            if item.is_error {
+                p.insert("is_error".into(), Value::Bool(true));
+            }
+            if let Some(s) = item.summary {
+                p.insert("summary".into(), Value::String(s));
+            }
             drafts.push(EventDraft {
-                event_id: format!("t3-{session_id}-{mid}"),
+                event_id: format!("t3-{session_id}-{}", item.item_id),
                 session_id: session_id.into(),
                 actor_id: "ingest:t3code".into(),
                 fencing_token: "1".into(),
                 event_type: "message.appended".into(),
-                recorded_at: normalize_rfc3339_or_now(Some(&cts), now_ms),
+                recorded_at: normalize_rfc3339_or_now(Some(&item.ts), now_ms),
                 payload: p,
             });
         }
@@ -2556,7 +2966,7 @@ impl EventStore {
         } else {
             (binding.ingest_byte_offset as i64) - 1
         };
-        let (raw_turns, max_idx) = crate::antigravity_native::read_antigravity_conv_db_turns(
+        let (raw_steps, max_idx) = crate::antigravity_native::read_antigravity_conv_db_steps(
             conv_db_path,
             after_idx,
             now_ms,
@@ -2570,12 +2980,12 @@ impl EventStore {
         };
 
         let existing_head_seq = self.session_head_sequence(session_id)?;
-        // Deduplicate already-synced prefix turns whenever upgrading from `transcript.jsonl` OR
+        // Deduplicate already-synced prefix steps whenever upgrading from `transcript.jsonl` OR
         // performing an initial (`ingest_byte_offset == 0`) ingest on a session that already has
         // canonical events from a sibling harness (e.g. `antigravity` <-> `antigravity-acp`).
         let needs_prefix_dedup =
             upgrading_from_transcript || (binding.ingest_byte_offset == 0 && existing_head_seq > 0);
-        let turns = if needs_prefix_dedup {
+        let steps = if needs_prefix_dedup {
             let existing_events = self.list_session(session_id)?;
             let existing_turns: Vec<(String, String)> = existing_events
                 .iter()
@@ -2597,29 +3007,86 @@ impl EventStore {
                     Some((role.to_string(), txt.to_string()))
                 })
                 .collect();
-            let mut matched = 0usize;
-            if !existing_turns.is_empty() {
+            let existing_has_rich = existing_events.iter().any(|e| {
+                e.event_type == "message.appended"
+                    && matches!(
+                        e.payload.get("role").and_then(Value::as_str),
+                        Some("tool_call" | "tool_result" | "thinking")
+                    )
+            });
+            if existing_turns.is_empty() {
+                raw_steps
+            } else if existing_has_rich {
                 let mut ex_pos = 0usize;
-                for t in &raw_turns {
-                    let nt = t.text.trim();
-                    if let Some(rel) = existing_turns[ex_pos..]
-                        .iter()
-                        .position(|(r, et)| r == &t.role && et == nt)
-                    {
-                        ex_pos += rel + 1;
-                        matched += 1;
-                    } else {
-                        break;
+                let mut cutoff_step_idx: Option<i64> = None;
+                for s in &raw_steps {
+                    let role_opt = match s.kind {
+                        crate::antigravity_native::AntigravityDecodedStepKind::UserInput => {
+                            Some("user")
+                        }
+                        crate::antigravity_native::AntigravityDecodedStepKind::Assistant => {
+                            Some("assistant")
+                        }
+                        _ => None,
+                    };
+                    if let Some(r_str) = role_opt {
+                        let nt = s.text.trim();
+                        if let Some(rel) = existing_turns[ex_pos..]
+                            .iter()
+                            .position(|(r, et)| r == r_str && et == nt)
+                        {
+                            ex_pos += rel + 1;
+                            cutoff_step_idx = Some(s.step_idx);
+                        } else {
+                            break;
+                        }
                     }
                 }
+                if let Some(cut) = cutoff_step_idx {
+                    raw_steps.into_iter().filter(|s| s.step_idx > cut).collect()
+                } else {
+                    raw_steps
+                }
+            } else {
+                // Canonical session previously only had bare user/assistant turns: skip only the
+                // already-present user/assistant prefix turns while retaining rich tool/thinking steps!
+                let mut ex_pos = 0usize;
+                let mut skip_indices: std::collections::HashSet<(i64, usize)> =
+                    std::collections::HashSet::new();
+                for s in &raw_steps {
+                    let role_opt = match s.kind {
+                        crate::antigravity_native::AntigravityDecodedStepKind::UserInput => {
+                            Some("user")
+                        }
+                        crate::antigravity_native::AntigravityDecodedStepKind::Assistant => {
+                            Some("assistant")
+                        }
+                        _ => None,
+                    };
+                    if let Some(r_str) = role_opt {
+                        let nt = s.text.trim();
+                        if let Some(rel) = existing_turns[ex_pos..]
+                            .iter()
+                            .position(|(r, et)| r == r_str && et == nt)
+                        {
+                            ex_pos += rel + 1;
+                            skip_indices.insert((s.step_idx, s.sub_idx));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                raw_steps
+                    .into_iter()
+                    .filter(|s| !skip_indices.contains(&(s.step_idx, s.sub_idx)))
+                    .collect()
             }
-            raw_turns.into_iter().skip(matched).collect()
         } else {
-            raw_turns
+            raw_steps
         };
 
         let mut drafts = Vec::new();
-        if turns.is_empty() {
+        if steps.is_empty() {
             if (upgrading_from_transcript || new_cursor > binding.ingest_byte_offset)
                 && new_cursor > 0
             {
@@ -2670,19 +3137,74 @@ impl EventStore {
                 });
             }
         }
-        for t in turns {
+        for s in steps {
+            use crate::antigravity_native::AntigravityDecodedStepKind as K;
             let mut p = BTreeMap::new();
-            p.insert("role".into(), Value::String(t.role.clone()));
-            p.insert("text".into(), Value::String(t.text));
             p.insert("source_harness".into(), Value::String(harness_id.into()));
-            let tag = if t.role == "user" { "u" } else { "a" };
+            let (role_str, eid) = match s.kind {
+                K::UserInput => ("user", format!("{id_prefix}-{session_id}-u-{}", s.step_idx)),
+                K::Thinking => (
+                    "thinking",
+                    format!("{id_prefix}-{session_id}-th-{}-{}", s.step_idx, s.sub_idx),
+                ),
+                K::Assistant => (
+                    "assistant",
+                    format!("{id_prefix}-{session_id}-a-{}", s.step_idx),
+                ),
+                K::ToolCall => (
+                    "tool_call",
+                    format!("{id_prefix}-{session_id}-tc-{}-{}", s.step_idx, s.sub_idx),
+                ),
+                K::ToolResult => (
+                    "tool_result",
+                    format!("{id_prefix}-{session_id}-tr-{}-{}", s.step_idx, s.sub_idx),
+                ),
+            };
+            p.insert("role".into(), Value::String(role_str.into()));
+            p.insert("text".into(), Value::String(s.text));
+            if let Some(ph) = s.phase {
+                p.insert("phase".into(), Value::String(ph));
+            }
+            if let Some(cid) = s.call_id {
+                p.insert("call_id".into(), Value::String(cid));
+            }
+            if let Some(tn) = s.tool_name {
+                p.insert("tool_name".into(), Value::String(tn));
+            }
+            if let Some(args) = s.arguments_json {
+                p.insert("arguments_json".into(), Value::String(args));
+            }
+            if let Some(cmd) = s.command {
+                p.insert("command".into(), Value::String(cmd));
+            }
+            if let Some(cw) = s.cwd {
+                p.insert("cwd".into(), Value::String(cw));
+            }
+            if let Some(ec) = s.exit_code {
+                p.insert("exit_code".into(), Value::Number(ec.into()));
+            }
+            if s.is_error {
+                p.insert("is_error".into(), Value::Bool(true));
+            }
+            if let Some(sm) = s.summary {
+                p.insert("summary".into(), Value::String(sm));
+            }
+            if let Some(vb) = s.verb {
+                p.insert("verb".into(), Value::String(vb));
+            }
+            if let Some(ic) = s.icon {
+                p.insert("icon".into(), Value::String(ic));
+            }
+            if let Some(ct) = s.category {
+                p.insert("category".into(), Value::String(ct));
+            }
             drafts.push(EventDraft {
-                event_id: format!("{id_prefix}-{session_id}-{tag}-{}", t.step_idx),
+                event_id: eid,
                 session_id: session_id.into(),
                 actor_id: format!("ingest:{harness_id}"),
                 fencing_token: "1".into(),
                 event_type: "message.appended".into(),
-                recorded_at: epoch_ms_to_rfc3339(t.timestamp_ms)
+                recorded_at: epoch_ms_to_rfc3339(s.timestamp_ms)
                     .unwrap_or_else(|_| now_rfc3339_utc()),
                 payload: p,
             });
@@ -2949,8 +3471,7 @@ impl EventStore {
         cwd: &str,
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
-        let events = self.list_session(session_id)?;
-        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
+        let head_seq = self.session_head_sequence(session_id)?;
         let meta = self.session_metadata(session_id)?;
         let sections = self.list_session_sections(session_id)?;
         let title = self
@@ -2963,18 +3484,19 @@ impl EventStore {
             .filter(|s| !s.trim().is_empty() && s != ".")
             .unwrap_or_else(|| cwd.to_string());
         let ws = {
-            let c = canonicalize_workspace_cwd(&raw_ws);
-            if c.is_empty() {
-                raw_ws
+            let main_root = crate::adapters::resolve_git_worktree_main_root(&raw_ws);
+            if !main_root.is_empty() {
+                main_root
             } else {
-                c
+                let c = canonicalize_workspace_cwd(&raw_ws);
+                if c.is_empty() {
+                    raw_ws
+                } else {
+                    c
+                }
             }
         };
         let now_iso = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
-        let created_ms = events
-            .first()
-            .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
-            .unwrap_or(now_ms);
 
         // Determine Antigravity root whether `target_path` points to `brain/<id>` or `conversations/<id>.db`
         let (ag_root_opt, conv_dir, transcript_path) =
@@ -3030,6 +3552,73 @@ impl EventStore {
             }
         }
 
+        // Fast O(delta) incremental append cursor for Antigravity `.db` + `transcript.jsonl`:
+        // loads ONLY events after `inc.last_seq` (4 KB instead of 21 MB!) and appends only new
+        // protobuf step rows instead of rewriting thousands of steps on every watch tick!
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct AntigravityIncCursor {
+            last_seq: u64,
+            last_step_idx: i64,
+            last_user_idx: i64,
+            last_user_ms: i64,
+            transcript_len: u64,
+            traj_id: String,
+            title: String,
+            folder_uri: String,
+            project_id: String,
+            created_ms: i64,
+        }
+        let inc_key_opt = ag_root_opt.as_ref().map(|r| {
+            format!(
+                "inc:ag:{}",
+                r.join("conversations")
+                    .join(format!("{native_conv_id}.db"))
+                    .display()
+            )
+        });
+        let inc_fast: Option<(AntigravityIncCursor, Vec<crate::SessionEvent>)> = inc_key_opt
+            .as_deref()
+            .and_then(|k| self.get_coordinator_meta_text(k).ok().flatten())
+            .and_then(|raw| serde_json::from_str::<AntigravityIncCursor>(&raw).ok())
+            .filter(|inc| {
+                if inc.last_seq == 0 || inc.last_seq >= head_seq || inc.last_step_idx < 0 {
+                    return false;
+                }
+                let Some(ref ag_root) = ag_root_opt else {
+                    return false;
+                };
+                let cdb = ag_root
+                    .join("conversations")
+                    .join(format!("{native_conv_id}.db"));
+                if !cdb.is_file() || !transcript_path.is_file() {
+                    return false;
+                }
+                let tlen_ok = fs::metadata(&transcript_path)
+                    .map(|m| m.len() == inc.transcript_len)
+                    .unwrap_or(false);
+                if !tlen_ok {
+                    return false;
+                }
+                Connection::open_with_flags(
+                    &cdb,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .ok()
+                .and_then(|ro| {
+                    let _ = ro.busy_timeout(std::time::Duration::from_millis(400));
+                    ro.query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
+                })
+                .map(|m| m == inc.last_step_idx)
+                .unwrap_or(false)
+            })
+            .and_then(|inc| {
+                let delta = self.list_session_since(session_id, inc.last_seq).ok()?;
+                Some((inc, delta))
+            });
+
         // Non-destructive in-place continuation watermark: if `conversations/<uuid>.db` ALREADY
         // existed with native steps before Nexus ever projected to it, record its immutable
         // `base_max_idx` once in `coordinator_meta` and ALWAYS preserve steps `0..=base_max_idx`
@@ -3045,117 +3634,531 @@ impl EventStore {
             created_ms: i64,
             transcript_base_len: u64,
         }
-        let preserve_base: Option<AntigravityPreserveBase> = if let Some(ref ag_root) = ag_root_opt
-        {
-            let conv_db_path = ag_root
-                .join("conversations")
-                .join(format!("{native_conv_id}.db"));
-            let preserve_key = format!("preserve:ag:{}", conv_db_path.display());
-            match self.get_coordinator_meta_text(&preserve_key)? {
-                Some(raw) if raw == "none" => None,
-                Some(raw) => serde_json::from_str::<AntigravityPreserveBase>(&raw).ok(),
-                None => {
-                    let mut detected: Option<AntigravityPreserveBase> = None;
-                    if conv_db_path.is_file() {
-                        if let Ok(ro) = Connection::open_with_flags(
-                            &conv_db_path,
-                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                        ) {
-                            let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
-                            let max_idx: i64 = ro
-                                .query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |r| {
-                                    r.get(0)
-                                })
-                                .unwrap_or(-1);
-                            if max_idx >= 0 {
-                                let orig_traj_id: String = ro
+        let (preserve_base, render_events, created_ms, inc_cursor_opt): (
+            Option<AntigravityPreserveBase>,
+            Vec<crate::SessionEvent>,
+            i64,
+            Option<AntigravityIncCursor>,
+        ) = if let Some((inc, delta)) = inc_fast {
+            let cms = inc.created_ms;
+            let pb = AntigravityPreserveBase {
+                base_max_idx: inc.last_step_idx,
+                base_canonical_seq: inc.last_seq,
+                traj_id: inc.traj_id.clone(),
+                title: inc.title.clone(),
+                folder_uri: inc.folder_uri.clone(),
+                project_id: inc.project_id.clone(),
+                created_ms: inc.created_ms,
+                transcript_base_len: inc.transcript_len,
+            };
+            (Some(pb), delta, cms, Some(inc))
+        } else {
+            let events = self.list_session_unchecked_fast(session_id)?;
+            let cms = events
+                .first()
+                .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
+                .unwrap_or(now_ms);
+            let pb: Option<AntigravityPreserveBase> = if let Some(ref ag_root) = ag_root_opt {
+                let conv_db_path = ag_root
+                    .join("conversations")
+                    .join(format!("{native_conv_id}.db"));
+                let preserve_key = format!("preserve:ag:{}", conv_db_path.display());
+                match self.get_coordinator_meta_text(&preserve_key)? {
+                    Some(raw) if raw == "none" => None,
+                    Some(raw) => serde_json::from_str::<AntigravityPreserveBase>(&raw).ok(),
+                    None => {
+                        let mut detected: Option<AntigravityPreserveBase> = None;
+                        if conv_db_path.is_file() {
+                            if let Ok(ro) = Connection::open_with_flags(
+                                &conv_db_path,
+                                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            ) {
+                                let _ = ro.busy_timeout(std::time::Duration::from_millis(500));
+                                let max_idx: i64 = ro
                                     .query_row(
-                                        "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+                                        "SELECT COALESCE(MAX(idx), -1) FROM steps",
                                         [],
                                         |r| r.get(0),
                                     )
-                                    .optional()
-                                    .ok()
-                                    .flatten()
-                                    .filter(|s: &String| !s.trim().is_empty())
-                                    .unwrap_or_else(|| {
-                                        crate::adapters::deterministic_uuid_v4(&format!(
-                                            "ag-traj:{native_conv_id}"
-                                        ))
-                                    });
-                                let (orig_title, orig_uri, orig_pid) = ag_summaries_db
-                                    .as_ref()
-                                    .and_then(|sdb| {
-                                        Connection::open_with_flags(
-                                            sdb,
-                                            OpenFlags::SQLITE_OPEN_READ_ONLY
-                                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                                        )
-                                        .ok()
-                                    })
-                                    .and_then(|sro| {
-                                        let _ = sro
-                                            .busy_timeout(std::time::Duration::from_millis(500));
-                                        sro.query_row::<(String, String, String), _, _>(
-                                            "SELECT COALESCE(title, ''), COALESCE(workspace_uris, ''), COALESCE(project_id, '')
-                                             FROM conversation_summaries WHERE conversation_id = ?1",
-                                            [native_conv_id],
-                                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                    .unwrap_or(-1);
+                                if max_idx >= 0 {
+                                    let orig_traj_id: String = ro
+                                        .query_row(
+                                            "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+                                            [],
+                                            |r| r.get(0),
                                         )
                                         .optional()
                                         .ok()
                                         .flatten()
-                                    })
-                                    .map(|(ot, ouris, opid)| {
-                                        let first_uri = serde_json::from_str::<Vec<String>>(&ouris)
+                                        .filter(|s: &String| !s.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            crate::adapters::deterministic_uuid_v4(&format!(
+                                                "ag-traj:{native_conv_id}"
+                                            ))
+                                        });
+                                    let (orig_title, orig_uri, orig_pid) = ag_summaries_db
+                                        .as_ref()
+                                        .and_then(|sdb| {
+                                            Connection::open_with_flags(
+                                                sdb,
+                                                OpenFlags::SQLITE_OPEN_READ_ONLY
+                                                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                                            )
                                             .ok()
-                                            .and_then(|v| v.into_iter().next())
-                                            .unwrap_or_default();
-                                        (ot, first_uri, opid)
-                                    })
-                                    .unwrap_or_default();
-                                let t_base_len =
-                                    fs::metadata(&transcript_path).map(|m| m.len()).unwrap_or(0);
-                                let base_seq = self
-                                    .get_binding(session_id, "antigravity")?
-                                    .map(|b| b.projected_sequence)
-                                    .unwrap_or(0);
-                                detected = Some(AntigravityPreserveBase {
-                                    base_max_idx: max_idx,
-                                    base_canonical_seq: base_seq,
-                                    traj_id: orig_traj_id,
-                                    title: orig_title,
-                                    folder_uri: orig_uri,
-                                    project_id: orig_pid,
-                                    created_ms,
-                                    transcript_base_len: t_base_len,
-                                });
+                                        })
+                                        .and_then(|sro| {
+                                            let _ = sro
+                                                .busy_timeout(std::time::Duration::from_millis(500));
+                                            sro.query_row::<(String, String, String), _, _>(
+                                                "SELECT COALESCE(title, ''), COALESCE(workspace_uris, ''), COALESCE(project_id, '')
+                                                 FROM conversation_summaries WHERE conversation_id = ?1",
+                                                [native_conv_id],
+                                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                            )
+                                            .optional()
+                                            .ok()
+                                            .flatten()
+                                        })
+                                        .map(|(ot, ouris, opid)| {
+                                            let first_uri =
+                                                serde_json::from_str::<Vec<String>>(&ouris)
+                                                    .ok()
+                                                    .and_then(|v| v.into_iter().next())
+                                                    .unwrap_or_default();
+                                            (ot, first_uri, opid)
+                                        })
+                                        .unwrap_or_default();
+                                    let t_base_len = fs::metadata(&transcript_path)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let base_seq = self
+                                        .get_binding(session_id, "antigravity")?
+                                        .map(|b| b.projected_sequence)
+                                        .unwrap_or(0);
+                                    detected = Some(AntigravityPreserveBase {
+                                        base_max_idx: max_idx,
+                                        base_canonical_seq: base_seq,
+                                        traj_id: orig_traj_id,
+                                        title: orig_title,
+                                        folder_uri: orig_uri,
+                                        project_id: orig_pid,
+                                        created_ms: cms,
+                                        transcript_base_len: t_base_len,
+                                    });
+                                }
                             }
                         }
-                    }
-                    if let Some(ref b) = detected {
-                        if let Ok(encoded) = serde_json::to_string(b) {
-                            let _ = self.set_coordinator_meta_text(&preserve_key, &encoded);
+                        if let Some(ref b) = detected {
+                            if let Ok(encoded) = serde_json::to_string(b) {
+                                let _ = self.set_coordinator_meta_text(&preserve_key, &encoded);
+                            }
+                        } else {
+                            let _ = self.set_coordinator_meta_text(&preserve_key, "none");
                         }
-                    } else {
-                        let _ = self.set_coordinator_meta_text(&preserve_key, "none");
+                        detected
                     }
-                    detected
                 }
-            }
-        } else {
-            None
+            } else {
+                None
+            };
+            let re: Vec<crate::SessionEvent> = if let Some(ref base) = pb {
+                events
+                    .into_iter()
+                    .filter(|e| e.sequence > base.base_canonical_seq)
+                    .collect()
+            } else {
+                events
+            };
+            (pb, re, cms, None)
         };
 
-        let render_events: Vec<crate::SessionEvent> = if let Some(ref base) = preserve_base {
-            events
-                .iter()
-                .filter(|e| e.sequence > base.base_canonical_seq)
-                .cloned()
-                .collect()
-        } else {
-            events
+        // Build full-fidelity chronological Antigravity 2.x steps (USER_INPUT 14,
+        // PLANNER_RESPONSE 15 with thinking + commentary/final text + toolCalls, and
+        // GENERIC_TOOL 132 with command execution / arguments / exit codes / outputs!).
+        use crate::antigravity_native::{
+            AntigravityToolCallSpec, AntigravityWriteGenericTool, AntigravityWriteStep,
         };
+        let mut results_by_cid: HashMap<String, Vec<&crate::SessionEvent>> = HashMap::new();
+        for ev in &render_events {
+            if ev.event_type == "message.appended"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("tool_result")
+            {
+                if let Some(cid) = ev.payload.get("call_id").and_then(Value::as_str) {
+                    if !cid.is_empty() {
+                        results_by_cid.entry(cid.to_string()).or_default().push(ev);
+                    }
+                }
+            }
+        }
+        let mut consumed_result_seqs: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        let mut write_steps: Vec<AntigravityWriteStep> = Vec::new();
+        let mut pending_thinking: Vec<String> = Vec::new();
+        let mut pending_text: Vec<String> = Vec::new();
+        let mut pending_phase: u64 = 2;
+        let mut pending_ts: Option<String> = None;
+        let mut pending_tcs: Vec<AntigravityToolCallSpec> = Vec::new();
+        let mut pending_tools: Vec<AntigravityWriteGenericTool> = Vec::new();
+
+        let flush_planner =
+            |write_steps: &mut Vec<AntigravityWriteStep>,
+             pending_thinking: &mut Vec<String>,
+             pending_text: &mut Vec<String>,
+             pending_phase: &mut u64,
+             pending_ts: &mut Option<String>,
+             pending_tcs: &mut Vec<AntigravityToolCallSpec>,
+             pending_tools: &mut Vec<AntigravityWriteGenericTool>| {
+                if pending_thinking.is_empty() && pending_text.is_empty() && pending_tcs.is_empty()
+                {
+                    return;
+                }
+                let txt = pending_text.join("\n\n");
+                let th = if pending_thinking.is_empty() {
+                    None
+                } else {
+                    Some(pending_thinking.join("\n\n"))
+                };
+                let ts = pending_ts.take().unwrap_or_else(now_rfc3339_utc);
+                let tcs = std::mem::take(pending_tcs);
+                let tools = std::mem::take(pending_tools);
+                let phase = if !tcs.is_empty() { 2 } else { *pending_phase };
+                write_steps.push(AntigravityWriteStep::PlannerResponse {
+                    text: txt,
+                    thinking: th,
+                    tool_calls: tcs,
+                    phase_code: phase,
+                    timestamp: ts,
+                });
+                for gtool in tools {
+                    write_steps.push(AntigravityWriteStep::GenericTool(gtool));
+                }
+                pending_thinking.clear();
+                pending_text.clear();
+                *pending_phase = 2;
+            };
+
+        for ev in &render_events {
+            if ev.event_type != "message.appended" {
+                continue;
+            }
+            let role = ev.payload.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    flush_planner(
+                        &mut write_steps,
+                        &mut pending_thinking,
+                        &mut pending_text,
+                        &mut pending_phase,
+                        &mut pending_ts,
+                        &mut pending_tcs,
+                        &mut pending_tools,
+                    );
+                    write_steps.push(AntigravityWriteStep::UserInput {
+                        text: txt.to_string(),
+                        timestamp: ev.recorded_at.clone(),
+                    });
+                }
+                "thinking" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if !pending_tcs.is_empty() {
+                        flush_planner(
+                            &mut write_steps,
+                            &mut pending_thinking,
+                            &mut pending_text,
+                            &mut pending_phase,
+                            &mut pending_ts,
+                            &mut pending_tcs,
+                            &mut pending_tools,
+                        );
+                    }
+                    if pending_ts.is_none() {
+                        pending_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_thinking.push(txt.to_string());
+                }
+                "assistant" => {
+                    let txt = ev.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if !pending_tcs.is_empty() {
+                        flush_planner(
+                            &mut write_steps,
+                            &mut pending_thinking,
+                            &mut pending_text,
+                            &mut pending_phase,
+                            &mut pending_ts,
+                            &mut pending_tcs,
+                            &mut pending_tools,
+                        );
+                    }
+                    let ph = match ev.payload.get("phase").and_then(Value::as_str) {
+                        Some("commentary") => 1,
+                        _ => 2,
+                    };
+                    if pending_ts.is_none() {
+                        pending_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_phase = ph;
+                    pending_text.push(txt.to_string());
+                }
+                "tool_call" => {
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("ag-call-{}", ev.sequence));
+                    let tname = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args_json = ev
+                        .payload
+                        .get("arguments_json")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string();
+                    let matched_res = results_by_cid.get(&cid).and_then(|v| {
+                        v.iter()
+                            .copied()
+                            .find(|r| !consumed_result_seqs.contains(&r.sequence))
+                    });
+                    let (
+                        output,
+                        exit_code,
+                        is_error,
+                        res_cmd,
+                        res_cwd,
+                        res_sum,
+                        res_v,
+                        res_i,
+                        res_c,
+                        res_ts,
+                    ) = if let Some(res_ev) = matched_res {
+                        consumed_result_seqs.insert(res_ev.sequence);
+                        (
+                            res_ev
+                                .payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            res_ev.payload.get("exit_code").and_then(Value::as_i64),
+                            res_ev
+                                .payload
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            res_ev
+                                .payload
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev
+                                .payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev
+                                .payload
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev
+                                .payload
+                                .get("verb")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev
+                                .payload
+                                .get("icon")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev
+                                .payload
+                                .get("category")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            res_ev.recorded_at.clone(),
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            None,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            ev.recorded_at.clone(),
+                        )
+                    };
+                    let cmd = res_cmd.or_else(|| {
+                        ev.payload
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    let cw = res_cwd.or_else(|| {
+                        ev.payload
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    let summ = res_sum.or_else(|| {
+                        ev.payload
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    let vb = res_v.or_else(|| {
+                        ev.payload
+                            .get("verb")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    let ic = res_i.or_else(|| {
+                        ev.payload
+                            .get("icon")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    let ct = res_c.or_else(|| {
+                        ev.payload
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+
+                    if pending_ts.is_none() {
+                        pending_ts = Some(ev.recorded_at.clone());
+                    }
+                    pending_tcs.push(AntigravityToolCallSpec {
+                        call_id: cid.clone(),
+                        tool_name: tname.clone(),
+                        arguments_json: args_json.clone(),
+                    });
+                    pending_tools.push(AntigravityWriteGenericTool {
+                        call_id: cid,
+                        tool_name: tname,
+                        arguments_json: args_json,
+                        output,
+                        command: cmd,
+                        cwd: cw,
+                        exit_code,
+                        is_error,
+                        summary: summ,
+                        verb: vb,
+                        icon: ic,
+                        category: ct,
+                        timestamp: res_ts,
+                    });
+                }
+                "tool_result" => {
+                    if consumed_result_seqs.contains(&ev.sequence) {
+                        continue;
+                    }
+                    consumed_result_seqs.insert(ev.sequence);
+                    flush_planner(
+                        &mut write_steps,
+                        &mut pending_thinking,
+                        &mut pending_text,
+                        &mut pending_phase,
+                        &mut pending_ts,
+                        &mut pending_tcs,
+                        &mut pending_tools,
+                    );
+                    let cid = ev
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("ag-res-{}", ev.sequence));
+                    let tname = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let out = ev
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    write_steps.push(AntigravityWriteStep::GenericTool(
+                        AntigravityWriteGenericTool {
+                            call_id: cid,
+                            tool_name: tname,
+                            arguments_json: "{}".into(),
+                            output: out,
+                            command: ev
+                                .payload
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            cwd: ev
+                                .payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            exit_code: ev.payload.get("exit_code").and_then(Value::as_i64),
+                            is_error: ev
+                                .payload
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            summary: ev
+                                .payload
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            verb: ev
+                                .payload
+                                .get("verb")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            icon: ev
+                                .payload
+                                .get("icon")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            category: ev
+                                .payload
+                                .get("category")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            timestamp: ev.recorded_at.clone(),
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        flush_planner(
+            &mut write_steps,
+            &mut pending_thinking,
+            &mut pending_text,
+            &mut pending_phase,
+            &mut pending_ts,
+            &mut pending_tcs,
+            &mut pending_tools,
+        );
 
         let (turns, merged_count) = coalesce_turns_from_events(&render_events);
         let turn_tuples: Vec<(String, String, String)> = turns
@@ -3166,11 +4169,11 @@ impl EventStore {
             .last()
             .map(|t| t.text.chars().take(160).collect::<String>())
             .unwrap_or_default();
-        let rel_last_user_idx = turns
+        let rel_last_user_idx = write_steps
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, t)| t.role == "user")
+            .find(|(_, s)| matches!(s, AntigravityWriteStep::UserInput { .. }))
             .map(|(i, _)| i as i64)
             .unwrap_or(-1);
         let last_user_idx = if let Some(ref base) = preserve_base {
@@ -3182,72 +4185,121 @@ impl EventStore {
         } else {
             rel_last_user_idx
         };
-        let last_user_ms = turns
+        let last_user_ms = write_steps
             .iter()
             .rev()
-            .find(|t| t.role == "user")
-            .and_then(|t| rfc3339_to_epoch_ms(&t.timestamp).ok())
+            .find_map(|s| match s {
+                AntigravityWriteStep::UserInput { timestamp, .. } => {
+                    rfc3339_to_epoch_ms(timestamp).ok()
+                }
+                _ => None,
+            })
             .unwrap_or(now_ms);
         let step_idx_offset = preserve_base
             .as_ref()
             .map(|b| (b.base_max_idx + 1).max(0) as usize)
             .unwrap_or(0);
 
-        let mut lines = Vec::with_capacity(turns.len());
-        for (idx, turn) in turns.into_iter().enumerate() {
-            let rec = if turn.role == "user" {
-                json!({
+        let mut lines = Vec::with_capacity(write_steps.len());
+        for (idx, step) in write_steps.iter().enumerate() {
+            let rec = match step {
+                AntigravityWriteStep::UserInput { text, timestamp } => json!({
                     "step_index": step_idx_offset + idx,
                     "type": "USER_INPUT",
-                    "created_at": turn.timestamp,
+                    "created_at": timestamp,
                     "source": "user",
                     "status": "DONE",
-                    "content": format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", turn.text)
-                })
-            } else {
-                json!({
+                    "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")
+                }),
+                AntigravityWriteStep::PlannerResponse {
+                    text,
+                    thinking,
+                    tool_calls,
+                    timestamp,
+                    ..
+                } => {
+                    let tcs_json: Vec<Value> = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.call_id,
+                                "name": tc.tool_name,
+                                "arguments": tc.arguments_json
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "step_index": step_idx_offset + idx,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": timestamp,
+                        "source": "planner",
+                        "status": "DONE",
+                        "content": text,
+                        "thinking": thinking,
+                        "tool_calls": tcs_json
+                    })
+                }
+                AntigravityWriteStep::GenericTool(tool) => json!({
                     "step_index": step_idx_offset + idx,
-                    "type": "PLANNER_RESPONSE",
-                    "created_at": turn.timestamp,
-                    "source": "planner",
-                    "status": "DONE",
-                    "content": turn.text
-                })
+                    "type": "TOOL_EXECUTION",
+                    "created_at": tool.timestamp,
+                    "source": "tool",
+                    "status": if tool.is_error { "ERROR" } else { "DONE" },
+                    "call_id": tool.call_id,
+                    "tool_name": tool.tool_name,
+                    "arguments": tool.arguments_json,
+                    "command": tool.command,
+                    "exit_code": tool.exit_code,
+                    "output": tool.output
+                }),
             };
             lines.push(serde_json::to_string(&rec).unwrap());
         }
 
-        let mut payload_bytes = if let Some(ref base) = preserve_base {
-            if base.transcript_base_len > 0 && transcript_path.is_file() {
-                use std::io::Read;
-                let mut prefix = Vec::with_capacity(base.transcript_base_len as usize);
-                if let Ok(f) = fs::File::open(&transcript_path) {
-                    let _ = f.take(base.transcript_base_len).read_to_end(&mut prefix);
-                }
-                if !prefix.is_empty() && !prefix.ends_with(b"\n") {
-                    prefix.push(b'\n');
-                }
-                if !lines.is_empty() {
-                    prefix.extend_from_slice(lines.join("\n").as_bytes());
-                    prefix.push(b'\n');
-                }
-                prefix
-            } else {
-                let mut b = lines.join("\n").into_bytes();
-                if !b.is_empty() {
-                    b.push(b'\n');
-                }
-                b
-            }
+        let mut delta_transcript_bytes = if lines.is_empty() {
+            Vec::new()
         } else {
             let mut b = lines.join("\n").into_bytes();
             b.push(b'\n');
             b
         };
-        if payload_bytes.is_empty() {
-            payload_bytes.push(b'\n');
-        }
-        atomic_write_private(&transcript_path, &payload_bytes)?;
+        let (transcript_written_len, digest) = if inc_cursor_opt.is_some() {
+            if !delta_transcript_bytes.is_empty() {
+                use std::io::Write;
+                let mut f = fs::OpenOptions::new().append(true).open(&transcript_path)?;
+                f.write_all(&delta_transcript_bytes)?;
+                f.sync_all()?;
+            }
+            let (d, total_len) = crate::adapters::streaming_file_sha256(&transcript_path)?;
+            (total_len, d)
+        } else if let Some(ref base) = preserve_base {
+            if base.transcript_base_len > 0 && transcript_path.is_file() {
+                let (total_len, d) = crate::adapters::atomic_write_prefix_plus_delta(
+                    &transcript_path,
+                    base.transcript_base_len,
+                    &delta_transcript_bytes,
+                )?;
+                (total_len, d)
+            } else {
+                if delta_transcript_bytes.is_empty() {
+                    delta_transcript_bytes.push(b'\n');
+                }
+                atomic_write_private(&transcript_path, &delta_transcript_bytes)?;
+                (
+                    delta_transcript_bytes.len() as u64,
+                    sha256_hex(&delta_transcript_bytes),
+                )
+            }
+        } else {
+            if delta_transcript_bytes.is_empty() {
+                delta_transcript_bytes.push(b'\n');
+            }
+            atomic_write_private(&transcript_path, &delta_transcript_bytes)?;
+            (
+                delta_transcript_bytes.len() as u64,
+                sha256_hex(&delta_transcript_bytes),
+            )
+        };
 
         // Resolve/register native Antigravity project under `<gemini_home>/config/projects/<uuid>.json`
         let folder_uri = preserve_base
@@ -3310,7 +4362,7 @@ impl EventStore {
         let total_step_count = preserve_max_idx_opt
             .map(|m| (m + 1).max(0) as u64)
             .unwrap_or(0)
-            + (turn_tuples.len() as u64);
+            + (write_steps.len() as u64);
         if let Some(ref ag_root) = ag_root_opt {
             let traj_id = preserve_base
                 .as_ref()
@@ -3327,21 +4379,24 @@ impl EventStore {
                 .join("conversations")
                 .join(format!("{native_conv_id}.db"));
             let traj_meta_blob =
-                crate::antigravity_native::write_antigravity_conv_db_with_preserve(
+                crate::antigravity_native::write_antigravity_conv_db_steps_with_preserve(
                     &conv_db_path,
                     native_conv_id,
                     &traj_id,
                     &ag_proj_id,
                     &folder_uri,
-                    &turn_tuples,
+                    &write_steps,
                     eff_created_ms,
                     now_ms,
                     preserve_max_idx_opt,
                 )?;
-            let _ = crate::antigravity_native::write_antigravity_annotation(
+            let _ = crate::antigravity_native::write_antigravity_annotation_with_meta(
                 ag_root,
                 native_conv_id,
                 &effective_title,
+                (!ag_proj_id.is_empty()).then_some(ag_proj_id.as_str()),
+                first_sec.map(|(id, _)| id.as_str()),
+                first_sec.map(|(_, name)| name.as_str()),
                 now_ms,
             );
 
@@ -3386,9 +4441,41 @@ impl EventStore {
                     &raw_summary,
                 );
             }
+            if let Some(ref ik) = inc_key_opt {
+                if total_step_count > 0 {
+                    let eff_last_user_idx = if rel_last_user_idx >= 0 {
+                        last_user_idx
+                    } else if let Some(ref prev_inc) = inc_cursor_opt {
+                        prev_inc.last_user_idx
+                    } else {
+                        last_user_idx
+                    };
+                    let eff_last_user_ms = if rel_last_user_idx >= 0 {
+                        last_user_ms
+                    } else if let Some(ref prev_inc) = inc_cursor_opt {
+                        prev_inc.last_user_ms
+                    } else {
+                        last_user_ms
+                    };
+                    let new_inc = AntigravityIncCursor {
+                        last_seq: head_seq,
+                        last_step_idx: (total_step_count as i64) - 1,
+                        last_user_idx: eff_last_user_idx,
+                        last_user_ms: eff_last_user_ms,
+                        transcript_len: transcript_written_len,
+                        traj_id: traj_id.clone(),
+                        title: effective_title.clone(),
+                        folder_uri: folder_uri.clone(),
+                        project_id: ag_proj_id.clone(),
+                        created_ms: eff_created_ms,
+                    };
+                    if let Ok(enc) = serde_json::to_string(&new_inc) {
+                        let _ = self.set_coordinator_meta_text(ik, &enc);
+                    }
+                }
+            }
         }
 
-        let digest = sha256_hex(&payload_bytes);
         let projected_conv_db = ag_root_opt
             .as_ref()
             .map(|r| r.join("conversations").join(format!("{native_conv_id}.db")))
@@ -3403,7 +4490,7 @@ impl EventStore {
             } else {
                 (
                     transcript_path.to_string_lossy().into_owned(),
-                    payload_bytes.len() as u64,
+                    transcript_written_len,
                 )
             };
         self.record_projection_state(
@@ -3422,7 +4509,7 @@ impl EventStore {
             target_harness: "antigravity".into(),
             native_locator: locator,
             projected_sequence: head_seq,
-            written_bytes: payload_bytes.len(),
+            written_bytes: transcript_written_len as usize,
             content_sha256: digest,
             merged_consecutive_turns: merged_count,
         })
@@ -3617,8 +4704,7 @@ impl EventStore {
         cwd: &str,
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
-        let events = self.list_session(session_id)?;
-        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
+        let (head_seq, first_ts_opt, raw_turns) = self.list_session_text_turns(session_id)?;
         let meta = self.session_metadata(session_id)?;
         let title = meta
             .as_ref()
@@ -3629,30 +4715,45 @@ impl EventStore {
             .and_then(|m| m.workspace_cwd.clone())
             .unwrap_or_else(|| cwd.to_string());
         let ws = {
-            let c = canonicalize_workspace_cwd(&raw_ws);
-            if c.is_empty() {
-                raw_ws
+            let main_root = crate::adapters::resolve_git_worktree_main_root(&raw_ws);
+            if !main_root.is_empty() {
+                main_root
             } else {
-                c
+                let c = canonicalize_workspace_cwd(&raw_ws);
+                if c.is_empty() {
+                    raw_ws
+                } else {
+                    c
+                }
             }
         };
         let project_hash = sha256_hex(ws.as_bytes());
         let now_iso = epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc());
-        let start_iso = events
-            .first()
-            .map(|e| e.recorded_at.clone())
-            .unwrap_or_else(|| now_iso.clone());
+        let start_iso = first_ts_opt.unwrap_or_else(|| now_iso.clone());
 
-        let (turns, merged_count) = coalesce_turns_from_events(&events);
+        let mut turns: Vec<(String, String, String)> = Vec::new();
+        let mut merged_count = 0usize;
+        for (role, text, ts) in raw_turns {
+            if let Some(last) = turns.last_mut() {
+                if last.0 == role {
+                    last.1.push_str("\n\n");
+                    last.1.push_str(&text);
+                    last.2 = ts;
+                    merged_count += 1;
+                    continue;
+                }
+            }
+            turns.push((role, text, ts));
+        }
         let msgs: Vec<Value> = turns
             .into_iter()
             .enumerate()
-            .map(|(idx, t)| {
+            .map(|(idx, (role, text, ts))| {
                 json!({
                     "id": format!("{native_session_id}-m-{}", idx + 1),
-                    "timestamp": t.timestamp,
-                    "type": if t.role == "user" { "user" } else { "gemini" },
-                    "content": t.text
+                    "timestamp": ts,
+                    "type": if role == "user" { "user" } else { "gemini" },
+                    "content": text
                 })
             })
             .collect();
@@ -3786,11 +4887,16 @@ impl EventStore {
             .and_then(|m| m.workspace_cwd.clone())
             .unwrap_or_else(|| cwd.to_string());
         let ws = {
-            let c = canonicalize_workspace_cwd(&raw_ws);
-            if c.is_empty() {
-                raw_ws
+            let main_root = crate::adapters::resolve_git_worktree_main_root(&raw_ws);
+            if !main_root.is_empty() {
+                main_root
             } else {
-                c
+                let c = canonicalize_workspace_cwd(&raw_ws);
+                if c.is_empty() {
+                    raw_ws
+                } else {
+                    c
+                }
             }
         };
         let parent_id = meta.as_ref().and_then(|m| m.parent_session_id.clone());
@@ -4769,7 +5875,7 @@ impl EventStore {
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
         let meta = self.session_metadata(session_id)?;
-        let events = self.list_session(session_id)?;
+        let head_seq = self.session_head_sequence(session_id)?;
         let title = self
             .session_title(session_id)?
             .filter(|t| !t.trim().is_empty() && !t.starts_with("mesh-"))
@@ -4780,29 +5886,45 @@ impl EventStore {
             .filter(|s| !s.trim().is_empty() && s != ".")
             .unwrap_or_else(|| cwd.to_string());
         let ws = {
-            let c = canonicalize_workspace_cwd(&raw_ws);
-            if c.is_empty() {
-                raw_ws
+            let main_root = crate::adapters::resolve_git_worktree_main_root(&raw_ws);
+            if !main_root.is_empty() {
+                main_root
             } else {
-                c
+                let c = canonicalize_workspace_cwd(&raw_ws);
+                if c.is_empty() {
+                    raw_ws
+                } else {
+                    c
+                }
             }
         };
         let clean_sid = native_session_id
             .strip_prefix("local_")
             .unwrap_or(native_session_id);
         let encoded_proj = claude_project_directory_name(&ws);
-        let created_ms = events
-            .first()
-            .and_then(|e| rfc3339_to_epoch_ms(&e.recorded_at).ok())
+        // Lightweight SQL aggregates instead of loading all 21 MB of `session_events` into RAM!
+        let created_ms: i64 = self
+            .conn
+            .query_row(
+                "SELECT created_at_ms FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .filter(|&t| t > 0)
             .unwrap_or(now_ms);
-        let completed_turns = events
-            .iter()
-            .filter(|e| {
-                e.event_type == "message.appended"
-                    && e.payload.get("role").and_then(Value::as_str) == Some("assistant")
-            })
-            .count()
-            .max(1) as i64;
+        let completed_turns: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events
+                 WHERE session_id = ?1
+                   AND json_extract(event_json, '$.event_type') = 'message.appended'
+                   AND json_extract(event_json, '$.payload.role') = 'assistant'",
+                [session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(1)
+            .max(1);
 
         let (transcript_path, index_paths): (PathBuf, Vec<PathBuf>) = if target_path
             .extension()
@@ -4883,7 +6005,6 @@ impl EventStore {
             (target_path.to_path_buf(), idxs)
         };
 
-        let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
         // Never overwrite an already up-to-date native `claude-code` transcript `.jsonl` when
         // projecting the `claude-desktop` sibling — Claude Desktop only needs its lightweight
         // `local_<sid>.json` index pointing at the lossless native `.jsonl`!
@@ -4896,14 +6017,37 @@ impl EventStore {
             })
             .unwrap_or(false);
         let mut rep = if cc_already_current {
-            let existing_bytes = fs::read(&transcript_path)?;
+            let loc_str = transcript_path.to_string_lossy().into_owned();
+            let cached_guard: Option<(String, u64)> = self
+                .conn
+                .query_row(
+                    "SELECT content_sha256, content_byte_len FROM sync_echo_guards
+                     WHERE session_id = ?1 AND harness_id = 'claude-code' AND native_locator = ?2",
+                    params![session_id, &loc_str],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let (digest, total_len) = if let Some((d, l)) = cached_guard {
+                if fs::metadata(&transcript_path)
+                    .map(|m| m.len() == l)
+                    .unwrap_or(false)
+                {
+                    (d, l)
+                } else {
+                    crate::adapters::streaming_file_sha256(&transcript_path)?
+                }
+            } else {
+                crate::adapters::streaming_file_sha256(&transcript_path)?
+            };
             ProjectionReport {
                 session_id: session_id.into(),
                 target_harness: harness_id.into(),
-                native_locator: transcript_path.to_string_lossy().into_owned(),
+                native_locator: loc_str,
                 projected_sequence: head_seq,
-                written_bytes: existing_bytes.len(),
-                content_sha256: sha256_hex(&existing_bytes),
+                written_bytes: total_len as usize,
+                content_sha256: digest,
                 merged_consecutive_turns: 0,
             }
         } else {

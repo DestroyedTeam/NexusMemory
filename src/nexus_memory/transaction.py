@@ -906,7 +906,7 @@ def apply_bundle(
                         meta_d = json.loads(meta_f.read_text(encoding="utf-8-sig"))
                     except (OSError, json.JSONDecodeError):
                         meta_d = {}
-                turns_ag: list[tuple[str, str, str]] = []
+                turns_ag: list[dict[str, Any]] = []
                 for ln in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
                     if not ln.strip():
                         continue
@@ -920,9 +920,15 @@ def apply_bundle(
                     if rt == "USER_INPUT":
                         body = body.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
                         if body:
-                            turns_ag.append(("user", body, ts_r))
+                            turns_ag.append({"role": "user", "text": body, "timestamp": ts_r})
                     elif rt == "PLANNER_RESPONSE" and body.strip():
-                        turns_ag.append(("assistant", body.strip(), ts_r))
+                        turns_ag.append({"role": "assistant", "text": body.strip(), "timestamp": ts_r, "thinking": rec.get("thinking"), "tool_calls": rec.get("tool_calls") or [], "phase": rec.get("phase") or "final_answer"})
+                    elif rt == "THINKING" and body.strip():
+                        turns_ag.append({"role": "thinking", "text": body, "timestamp": ts_r, "phase": "commentary"})
+                    elif rt == "TOOL_CALL":
+                        turns_ag.append({"role": "tool_call", "text": "", "timestamp": ts_r, "content": {"call_id": rec.get("call_id"), "tool_name": rec.get("tool"), "arguments": rec.get("arguments", {})}})
+                    elif rt == "TOOL_RESULT":
+                        turns_ag.append({"role": "tool_result", "text": body, "timestamp": ts_r, "content": {"call_id": rec.get("call_id"), "tool_name": rec.get("tool"), "output": body, "exit_code": rec.get("exit_code"), "is_error": rec.get("is_error", False)}})
                 if turns_ag:
                     write_antigravity_native_conversation(
                         troot,
@@ -931,6 +937,7 @@ def apply_bundle(
                         workspace=str(meta_d.get("workspace") or ""),
                         turns=turns_ag,
                         now_ms=now_ag_ms,
+                        group_id=str(meta_d.get("section_id") or meta_d.get("group_id") or ""),
                     )
 
     # Batch-merge T3 Code threads per statev2.sqlite (single SQLite transaction, parent-before-child ordering)

@@ -113,6 +113,65 @@ def _coalesce_alternating_turns(source_path: list[MessageNode]) -> tuple[list[di
     return turns, merged_count, prepended_opener
 
 
+def _native_rich_turns(source_path: list[MessageNode]) -> tuple[list[dict[str, Any]], bool]:
+    """Group a canonical path into alternating Anthropic messages without dropping blocks."""
+    turns: list[dict[str, Any]] = []
+    prepended = False
+
+    def ensure(role: str, node: MessageNode) -> dict[str, Any]:
+        if turns and turns[-1]["role"] == role:
+            return turns[-1]
+        turn = {"role": role, "timestamp": node.timestamp, "blocks": [], "source_node_ids": [], "usage": node.usage or {}}
+        turns.append(turn)
+        return turn
+
+    for node in source_path:
+        role = node.role
+        if role not in {"user", "assistant", "thinking", "tool_call", "tool_result", "tool"}:
+            continue
+        if role == "user":
+            turn = ensure("user", node)
+            if isinstance(node.content, list):
+                blocks = [b for b in node.content if isinstance(b, dict)]
+                turn["blocks"].extend(blocks or [{"type": "text", "text": node.text}])
+            else:
+                turn["blocks"].append({"type": "text", "text": node.text})
+        elif role == "tool_result" or role == "tool":
+            # Anthropic requires tool_result blocks in a user message and they
+            # must immediately follow the assistant tool_use message.
+            turn = ensure("user", node)
+            content = node.content if isinstance(node.content, dict) else {}
+            call_id = str(content.get("tool_use_id") or content.get("call_id") or node.parent_tool_use_id or "")
+            value = content.get("content", content.get("output", node.text))
+            turn["blocks"].append({"type": "tool_result", "tool_use_id": call_id, "content": value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)})
+        else:
+            turn = ensure("assistant", node)
+            if role == "thinking":
+                content = node.content if isinstance(node.content, dict) else {}
+                turn["blocks"].append({"type": "thinking", "thinking": node.text, "signature": str(content.get("signature") or "nexus-migrated")})
+            elif role == "tool_call":
+                content = node.content if isinstance(node.content, dict) else {}
+                args = content.get("input", content.get("arguments", content.get("arguments_json", {})))
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {"raw": args}
+                turn["blocks"].append({"type": "tool_use", "id": str(content.get("id") or content.get("call_id") or node.node_id), "name": str(content.get("name") or content.get("tool_name") or "tool"), "input": args})
+            else:
+                if node.text:
+                    turn["blocks"].append({"type": "text", "text": node.text})
+        turn["source_node_ids"].append(node.node_id)
+
+    # Empty blocks are not valid Messages API content.  Preserve the source id
+    # in metadata but omit the empty message itself.
+    turns = [t for t in turns if t["blocks"]]
+    if turns and turns[0]["role"] == "assistant":
+        turns.insert(0, {"role": "user", "timestamp": turns[0]["timestamp"], "blocks": [{"type": "text", "text": "[Nexus Memory migrated context opener]"}], "source_node_ids": [], "usage": {}})
+        prepended = True
+    return turns, prepended
+
+
 def parse_claude_code_session(path: str | Path) -> ConversationGraph:
     """Read a local Claude Code CLI `.jsonl` session file into a ConversationGraph."""
     source_path = Path(path).expanduser()
@@ -389,12 +448,9 @@ def build_native_sessions(
     """Build strictly alternating, gateway-safe Claude Code CLI transcripts (one per source leaf)."""
     sessions: list[dict[str, Any]] = []
     losses: list[dict[str, Any]] = []
-    paths = writeable_leaf_paths(graph)
     raw_paths = graph.branch_paths()
-    if len(paths) != len(raw_paths):
-        raise AssertionError("branch projection unexpectedly changed path count")
-    if not paths:
-        losses.append({"feature": "empty_conversation", "disposition": "no_writeable_user_assistant_turns"})
+    if not raw_paths:
+        losses.append({"feature": "empty_conversation", "disposition": "no_writeable_native_turns"})
         return sessions, losses
 
     timestamp_fallback = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -402,9 +458,10 @@ def build_native_sessions(
     model_name = str(graph.metadata.get("model") or "unknown")
     total_merged = 0
 
-    for branch_index, source_path in enumerate(paths, 1):
-        turns, merged_count, prepended_opener = _coalesce_alternating_turns(source_path)
-        total_merged += merged_count
+    for branch_index, source_path in enumerate(raw_paths, 1):
+        turns, prepended_opener = _native_rich_turns(source_path)
+        msg_roles = [n.role for n in source_path if n.role in {"user", "assistant"}]
+        total_merged += sum(1 for left, right in zip(msg_roles, msg_roles[1:]) if left == right)
         session_id = str(uuid.uuid4())
         records: list[dict[str, Any]] = []
         parent_uuid: str | None = None
@@ -413,7 +470,8 @@ def build_native_sessions(
         for turn in turns:
             record_uuid = str(uuid.uuid4())
             timestamp = _timestamp(turn["timestamp"]) or timestamp_fallback
-            joined_text = "\n\n".join(turn["texts"])
+            blocks = turn["blocks"]
+            joined_text = "\n\n".join(str(b.get("text") or b.get("thinking") or "") for b in blocks if isinstance(b, dict) and (b.get("type") in {"text", "thinking"}))
             flat_source_ids.extend(turn["source_node_ids"])
             common: dict[str, Any] = {
                 "parentUuid": parent_uuid,
@@ -427,7 +485,8 @@ def build_native_sessions(
                 "timestamp": timestamp,
             }
             if turn["role"] == "user":
-                common.update({"type": "user", "message": {"role": "user", "content": joined_text}})
+                content: Any = joined_text if all(b.get("type") == "text" for b in blocks if isinstance(b, dict)) else blocks
+                common.update({"type": "user", "message": {"role": "user", "content": content}})
             else:
                 node_usage = turn["usage"] or {}
                 common.update(
@@ -438,7 +497,7 @@ def build_native_sessions(
                             "type": "message",
                             "role": "assistant",
                             "model": model_name,
-                            "content": [{"type": "text", "text": joined_text}],
+                            "content": blocks,
                             "stop_reason": "end_turn",
                             "stop_sequence": None,
                             "usage": {
@@ -454,7 +513,7 @@ def build_native_sessions(
             parent_uuid = record_uuid
 
         title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
-        if len(paths) > 1:
+        if len(raw_paths) > 1:
             title = f"{title} [branch {branch_index}]"
         records.append({"type": "custom-title", "customTitle": title, "sessionId": session_id})
         sessions.append(
@@ -464,7 +523,7 @@ def build_native_sessions(
                 "title": title,
                 "cwd": resolved_cwd,
                 "source_node_ids": flat_source_ids,
-                "merged_consecutive_turns": merged_count,
+                "merged_consecutive_turns": total_merged,
                 "prepended_user_opener": prepended_opener,
                 "records": records,
             }
@@ -478,23 +537,9 @@ def build_native_sessions(
             }
         )
     for node in graph.nodes:
-        if node.role not in {"user", "assistant"}:
-            losses.append(
-                {
-                    "source_node_id": node.node_id,
-                    "feature": node.role or "non_message_record",
-                    "disposition": "preserved_in_portable_sidecar_not_written_to_native_transcript",
-                }
-            )
-        if has_non_text_content(node.content):
-            losses.append(
-                {
-                    "source_node_id": node.node_id,
-                    "feature": "typed_content_blocks_or_attachments",
-                    "disposition": "original_preserved_in_portable_sidecar_text_only_in_native_transcript",
-                }
-            )
-    if len(paths) > 1:
+        if has_non_text_content(node.content) and node.role not in {"tool_call", "tool_result", "tool"}:
+            losses.append({"source_node_id": node.node_id, "feature": "typed_content_blocks_or_attachments", "disposition": "preserved as native Anthropic content block"})
+    if len(raw_paths) > 1:
         losses.append(
             {
                 "feature": "branch_topology",
