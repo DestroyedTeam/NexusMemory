@@ -338,6 +338,58 @@ pub(crate) fn atomic_write_prefix_plus_delta(
     Ok((total_written, format!("{:x}", hasher.finalize())))
 }
 
+/// Stream-copy `src` to `dst` via a private `0o600` temp file + atomic rename in 64 KiB chunks
+/// (zero full-file RAM buffer for backups and restores of multi-hundred-MiB transcripts).
+pub(crate) fn atomic_copy_file_private(src: &Path, dst: &Path) -> Result<u64, std::io::Error> {
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                let mut p = fs::metadata(parent)?.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(parent, p);
+            }
+        }
+    }
+    let tmp_name = format!(
+        ".{}.nms-tmp-{}",
+        dst.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "bak".into()),
+        std::process::id()
+    );
+    let tmp_path = dst.with_file_name(tmp_name);
+    let mut total: u64 = 0;
+    {
+        let mut reader = File::open(src)?;
+        let out = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            let mut p = out.metadata()?.permissions();
+            p.set_mode(0o600);
+            out.set_permissions(p)?;
+        }
+        let mut writer = std::io::BufWriter::with_capacity(65_536, out);
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            total += n as u64;
+        }
+        writer.flush()?;
+        writer
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
+    }
+    fs::rename(&tmp_path, dst)?;
+    Ok(total)
+}
+
 /// Check if byte `prefix_len - 1` of `path` is `\n` without reading the whole file.
 pub(crate) fn prefix_effective_len_with_newline(path: &Path, prefix_len: u64) -> u64 {
     if prefix_len == 0 || !path.is_file() {
@@ -3158,21 +3210,8 @@ impl EventStore {
             return Ok(stored);
         }
         // Derive a readable single-line title from the first user message when the session
-        // has no explicit custom title (avoids showing raw UUIDs in Codex/Antigravity/Claude sidebars).
-        let events = self.list_session(session_id)?;
-        if let Some(first_user) = events.iter().find_map(|ev| {
-            if ev.event_type == "message.appended"
-                && ev.payload.get("role").and_then(Value::as_str) == Some("user")
-            {
-                ev.payload
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            }
-        }) {
+        // has no explicit custom title (O(1) SQL scan avoids full-chain deserialization).
+        if let Some(first_user) = self.first_user_message_text(session_id)? {
             let single_line: String = first_user.split_whitespace().collect::<Vec<_>>().join(" ");
             let truncated: String = single_line.chars().take(72).collect();
             if !truncated.is_empty() {

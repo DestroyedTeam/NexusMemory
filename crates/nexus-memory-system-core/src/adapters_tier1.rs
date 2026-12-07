@@ -9,8 +9,9 @@
 
 use crate::adapters::{
     atomic_write_private, canonicalize_workspace_cwd, coalesce_turns_from_events,
-    extract_content_text, normalize_rfc3339_or_now, parse_claude_code_lines, sha256_hex,
-    IngestReport, ProjectionReport,
+    extract_content_text, normalize_rfc3339_or_now, parse_claude_code_lines,
+    read_tail_chunk_from_offset, sha256_hex, streaming_file_sha256, IngestReport, ProjectionReport,
+    MAX_INGEST_DELTA_BYTES,
 };
 use crate::coordinator::ProcessLivenessProbe;
 use crate::store::{EventDraft, EventStore, StoreError};
@@ -3278,16 +3279,31 @@ impl EventStore {
             }
             let tp = PathBuf::from(&join_check.transcript_path);
             let locator = tp.to_string_lossy().into_owned();
-            let full_bytes = fs::read(&tp)?;
-            let full_hash = sha256_hex(&full_bytes);
-            if let Some(suppressed) = self.check_echo_guard(
-                session_id,
-                harness_id,
-                &locator,
-                &full_hash,
-                full_bytes.len() as u64,
-            )? {
-                return Ok(suppressed);
+            let file_len = fs::metadata(&tp)?.len();
+            let echo_row: Option<(String, i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT content_sha256, projected_sequence, content_byte_len
+                     FROM sync_echo_guards WHERE native_locator = ?1",
+                    [&locator],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((guarded_sha, proj_seq, guarded_len)) = echo_row {
+                if guarded_len == 0 || (guarded_len as u64) == file_len {
+                    let (stream_sha, _) = streaming_file_sha256(&tp)?;
+                    if stream_sha == guarded_sha {
+                        return Ok(IngestReport {
+                            session_id: session_id.into(),
+                            harness_id: harness_id.into(),
+                            native_locator: locator,
+                            events_appended: 0,
+                            new_byte_offset: file_len,
+                            head_sequence: proj_seq.max(0) as u64,
+                            echo_suppressed: true,
+                        });
+                    }
+                }
             }
 
             let binding = match self.get_binding(session_id, harness_id)? {
@@ -3301,31 +3317,39 @@ impl EventStore {
                     now_ms,
                 )?,
             };
-            let mut start_offset = binding.ingest_byte_offset as usize;
-            if start_offset > full_bytes.len() {
+            let mut start_offset = binding.ingest_byte_offset;
+            if start_offset > file_len {
                 start_offset = 0;
             }
-            let slice = &full_bytes[start_offset..];
-            let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') else {
-                let head_seq = self
-                    .list_session(session_id)?
-                    .last()
-                    .map(|e| e.sequence)
-                    .unwrap_or(0);
+            let (effective_start, delta_bytes, new_offset) = if file_len > start_offset {
+                read_tail_chunk_from_offset(&tp, start_offset, MAX_INGEST_DELTA_BYTES)?
+            } else {
+                (start_offset, Vec::new(), start_offset)
+            };
+            if delta_bytes.is_empty() {
+                if new_offset > start_offset {
+                    let _ = self.conn.execute(
+                        "UPDATE harness_session_bindings
+                         SET native_locator = ?1,
+                             ingest_byte_offset = ?2,
+                             updated_at_ms = ?3
+                         WHERE session_id = ?4 AND harness_id = ?5",
+                        params![&locator, new_offset as i64, now_ms, session_id, harness_id],
+                    );
+                }
+                let head_seq = self.session_head_sequence(session_id)?;
                 return Ok(IngestReport {
                     session_id: session_id.into(),
                     harness_id: harness_id.into(),
                     native_locator: locator,
                     events_appended: 0,
-                    new_byte_offset: start_offset as u64,
+                    new_byte_offset: new_offset,
                     head_sequence: head_seq,
                     echo_suppressed: false,
                 });
-            };
-            let complete_slice = &slice[..=last_nl];
-            let new_offset = (start_offset + complete_slice.len()) as u64;
+            }
             let mut drafts = Vec::new();
-            if start_offset == 0 {
+            if effective_start == 0 {
                 let mut mp = BTreeMap::new();
                 mp.insert(
                     "source_harness".into(),
@@ -3357,8 +3381,12 @@ impl EventStore {
                     payload: mp,
                 });
             }
-            let mut cc_drafts =
-                parse_claude_code_lines(session_id, complete_slice, start_offset, now_ms)?;
+            let mut cc_drafts = parse_claude_code_lines(
+                session_id,
+                &delta_bytes,
+                effective_start as usize,
+                now_ms,
+            )?;
             for d in &mut cc_drafts {
                 d.payload.insert(
                     "source_harness".into(),
@@ -3388,16 +3416,31 @@ impl EventStore {
                 "transcript file missing: {locator}"
             )));
         }
-        let full_bytes = fs::read(path)?;
-        let full_hash = sha256_hex(&full_bytes);
-        if let Some(suppressed) = self.check_echo_guard(
-            session_id,
-            harness_id,
-            &locator,
-            &full_hash,
-            full_bytes.len() as u64,
-        )? {
-            return Ok(suppressed);
+        let file_len = fs::metadata(path)?.len();
+        let echo_row: Option<(String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT content_sha256, projected_sequence, content_byte_len
+                 FROM sync_echo_guards WHERE native_locator = ?1",
+                [&locator],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((guarded_sha, proj_seq, guarded_len)) = echo_row {
+            if guarded_len == 0 || (guarded_len as u64) == file_len {
+                let (stream_sha, _) = streaming_file_sha256(path)?;
+                if stream_sha == guarded_sha {
+                    return Ok(IngestReport {
+                        session_id: session_id.into(),
+                        harness_id: harness_id.into(),
+                        native_locator: locator,
+                        events_appended: 0,
+                        new_byte_offset: file_len,
+                        head_sequence: proj_seq.max(0) as u64,
+                        echo_suppressed: true,
+                    });
+                }
+            }
         }
         let binding = match self.get_binding(session_id, harness_id)? {
             Some(b) => b,
@@ -3410,30 +3453,39 @@ impl EventStore {
                 now_ms,
             )?,
         };
-        let mut start_offset = binding.ingest_byte_offset as usize;
-        if start_offset > full_bytes.len() {
+        let mut start_offset = binding.ingest_byte_offset;
+        if start_offset > file_len {
             start_offset = 0;
         }
-        let slice = &full_bytes[start_offset..];
-        let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') else {
-            let head_seq = self
-                .list_session(session_id)?
-                .last()
-                .map(|e| e.sequence)
-                .unwrap_or(0);
+        let (effective_start, delta_bytes, new_offset) = if file_len > start_offset {
+            read_tail_chunk_from_offset(path, start_offset, MAX_INGEST_DELTA_BYTES)?
+        } else {
+            (start_offset, Vec::new(), start_offset)
+        };
+        if delta_bytes.is_empty() {
+            if new_offset > start_offset {
+                let _ = self.conn.execute(
+                    "UPDATE harness_session_bindings
+                     SET native_locator = ?1,
+                         ingest_byte_offset = ?2,
+                         updated_at_ms = ?3
+                     WHERE session_id = ?4 AND harness_id = ?5",
+                    params![&locator, new_offset as i64, now_ms, session_id, harness_id],
+                );
+            }
+            let head_seq = self.session_head_sequence(session_id)?;
             return Ok(IngestReport {
                 session_id: session_id.into(),
                 harness_id: harness_id.into(),
                 native_locator: locator,
                 events_appended: 0,
-                new_byte_offset: start_offset as u64,
+                new_byte_offset: new_offset,
                 head_sequence: head_seq,
                 echo_suppressed: false,
             });
-        };
-        let complete_slice = &slice[..=last_nl];
-        let new_offset = (start_offset + complete_slice.len()) as u64;
-        let mut drafts = parse_claude_code_lines(session_id, complete_slice, start_offset, now_ms)?;
+        }
+        let mut drafts =
+            parse_claude_code_lines(session_id, &delta_bytes, effective_start as usize, now_ms)?;
         for d in &mut drafts {
             d.payload.insert(
                 "source_harness".into(),

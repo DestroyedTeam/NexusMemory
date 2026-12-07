@@ -239,9 +239,10 @@ impl EventStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        // Bound SQLite page cache to ~8 MiB so long-running `nmsd` daemons never accumulate
-        // hundreds of MiB of cached pages when syncing large multi-thousand-event sessions.
+        // Bound SQLite page cache to ~8 MiB and WAL ceiling to 64 MiB so long-running `nmsd`
+        // daemons never accumulate hundreds of MiB of cached pages or unbounded WAL files.
         let _ = conn.pragma_update(None, "cache_size", -8000i64);
+        let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > CURRENT_STORE_SCHEMA_VERSION {
             return Err(StoreError::State(format!(
@@ -617,8 +618,9 @@ impl EventStore {
         Ok(Self { conn, db_dir })
     }
 
-    /// Release unused SQLite page-cache memory and (on macOS) purge empty `libmalloc` zone
-    /// caches back to the OS kernel so `nmsd` RSS stays low after heavy sync ticks.
+    /// Release unused SQLite page-cache memory and ask the platform allocator (macOS `libmalloc`
+    /// or Linux glibc `malloc_trim`) to purge empty heap pages back to the OS kernel so `nmsd` RSS
+    /// stays low after heavy sync ticks.
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
         #[cfg(target_os = "macos")]
@@ -629,6 +631,16 @@ impl EventStore {
             // SAFETY: Passing NULL asks libmalloc to purge free/empty pages across all zones.
             unsafe {
                 let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+            }
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: `malloc_trim(0)` is a standard thread-safe glibc heap-trimming hint.
+            unsafe {
+                let _ = malloc_trim(0);
             }
         }
     }
@@ -844,6 +856,31 @@ impl EventStore {
         Ok(seq.max(0) as u64)
     }
 
+    /// O(1)-memory scan for the first non-empty user message text in a session (stops on first match).
+    pub(crate) fn first_user_message_text(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(event_json, '$.payload.text')
+             FROM session_events
+             WHERE session_id = ?1
+               AND json_extract(event_json, '$.event_type') = 'message.appended'
+               AND json_extract(event_json, '$.payload.role') = 'user'
+             ORDER BY sequence ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, Option<String>>(0))?;
+        for row in rows {
+            if let Some(txt) = row? {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Read and re-validate a complete session chain in sequence order.
     pub fn list_session(&self, session_id: &str) -> Result<Vec<SessionEvent>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -854,7 +891,7 @@ impl EventStore {
         for row in rows {
             let raw = row?;
             let previous = output.last();
-            let event = SessionEvent::parse(raw.as_bytes(), previous)?;
+            let event = SessionEvent::parse_with_trusted_prev(raw.as_bytes(), previous)?;
             output.push(event);
         }
         Ok(output)
@@ -863,6 +900,7 @@ impl EventStore {
     /// Read a session's events from the local trusted store without re-serializing and
     /// SHA-256 re-hashing every historical row (10x faster and far less allocation churn during
     /// fallback projections; `list_session` retains full cryptographic verification for audits).
+    /// Strips unread `raw_jsonl_line` blobs in memory only (SQLite canonical rows remain intact).
     pub fn list_session_unchecked_fast(
         &self,
         session_id: &str,
@@ -874,8 +912,9 @@ impl EventStore {
         let mut output = Vec::new();
         for row in rows {
             let raw = row?;
-            let event: SessionEvent = serde_json::from_str(&raw)
+            let mut event: SessionEvent = serde_json::from_str(&raw)
                 .map_err(|e| StoreError::State(format!("invalid stored event JSON: {e}")))?;
+            event.payload.remove("raw_jsonl_line");
             output.push(event);
         }
         Ok(output)
@@ -959,7 +998,7 @@ impl EventStore {
         let mut out = Vec::new();
         for row in rows {
             let raw = row?;
-            let ev = SessionEvent::parse(raw.as_bytes(), prev.as_ref())?;
+            let ev = SessionEvent::parse_with_trusted_prev(raw.as_bytes(), prev.as_ref())?;
             prev = Some(ev.clone());
             out.push(ev);
         }
