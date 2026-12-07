@@ -1734,7 +1734,7 @@ pub fn serve_ipc_unix_with_log(
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
             let hb_now = now_epoch_ms();
-            watchdog.observe_heartbeat(&mut store, hb_now);
+            let cur_rss_kib = watchdog.observe_heartbeat(&mut store, hb_now);
             let active_locks = store
                 .list_active_locks(hb_now, &probe)
                 .map(|v| v.len())
@@ -1752,7 +1752,7 @@ pub fn serve_ipc_unix_with_log(
                     "ipc_handled": handled,
                     "active_locks": active_locks,
                     "deferred_projections": deferred,
-                    "rss_kib": crate::storage_gc::current_process_rss_kib()
+                    "rss_kib": cur_rss_kib
                 }),
             );
             last_heartbeat = std::time::Instant::now();

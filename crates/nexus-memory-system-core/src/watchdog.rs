@@ -1098,7 +1098,8 @@ impl RuntimeWatchdogMonitor {
 
     /// Evaluate periodic 60s heartbeat health invariants: current RSS, %CPU, stuck deferred
     /// projections when GUI is closed, and persistent unresolved conflicts.
-    pub fn observe_heartbeat(&mut self, store: &mut EventStore, now_ms: i64) {
+    /// Returns the sampled current RSS in KiB so callers can log it without a duplicate probe.
+    pub fn observe_heartbeat(&mut self, store: &mut EventStore, now_ms: i64) -> u64 {
         self.drain_background_results(store, now_ms);
         let cfg = store.load_watchdog_config();
 
@@ -1245,6 +1246,7 @@ impl RuntimeWatchdogMonitor {
                     .resolve_watchdog_incidents_by_kind("persistent_conflict_quarantine", now_ms);
             }
         }
+        cur_rss_kib
     }
 
     fn maybe_spawn_auto_report(

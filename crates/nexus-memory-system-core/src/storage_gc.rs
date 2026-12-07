@@ -11,7 +11,9 @@
 //! 4. **SQLite WAL & Memory Reclamation**: Runs `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`,
 //!    and `PRAGMA shrink_memory` so SQLite WAL never grows unboundedly and unused page cache returns to OS.
 
-use crate::adapters::{atomic_write_private, sha256_hex};
+use crate::adapters::{
+    atomic_copy_file_private, atomic_write_private, sha256_hex, streaming_file_sha256,
+};
 use crate::store::{EventStore, StoreError};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -269,8 +271,7 @@ impl EventStore {
             return Ok(None);
         }
         let target_str = target_path.to_string_lossy().into_owned();
-        let bytes = fs::read(target_path)?;
-        let sha = sha256_hex(&bytes);
+        let (sha, size_bytes) = streaming_file_sha256(target_path)?;
 
         // If latest snapshot for `target_path` already has the exact same SHA-256, reuse it (0 growth!)
         let latest: Option<(String, String, i64, String, i64)> = self
@@ -299,7 +300,7 @@ impl EventStore {
         let shard = &sha[..2];
         let bak_path = backups_root.join(shard).join(format!("{sha}.bak"));
         if !bak_path.is_file() {
-            atomic_write_private(&bak_path, &bytes)?;
+            atomic_copy_file_private(target_path, &bak_path)?;
         }
         let bak_str = bak_path.to_string_lossy().into_owned();
         let snap_seed = format!("{target_str}:{sha}:{now_ms}");
@@ -309,14 +310,7 @@ impl EventStore {
             "INSERT OR REPLACE INTO backup_snapshots(
                 snapshot_id, target_path, content_sha256, size_bytes, backup_path, created_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                snap_id,
-                target_str,
-                sha,
-                bytes.len() as i64,
-                bak_str,
-                now_ms
-            ],
+            params![snap_id, target_str, sha, size_bytes as i64, bak_str, now_ms],
         )?;
 
         // Immediately enforce per-target & global byte ceilings so backups NEVER grow unboundedly!
@@ -326,7 +320,7 @@ impl EventStore {
             snapshot_id: snap_id,
             target_path: target_str,
             content_sha256: sha,
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             backup_path: bak_str,
             created_at_ms: now_ms,
         }))
@@ -351,8 +345,7 @@ impl EventStore {
         if !pb.is_file() {
             return Ok(false);
         }
-        let bytes = fs::read(&pb)?;
-        let digest = sha256_hex(&bytes);
+        let (digest, size_bytes) = streaming_file_sha256(&pb)?;
         let now_ms = crate::time_util::now_epoch_ms();
         let _ = self.conn.execute(
             "INSERT INTO sync_echo_guards(native_locator, content_sha256, projected_sequence, recorded_at_ms, content_byte_len)
@@ -361,9 +354,9 @@ impl EventStore {
                 content_sha256 = excluded.content_sha256,
                 recorded_at_ms = excluded.recorded_at_ms,
                 content_byte_len = excluded.content_byte_len",
-            params![target_str, digest, now_ms, bytes.len() as i64],
+            params![target_str, digest, now_ms, size_bytes as i64],
         );
-        atomic_write_private(target_path, &bytes)?;
+        atomic_copy_file_private(&pb, target_path)?;
         Ok(true)
     }
 
@@ -646,7 +639,7 @@ impl EventStore {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .unwrap_or((0, 0, 0));
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        self.shrink_memory();
 
         Ok(MaintenanceGcReport {
             backups_pruned,

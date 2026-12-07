@@ -1720,3 +1720,226 @@ fn bug28_to_32_midline_offset_self_heal_codex_segmented_id_antigravity_db_upgrad
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn streaming_preserve_projections_backups_and_fast_chain_keep_rss_bounded() {
+    let dir = fresh_tmp_dir("streaming_rss_regression");
+    let db_path = dir.join("canonical.sqlite");
+    let backups_root = dir.join("backups");
+    let ws = dir.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().to_string();
+    let now = 1_796_634_000_000i64;
+
+    let mut store = EventStore::open(&db_path).unwrap();
+    let sid = "01a99999-1111-7222-8333-444455556666";
+
+    // Seed a session with 40 turns + large raw_jsonl_line blobs to exercise projection reads,
+    // O(1) title derivation, in-memory raw_jsonl_line stripping, and O(N) chain validation.
+    let mut drafts = Vec::new();
+    for i in 0..40usize {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let mut p = BTreeMap::new();
+        p.insert("role".into(), Value::String(role.into()));
+        p.insert(
+            "text".into(),
+            Value::String(if i == 0 {
+                "Investigate sustained_high_rss watchdog report".into()
+            } else {
+                format!("Turn {i} payload body")
+            }),
+        );
+        p.insert("source_harness".into(), Value::String("claude-code".into()));
+        p.insert(
+            "raw_jsonl_line".into(),
+            Value::String(format!("{{\"pad\":\"{}\"}}", "x".repeat(4096))),
+        );
+        drafts.push(EventDraft {
+            event_id: format!("ev-rss-{i}"),
+            session_id: sid.into(),
+            actor_id: "ingest:claude-code".into(),
+            fencing_token: "1".into(),
+            event_type: "message.appended".into(),
+            recorded_at: format!("2026-12-07T08:{:02}:00Z", i % 60),
+            payload: p,
+        });
+    }
+    for d in drafts {
+        store.append_next(d).unwrap();
+    }
+    // O(1) first_user_message_text title derivation
+    assert_eq!(
+        store.session_title(sid).unwrap().as_deref(),
+        Some("Investigate sustained_high_rss watchdog report")
+    );
+
+    // In-memory `raw_jsonl_line` stripping on `list_session_unchecked_fast` must NOT alter SQLite
+    let fast_events = store.list_session_unchecked_fast(sid).unwrap();
+    assert_eq!(fast_events.len(), 40);
+    assert!(
+        fast_events
+            .iter()
+            .all(|e| !e.payload.contains_key("raw_jsonl_line")),
+        "list_session_unchecked_fast must strip unread raw_jsonl_line blobs in memory"
+    );
+    let verified_events = store.list_session(sid).unwrap();
+    assert_eq!(verified_events.len(), 40);
+    assert!(
+        verified_events
+            .iter()
+            .all(|e| e.payload.contains_key("raw_jsonl_line")),
+        "SQLite canonical storage must retain raw_jsonl_line intact"
+    );
+
+    // 1. Pre-existing Claude Code `.jsonl` WITHOUT trailing newline (tests separator + streaming copy)
+    let cc_path = dir.join("claude").join(format!("{sid}.jsonl"));
+    fs::create_dir_all(cc_path.parent().unwrap()).unwrap();
+    let cc_prefix_line = json!({
+        "type": "user",
+        "uuid": "orig-cc-uuid-1",
+        "sessionId": sid,
+        "cwd": ws_str,
+        "timestamp": "2026-12-07T07:00:00Z",
+        "message": {"role": "user", "content": "x".repeat(512 * 1024)}
+    })
+    .to_string();
+    // Intentionally omit trailing '\n'
+    fs::write(&cc_path, cc_prefix_line.as_bytes()).unwrap();
+    let cc_orig_len = cc_prefix_line.len();
+
+    let cc_rep = store
+        .project_to_claude_code(sid, sid, &cc_path, &ws_str, now)
+        .unwrap();
+    let cc_disk = fs::read(&cc_path).unwrap();
+    assert_eq!(cc_rep.written_bytes, cc_disk.len());
+    assert_eq!(&cc_disk[..cc_orig_len], cc_prefix_line.as_bytes());
+    assert_eq!(cc_disk[cc_orig_len], b'\n');
+    let cc_disk_sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&cc_disk));
+    assert_eq!(cc_rep.content_sha256, cc_disk_sha);
+    // Echo guard must suppress re-ingesting the projected Claude Code file
+    let cc_reingest = store
+        .ingest_jsonl_delta(
+            sid,
+            "claude-code",
+            sid,
+            &cc_path,
+            None,
+            now + 1000,
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert!(cc_reingest.echo_suppressed);
+    assert_eq!(cc_reingest.events_appended, 0);
+
+    // Claude Desktop sibling must reuse current Claude Code transcript via streaming SHA-256
+    // and streaming `ingest_claude_desktop_3p_code` must suppress echo without full-file `fs::read`
+    let cd_rep = store
+        .project_to_claude_desktop_code(
+            sid,
+            "claude-desktop",
+            sid,
+            &cc_path,
+            None,
+            &ws_str,
+            now + 2000,
+        )
+        .unwrap();
+    assert_eq!(cd_rep.content_sha256, cc_rep.content_sha256);
+    assert_eq!(cd_rep.written_bytes, cc_rep.written_bytes);
+    let cd_reingest = store
+        .ingest_claude_desktop_3p_code(
+            sid,
+            "claude-desktop",
+            sid,
+            &cc_path,
+            None,
+            now + 3000,
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert!(cd_reingest.echo_suppressed);
+    assert_eq!(cd_reingest.events_appended, 0);
+
+    // 2. Pre-existing Codex rollout `.jsonl` WITH trailing newline + large prefix
+    let codex_home = dir.join("codex");
+    let codex_rollout = codex_home
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("07")
+        .join(format!("rollout-2026-12-07T07-00-00-{sid}.jsonl"));
+    fs::create_dir_all(codex_rollout.parent().unwrap()).unwrap();
+    let codex_prefix = format!(
+        "{}\n",
+        json!({
+            "timestamp": "2026-12-07T07:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": sid, "cwd": ws_str, "pad": "y".repeat(512 * 1024)}
+        })
+    );
+    fs::write(&codex_rollout, codex_prefix.as_bytes()).unwrap();
+    let codex_rep = store
+        .project_to_codex(
+            sid,
+            sid,
+            &codex_rollout,
+            Some(&codex_home),
+            &ws_str,
+            now + 4000,
+        )
+        .unwrap();
+    let codex_disk = fs::read(&codex_rollout).unwrap();
+    assert_eq!(codex_rep.written_bytes, codex_disk.len());
+    assert_eq!(&codex_disk[..codex_prefix.len()], codex_prefix.as_bytes());
+    let codex_disk_sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&codex_disk));
+    assert_eq!(codex_rep.content_sha256, codex_disk_sha);
+
+    // 3. Streaming pristine backup & streaming restore must produce identical SHA-256 and bytes
+    let gc_policy = nexus_memory_system_core::storage_gc::GcPolicy::default();
+    let bak = store
+        .record_pristine_backup(&codex_rollout, &backups_root, &gc_policy, now + 5000)
+        .unwrap()
+        .expect("backup snapshot created");
+    assert_eq!(bak.content_sha256, codex_rep.content_sha256);
+    assert_eq!(bak.size_bytes, codex_disk.len() as u64);
+    assert_eq!(fs::read(&bak.backup_path).unwrap(), codex_disk);
+    // Corrupt the on-disk target and verify streaming `restore_latest_backup` restores exact bytes
+    fs::write(&codex_rollout, b"corrupted\n").unwrap();
+    assert!(store.restore_latest_backup(&codex_rollout).unwrap());
+    assert_eq!(fs::read(&codex_rollout).unwrap(), codex_disk);
+
+    // 4. O(N) chain verification via `list_session` / `list_session_since` (`parse_with_trusted_prev`)
+    // must still detect tampering in the hash chain
+    let since_events = store.list_session_since(sid, 35).unwrap();
+    assert_eq!(since_events.len(), 5);
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        let ev20: String = raw_conn
+            .query_row(
+                "SELECT event_json FROM session_events WHERE session_id = ?1 AND sequence = 20",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tampered = ev20.replace("Turn 19 payload body", "TAMPERED payload body");
+        raw_conn
+            .execute(
+                "UPDATE session_events SET event_json = ?1 WHERE session_id = ?2 AND sequence = 20",
+                rusqlite::params![tampered, sid],
+            )
+            .unwrap();
+    }
+    assert!(
+        store.list_session(sid).is_err(),
+        "list_session must still reject tampered events in the hash chain!"
+    );
+    assert!(
+        store.list_session_since(sid, 19).is_err(),
+        "list_session_since must still reject tampered events in the hash chain!"
+    );
+
+    // 5. SQLite + OS allocator memory reclaim hook executes cleanly
+    store.shrink_memory();
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -187,6 +187,19 @@ impl SessionEvent {
         Ok(())
     }
     pub fn validate(&self, previous: Option<&SessionEvent>) -> Result<(), ProtocolError> {
+        if let Some(prev) = previous {
+            prev.validate(None)?;
+        }
+        self.validate_with_trusted_prev(previous)
+    }
+
+    /// Validate this event's own shape, canonical hash, and chain linkage against a `previous`
+    /// event that has ALREADY been validated (avoids O(2N) redundant SHA-256 re-hashing when
+    /// scanning contiguous chains in `EventStore::list_session` / `list_session_since`).
+    pub(crate) fn validate_with_trusted_prev(
+        &self,
+        previous: Option<&SessionEvent>,
+    ) -> Result<(), ProtocolError> {
         self.validate_shape()?;
         valid_hash(&self.event_hash, "event_hash")?;
         if self.compute_hash()? != self.event_hash {
@@ -200,7 +213,6 @@ impl SessionEvent {
             ));
         }
         if let Some(prev) = previous {
-            prev.validate(None)?;
             if self.session_id != prev.session_id {
                 return Err(ProtocolError("event chain cannot cross sessions".into()));
             }
@@ -262,6 +274,15 @@ impl SessionEvent {
         let event: Self = serde_json::from_slice(raw)
             .map_err(|e| ProtocolError(format!("invalid event JSON: {e}")))?;
         event.validate(previous)?;
+        Ok(event)
+    }
+    pub(crate) fn parse_with_trusted_prev(
+        raw: &[u8],
+        previous: Option<&SessionEvent>,
+    ) -> Result<Self, ProtocolError> {
+        let event: Self = serde_json::from_slice(raw)
+            .map_err(|e| ProtocolError(format!("invalid event JSON: {e}")))?;
+        event.validate_with_trusted_prev(previous)?;
         Ok(event)
     }
 }
