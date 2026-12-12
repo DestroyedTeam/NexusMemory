@@ -1580,11 +1580,12 @@ impl EventStore {
                     appended += 1;
                 }
             }
-        } else {
+        } else if !drafts.is_empty() {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let tok = crate::coordinator::allocate_next_fencing_token(&tx)?;
+            let tok =
+                crate::coordinator::select_unfenced_write_token(&tx, session_id, now_ms, probe)?;
             let actor_id = format!("ingest:{harness_id}");
             for mut d in drafts {
                 d.actor_id = actor_id.clone();

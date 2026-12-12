@@ -161,6 +161,45 @@ pub(crate) fn allocate_next_fencing_token(tx: &Transaction<'_>) -> Result<String
     Ok(epoch.to_string())
 }
 
+/// Pick a valid fencing token for an unfenced background/ingest write on `session_id`.
+///
+/// If `session_id` currently has a live exclusive lease whose `fencing_token` is still
+/// `>=` the session head event's `fencing_token`, reuse that active lease's token instead
+/// of allocating a higher monotonic epoch. Otherwise an unfenced sibling/mesh backfill
+/// (e.g. during `run_session_mesh_discovery_pass`) would advance `session_events.fencing_token`
+/// past the live lock holder in `session_locks`, causing subsequent `append_fenced` calls by
+/// the valid lease holder to fail with `ProtocolError("stale fencing_token")` until the lease
+/// expires.
+pub(crate) fn select_unfenced_write_token(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    now_ms: i64,
+    probe: &dyn ProcessLivenessProbe,
+) -> Result<String, StoreError> {
+    if let Some(active) = reap_and_promote_in_tx(tx, session_id, now_ms, probe)? {
+        if let Ok(lease_tok) = active.fencing_token.parse::<u64>() {
+            let head_tok: u64 = tx
+                .query_row(
+                    "SELECT CAST(json_extract(event_json, '$.fencing_token') AS TEXT)
+                     FROM session_events
+                     WHERE session_id = ?1
+                     ORDER BY sequence DESC
+                     LIMIT 1",
+                    [session_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if lease_tok >= head_tok {
+                return Ok(active.fencing_token);
+            }
+        }
+    }
+    allocate_next_fencing_token(tx)
+}
+
 fn deterministic_handle(
     prefix: &str,
     session_id: &str,

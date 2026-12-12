@@ -13,7 +13,7 @@
 use crate::adapters::{coalesce_turns_from_events, parse_claude_code_lines, parse_codex_lines};
 use crate::adapters_tier1::parse_pi_lines;
 use crate::coordinator::{
-    allocate_next_fencing_token, reap_and_promote_in_tx, ProcessLivenessProbe, SessionLease,
+    reap_and_promote_in_tx, select_unfenced_write_token, ProcessLivenessProbe, SessionLease,
 };
 use crate::resources::verify_safe_relative_subpath;
 use crate::store::{EventDraft, EventStore, StoreError};
@@ -534,7 +534,7 @@ impl NexusVfsBackend {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
-            let tok = allocate_next_fencing_token(&tx)?;
+            let tok = select_unfenced_write_token(&tx, session_id, now_ms, probe)?;
             let actor = format!("vfs:{caller_harness}");
             for (idx, mut d) in delta.into_iter().enumerate() {
                 d.event_id = format!(
