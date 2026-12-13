@@ -979,25 +979,32 @@ def test_p0_4_t3_live_hard_fence_active_run_guard_and_message_tool_separation(tm
     live_t3_ud = live_t3_root / "userdata"
     with pytest.raises(PermissionError, match="V1 hard fence"):
         assert_not_live_t3_userdata_path(live_t3_ud / "statev2.sqlite")
-    # Case-insensitive APFS bypass & non-existent nested path bypass must ALSO be blocked!
+    # Case-insensitive & dot-dot traversal & non-existent nested path bypasses must ALSO be blocked!
     with pytest.raises(PermissionError, match="V1 hard fence"):
         assert_not_live_t3_userdata_path(Path.home() / ".T3" / "UserData" / "new_sub" / "statev2.sqlite")
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        assert_not_live_t3_userdata_path(Path.home() / "sandbox" / ".." / ".t3" / "userdata" / "statev2.sqlite")
     with pytest.raises(PermissionError, match="V1 hard fence"):
         merge_t3code_threads_batch(live_t3_ud / "statev2.sqlite", [])
     with pytest.raises(PermissionError, match="V1 hard fence"):
         merge_t3code_thread_into_statev2(live_t3_ud / "statev2.sqlite", {})
 
-    # Symlink pointing to live ~/.t3/userdata (even with non-existent tail) must also be blocked unconditionally
-    sym_dir = tmp_path / "sneaky_t3_link"
-    sym_dir.symlink_to(live_t3_root)
-    with pytest.raises(PermissionError, match="V1 hard fence"):
-        assert_not_live_t3_userdata_path(sym_dir / "UserData" / "future" / "statev2.sqlite")
     ws = tmp_path / "t3-ws"
     ws.mkdir()
     bdir = tmp_path / "bundle-t3"
     write_bundle([_rich_graph(ws)], target="t3code", cwd=ws, out=bdir)
-    with pytest.raises(PermissionError, match="V1 hard fence"):
-        apply_bundle(bdir, target_root=sym_dir, apply=False)
+
+    # Symlink pointing to live ~/.t3/userdata (even with non-existent tail) must also be blocked unconditionally
+    sym_dir = tmp_path / "sneaky_t3_link"
+    try:
+        sym_dir.symlink_to(live_t3_root, target_is_directory=True)
+    except OSError:
+        sym_dir = None  # Windows runners without symlink privilege
+    if sym_dir is not None:
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            assert_not_live_t3_userdata_path(sym_dir / "UserData" / "future" / "statev2.sqlite")
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            apply_bundle(bdir, target_root=sym_dir, apply=False)
     with pytest.raises(PermissionError, match="V1 hard fence"):
         apply_bundle(bdir, target_root=live_t3_root, apply=True)
 

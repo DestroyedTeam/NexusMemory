@@ -129,10 +129,7 @@ def collect_degraded_feature_losses(
 
 
 def _normalize_guard_path(path: Path) -> str:
-    norm = os.path.normpath(str(path))
-    if sys.platform in {"darwin", "win32"}:
-        return norm.lower()
-    return norm
+    return os.path.normpath(str(path)).lower()
 
 
 def _path_is_within_guard(candidate: Path, protected_root: Path) -> bool:
