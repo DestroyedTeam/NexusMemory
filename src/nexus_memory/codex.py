@@ -26,6 +26,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -405,7 +406,7 @@ def _parse_thread_from_history_sqlite(
             text = content_text(obj.get("content", obj.get("text", "")))
         elif itype in {"reasoning", "thinking"}:
             role, ev = "thinking", "thinking"
-            value = obj.get("summary", obj.get("content", obj.get("text", "")))
+            value = obj.get("summary") or obj.get("content") or obj.get("text", "")
             text = content_text(value)
         elif itype in {"commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "web_search_call"}:
             role, ev = "tool_call", "tool_use"
@@ -504,7 +505,7 @@ def parse_codex_home(
                     pid = str(row["project_id"])
                     if row["path"]:
                         pname = (projects_by_id.get(pid) or {}).get("name") or Path(row["path"]).name
-                        project_roots.append((str(row["path"]).rstrip("/"), pid, str(pname)))
+                        project_roots.append((_normalize_codex_project_path(row["path"]), pid, str(pname)))
                 # Match longest root prefix first
                 project_roots.sort(key=lambda x: len(x[0]), reverse=True)
             if "thread_sections" in tables:
@@ -530,9 +531,9 @@ def parse_codex_home(
         if pid and pid in projects_by_id:
             return pid, projects_by_id[pid].get("name")
         if cwd:
-            norm = cwd.rstrip("/")
+            norm = _normalize_codex_project_path(cwd)
             for root_p, r_pid, r_name in project_roots:
-                if norm == root_p or norm.startswith(root_p + "/"):
+                if norm == root_p or norm.startswith(root_p.rstrip("/") + "/"):
                     return r_pid, r_name
         return pid, None
 
@@ -876,33 +877,29 @@ def build_codex_rollouts(
         if len(raw_paths) > 1:
             title = f"{title} [branch {branch_index}]"
 
-        # Pre-compute matched tool call IDs so we NEVER emit an unpaired function_call or function_call_output!
-        # Supports both standalone `tool_call`/`tool_result` nodes and Anthropic-style `tool_use` / `tool_result` blocks.
-        call_ids_seen: set[str] = set()
-        output_ids_seen: set[str] = set()
-        for node in path:
-            if node.role == "tool_call" and isinstance(node.content, dict):
-                cid = str(node.content.get("call_id") or node.content.get("id") or "")
-                if cid:
-                    call_ids_seen.add(cid)
-            elif node.role in {"tool_result", "tool"}:
-                if isinstance(node.content, dict):
-                    cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
-                    if cid:
-                        output_ids_seen.add(cid)
-                elif isinstance(node.content, list):
-                    for blk in node.content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                            cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
-                            if cid:
-                                output_ids_seen.add(cid)
-            if isinstance(node.content, list):
-                for blk in node.content:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                        cid = str(blk.get("id") or blk.get("call_id") or "")
-                        if cid:
-                            call_ids_seen.add(cid)
-        paired_call_ids = call_ids_seen & output_ids_seen
+        # Pair each result with one preceding call. A set intersection alone
+        # would also admit duplicate outputs and results preceding their calls.
+        tool_events: dict[int, list[tuple[dict[str, Any], bool, str]]] = {}
+        pending = set()
+        paired = set()
+        for index, node in enumerate(path):
+            result = node.role in {"tool_result", "tool"}
+            if isinstance(node.content, list) and (result or node.role == "assistant"):
+                kind = "tool_result" if result else "tool_use"
+                blocks = [b for b in node.content if isinstance(b, dict) and b.get("type") == kind]
+                if result and not blocks:
+                    blocks = [{}]
+            elif result or node.role == "tool_call":
+                blocks = [node.content if isinstance(node.content, dict) else {}]
+            else:
+                continue
+            for block in blocks:
+                cid = str(block.get("call_id") or block.get("tool_use_id" if result else "id") or "")
+                if cid and not result:
+                    pending.add(cid)
+                elif result and cid in pending:
+                    paired.add(cid)
+                tool_events.setdefault(index, []).append((block, result, cid))
 
         meta_payload: dict[str, Any] = {
             "id": thread_id,
@@ -1022,7 +1019,52 @@ def build_codex_rollouts(
             active_turn_id = None
             last_agent_message = None
 
-        for node in path:
+        emitted_calls = set()
+
+        def emit_tool(block: dict[str, Any], result: bool, cid: str) -> None:
+            nonlocal dropped_unpaired_tools
+            if cid not in paired or result != (cid in emitted_calls):
+                dropped_unpaired_tools += 1
+                return
+            if active_turn_id is None:
+                _open_turn(ts)
+            if result:
+                paired.remove(cid)
+                value = block.get("output", block.get("content", node.text))
+                payload = {
+                    "type": "function_call_output",
+                    "call_id": cid,
+                    "output": value if isinstance(value, str) else json.dumps(value, ensure_ascii=False),
+                }
+                for key in ("exit_code", "exitCode", "is_error", "isError", "status"):
+                    if key in block:
+                        payload[key] = block[key]
+            else:
+                emitted_calls.add(cid)
+                args = block.get("arguments", block.get("input", {}))
+                if isinstance(args, dict):
+                    args = {**{k: block[k] for k in ("command", "cmd", "cwd") if k in block}, **args}
+                payload = {
+                    "type": "function_call",
+                    "call_id": cid,
+                    "name": block.get("name") or "tool",
+                    "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                }
+            _append_rec({"timestamp": ts, "type": "response_item", "payload": payload})
+            if not source_node_ids or source_node_ids[-1] != node.node_id:
+                source_node_ids.append(node.node_id)
+
+        final_indices = set()
+        need_final = True
+        for index in reversed(range(len(path))):
+            node = path[index]
+            if node.role == "user" and node.text.strip():
+                need_final = True
+            elif need_final and node.role == "assistant" and node.text.strip():
+                final_indices.add(index)
+                need_final = False
+
+        for index, node in enumerate(path):
             ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
             last_ts = ts
             ts_ms = _parse_epoch_ms(ts)
@@ -1079,7 +1121,11 @@ def build_codex_rollouts(
                 _append_rec({
                     "timestamp": ts,
                     "type": "response_item",
-                    "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": node.text}], "content": node.text},
+                    "payload": {
+                        "type": "reasoning", "id": f"rs_{uuid.uuid4().hex}",
+                        "summary": [{"type": "summary_text", "text": node.text}],
+                        "content": [{"type": "reasoning_text", "text": node.text}],
+                    },
                 })
                 source_node_ids.append(node.node_id)
             elif node.role == "assistant":
@@ -1087,6 +1133,7 @@ def build_codex_rollouts(
                     if active_turn_id is None:
                         _open_turn(ts)
                     assert active_turn_id is not None
+                    phase = "final_answer" if index in final_indices else "commentary"
                     a_item_id = f"msg_{uuid.uuid4().hex[:24]}"
                     _append_rec(
                         {
@@ -1095,7 +1142,7 @@ def build_codex_rollouts(
                             "payload": {
                                 "type": "agent_message",
                                 "message": node.text,
-                                "phase": "final_answer",
+                                "phase": phase,
                             },
                         }
                     )
@@ -1111,7 +1158,7 @@ def build_codex_rollouts(
                                     "type": "AgentMessage",
                                     "id": a_item_id,
                                     "content": [{"type": "Text", "text": node.text}],
-                                    "phase": "final_answer",
+                                    "phase": phase,
                                 },
                                 "started_at_ms": ts_ms,
                                 "completed_at_ms": ts_ms,
@@ -1128,112 +1175,14 @@ def build_codex_rollouts(
                                 "id": a_item_id,
                                 "role": "assistant",
                                 "content": [{"type": "output_text", "text": node.text, "annotations": [], "logprobs": []}],
-                                "phase": "final_answer",
+                                "phase": phase,
                             },
                         }
                     )
                     last_agent_message = node.text
                     source_node_ids.append(node.node_id)
-                if isinstance(node.content, list):
-                    for blk in node.content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                            cid = str(blk.get("id") or blk.get("call_id") or "")
-                            raw_args = blk.get("input", blk.get("arguments", {}))
-                            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
-                            if cid and cid in paired_call_ids:
-                                _append_rec(
-                                    {
-                                        "timestamp": ts,
-                                        "type": "response_item",
-                                        "payload": {
-                                            "type": "function_call",
-                                            "name": str(blk.get("name") or "tool"),
-                                            "arguments": args_str,
-                                            "call_id": cid,
-                                        },
-                                    }
-                                )
-                                if node.node_id not in source_node_ids:
-                                    source_node_ids.append(node.node_id)
-                            elif cid:
-                                dropped_unpaired_tools += 1
-                                _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_call", "function_call": {"name": str(blk.get("name") or "tool"), "arguments": args_str, "call_id": cid}}})
-            elif node.role == "tool_call" and isinstance(node.content, dict):
-                cid = str(node.content.get("call_id") or node.content.get("id") or "")
-                raw_args = node.content.get("arguments", node.content.get("input", {}))
-                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
-                if cid and cid in paired_call_ids:
-                    _append_rec(
-                        {
-                            "timestamp": ts,
-                            "type": "response_item",
-                            "payload": {
-                                "type": "function_call",
-                                "name": str(node.content.get("name") or "tool"),
-                                "arguments": args_str,
-                                "call_id": cid,
-                            },
-                        }
-                    )
-                    source_node_ids.append(node.node_id)
-                elif cid:
-                    dropped_unpaired_tools += 1
-                    _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_call", "function_call": {"name": str(node.content.get("name") or "tool"), "arguments": args_str, "call_id": cid}}})
-            elif node.role in {"tool_result", "tool"}:
-                emitted_any = False
-                if isinstance(node.content, dict):
-                    cid = str(node.content.get("call_id") or node.content.get("tool_use_id") or "")
-                    out_val = node.content.get("output", node.content.get("content", node.text))
-                    out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                    if cid and cid in paired_call_ids:
-                        _append_rec(
-                            {
-                                "timestamp": ts,
-                                "type": "response_item",
-                                "payload": {
-                                    "type": "function_call_output",
-                                    "call_id": cid,
-                                    "output": out_str,
-                                },
-                            }
-                        )
-                        source_node_ids.append(node.node_id)
-                        emitted_any = True
-                    elif cid:
-                        dropped_unpaired_tools += 1
-                        _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_result", "function_call_output": {"call_id": cid, "output": out_str}}})
-                        emitted_any = True
-                elif isinstance(node.content, list):
-                    for blk in node.content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                            cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
-                            out_val = blk.get("content", blk.get("output", node.text))
-                            out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
-                            if cid and cid in paired_call_ids:
-                                _append_rec(
-                                    {
-                                        "timestamp": ts,
-                                        "type": "response_item",
-                                        "payload": {
-                                            "type": "function_call_output",
-                                            "call_id": cid,
-                                            "output": out_str,
-                                        },
-                                    }
-                                )
-                                emitted_any = True
-                            elif cid:
-                                dropped_unpaired_tools += 1
-                                _append_rec({"timestamp": ts, "type": "event_msg", "payload": {"type": "unpaired_tool_result", "function_call_output": {"call_id": cid, "output": out_str}}})
-                                emitted_any = True
-                    if emitted_any:
-                        source_node_ids.append(node.node_id)
-                if not emitted_any:
-                    # Keep a malformed/unpaired result as a synthetic call id
-                    # rather than silently dropping an observable event.
-                    cid = str((node.content or {}).get("call_id") if isinstance(node.content, dict) else "") or f"nexus-result-{node.node_id}"
-                    _append_rec({"timestamp": ts, "type": "response_item", "payload": {"type": "function_call_output", "call_id": cid, "output": node.text}})
-                    source_node_ids.append(node.node_id)
+            for event in tool_events.get(index, []):
+                emit_tool(*event)
 
         _close_turn(last_ts)
 
@@ -1280,6 +1229,208 @@ def build_codex_rollouts(
             }
         )
     return sessions, losses
+
+
+def _reasoning_strings(value: Any) -> list[str]:
+    parts = value if isinstance(value, list) else [value]
+    return [content_text(part) for part in parts if part]
+
+
+def _tool_history_item(call: dict[str, Any], result: dict[str, Any], cwd: str) -> dict[str, Any]:
+    name = str(call.get("name") or "tool")
+    args = call.get("arguments", call.get("input", {}))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {"input": args}
+    if not isinstance(args, dict):
+        args = {"input": args}
+    output = result.get("output", "")
+    details = output if isinstance(output, dict) else {}
+    if not isinstance(output, str):
+        output = json.dumps(output, ensure_ascii=False)
+    failed = any(
+        obj.get("is_error") or obj.get("isError") or obj.get("status") in ("failed", "error")
+        for obj in (result, details)
+    )
+    code = next(
+        (obj[k] for obj in (result, details) for k in ("exit_code", "exitCode") if obj.get(k) is not None), None
+    )
+    if code is None and (match := re.search(r"(?:Process exited with code|Exit code:)\s*(-?\d+)", output)):
+        code = match[1]
+    exit_code = int(code) if code is not None else int(failed)
+    status = "failed" if failed or exit_code else "completed"
+    if (
+        name.lower() in {"bash", "shell", "run_command", "exec_command", "command_execution"}
+        or {"command", "cmd"} & args.keys()
+    ):
+        cmd = args.get("command") or args.get("cmd") or args.get("input") or name
+        return {
+            "type": "commandExecution",
+            "id": f"exec-{uuid.uuid4()}",
+            "pluginId": None,
+            "scriptPath": None,
+            "command": " ".join(map(str, cmd)) if isinstance(cmd, list) else str(cmd),
+            "cwd": args.get("cwd") or args.get("workdir") or cwd,
+            "processId": None,
+            "source": "unifiedExecStartup",
+            "status": status,
+            "commandActions": [],
+            "aggregatedOutput": output,
+            "exitCode": exit_code,
+            "durationMs": 0,
+        }
+    match = re.fullmatch(r"mcp__(.+?)__(.+)|mcp_([^_]+)_(.+)", name)
+    server, tool = (match[1] or match[3], match[2] or match[4]) if match else ("nexus", name)
+    return {
+        "type": "mcpToolCall",
+        "id": f"mcp-{uuid.uuid4()}",
+        "server": server,
+        "tool": tool,
+        "status": status,
+        "arguments": args,
+        "appContext": None,
+        "pluginId": None,
+        "readOnlyHint": None,
+        "result": {"content": [{"type": "text", "text": output}]},
+        "error": {"message": output} if status == "failed" else None,
+        "durationMs": 0,
+    }
+
+
+def _normalize_codex_project_path(raw_path: str) -> str:
+    if not raw_path or not raw_path.strip():
+        return ""
+    path = os.path.abspath(os.path.expanduser(raw_path))
+    if os.path.exists(path):
+        path = os.path.realpath(path)
+    # The same NexusHub mount can appear under Documents or /Volumes, even offline.
+    alias = Path.home() / "Documents" / "NexusHub"
+    mount = Path("/Volumes/NexusHub")
+    if Path(path).is_relative_to(alias):
+        path = str(mount / Path(path).relative_to(alias))
+    return os.path.realpath(path) if os.path.exists(path) else path
+
+
+def _deterministic_uuid_v7(seed: str, now_ms: int) -> str:
+    bits = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:10], "big")
+    value = (now_ms << 80) | (7 << 76) | (((bits >> 64) & 0xFFF) << 64) | (2 << 62) | (bits & ((1 << 62) - 1))
+    return str(uuid.UUID(int=value))
+
+
+def _insert_codex_row(
+    conn: sqlite3.Connection, table: str, columns: set[str], values: dict[str, Any], conflict: str = ""
+) -> None:
+    fields = [key for key in values if key in columns]
+    conn.execute(
+        f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' * len(fields))}) {conflict}",
+        [values[key] for key in fields],
+    )
+
+
+def _readable_section_name(value: Any) -> str:
+    name = str(value or "").strip()
+    try:
+        uuid.UUID(name)
+    except ValueError:
+        return name
+    return ""
+
+
+class _CodexGlobalState:
+    """Batch changes to the attached settings database inside the state_5 transaction."""
+
+    def __init__(self, conn: sqlite3.Connection, home: Path):
+        self.host = f"local:{home.resolve()}"
+        self.values = {}
+        self.original = {}
+        self.roots = {}
+        for scope, key, raw in conn.execute("""
+            SELECT scope, key, value FROM desktop.settings
+            WHERE (scope='global' AND key IN ('local-projects','project-order','thread-project-assignments',
+                   'app-server-project-id-by-legacy-project-id-by-host'))
+               OR (scope GLOB 'electron-owner-atoms:*' AND key IN
+                   ('unified-sidebar-project-order-v1','sidebar-custom-sections-v3'))
+        """):
+            value = json.loads(raw)
+            self.values[scope, key] = value
+            self.original[scope, key] = json.dumps(value, ensure_ascii=False)
+        for key, project in self.values.get(("global", "local-projects"), {}).items():
+            for root in project.get("rootPaths") or []:
+                if path := _normalize_codex_project_path(root):
+                    self.roots.setdefault(path, project.get("id") or key)
+
+    def project(self, tid: str, pid: str, legacy: str, name: str, root: str, now_ms: int) -> None:
+        self.roots[root] = legacy
+        projects = self.values.setdefault(("global", "local-projects"), {})
+        project = projects.setdefault(legacy, {"id": legacy, "name": name, "createdAt": now_ms})
+        roots = project.setdefault("rootPaths", [])
+        if not any(_normalize_codex_project_path(r) == root for r in roots):
+            roots.append(root)
+        project["updatedAt"] = now_ms
+        hosts = self.values.setdefault(("global", "app-server-project-id-by-legacy-project-id-by-host"), {})
+        hosts.setdefault(self.host, {})
+        for host, mapping in hosts.items():
+            if host.startswith("local:") and _normalize_codex_project_path(
+                host[6:]
+            ) == _normalize_codex_project_path(self.host[6:]):
+                mapping[legacy] = pid
+        order = self.values.setdefault(("global", "project-order"), [])
+        if legacy not in order:
+            order.append(legacy)
+        assignments = self.values.setdefault(("global", "thread-project-assignments"), {})
+        assignments[tid] = {"projectKind": "local", "projectId": legacy}
+        item = f"codex:project:{legacy}"
+        for (_, key), value in self.values.items():
+            if key == "unified-sidebar-project-order-v1" and item not in value:
+                value.append(item)
+
+    def section(self, tid: str, sid: str, name: str) -> None:
+        for (_, key), accounts in self.values.items():
+            if key != "sidebar-custom-sections-v3":
+                continue
+            if not accounts:
+                accounts["local"] = {}
+            for account in accounts.values():
+                if not isinstance(account, dict):
+                    continue
+                sections = account.setdefault("sections", [])
+                section = next(
+                    (
+                        sec
+                        for sec in sections
+                        if (sec.get("hostSectionIds") or {}).get("local") == sid
+                        or sec.get("id") == sid
+                        or (name and sec.get("name") == name)
+                    ),
+                    None,
+                )
+                if section is None:
+                    section = {"id": sid, "name": name, "appearance": None, "hostSectionIds": {"local": sid}}
+                    sections.append(section)
+                if name and not _readable_section_name(section.get("name")):
+                    section["name"] = name
+                section["hostSectionIds"] = {**(section.get("hostSectionIds") or {}), "local": sid}
+                items = section.get("itemKeys") or []
+                section["itemKeys"] = list(dict.fromkeys([*items, f"codex:thread:local:{tid}"]))
+                order = account.setdefault("sectionOrder", [])
+                if section["id"] not in order:
+                    order.append(section["id"])
+                account.setdefault("threadHostIds", {})[tid] = "local"
+
+    def flush(self, conn: sqlite3.Connection) -> bool:
+        changed = False
+        for (scope, key), value in self.values.items():
+            raw = json.dumps(value, ensure_ascii=False)
+            if self.original.get((scope, key)) == raw:
+                continue
+            if (scope, key) in self.original:
+                conn.execute("UPDATE desktop.settings SET value=? WHERE scope=? AND key=?", (raw, scope, key))
+            else:
+                conn.execute("INSERT INTO desktop.settings(scope,key,value) VALUES(?,?,?)", (scope, key, raw))
+            changed = True
+        return changed
 
 
 def merge_codex_state5_and_history_batch(
@@ -1348,24 +1499,36 @@ def merge_codex_state5_and_history_batch(
         first_user = ""
         turns: list[dict[str, Any]] = []
         cur_turn: dict[str, Any] | None = None
+        outputs = {}
+        for record in objs:
+            payload = record.get("payload")
+            if record.get("type") == "response_item" and isinstance(payload, dict) and payload.get("call_id"):
+                if payload.get("type") in {"function_call_output", "custom_tool_call_output"}:
+                    outputs.setdefault(payload["call_id"], []).append(payload)
         for idx, obj in enumerate(objs):
             if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
                 p = obj["payload"]
                 pt = str(p.get("type") or "")
-                if pt in {"reasoning", "function_call", "function_call_output", "custom_tool_call", "web_search_call"}:
+                if pt in {"reasoning", "function_call", "custom_tool_call", "web_search_call"}:
+                    if pt == "reasoning":
+                        item = {"type": "reasoning", "id": p.get("id") or f"rs_{uuid.uuid4().hex}",
+                                "summary": _reasoning_strings(p.get("summary")),
+                                "content": _reasoning_strings(p.get("content"))}
+                    elif pt == "web_search_call":
+                        item = {**p, "type": "dynamicToolCall", "id": p.get("id") or str(uuid.uuid4())}
+                    else:
+                        matches = outputs.get(p.get("call_id"))
+                        if not matches:
+                            continue
+                        item = _tool_history_item(p, matches.pop(0), cwd)
                     if cur_turn is None:
                         turn_id = str(uuid.uuid4())
                         cur_turn = {"turn_id": turn_id, "rollout_ordinal": idx, "rollout_byte_offset": byte_offsets[idx][0], "rollout_end_ordinal": idx, "rollout_end_byte_offset": byte_offsets[idx][1], "started_at": int(now_ms / 1000), "completed_at": int(now_ms / 1000), "duration_ms": 0, "first_user_item_id": "", "final_agent_item_id": None, "items": []}
-                    item_id = str(p.get("id") or p.get("call_id") or uuid.uuid4())
-                    if pt == "reasoning":
-                        item_type = "reasoning"
-                    elif pt in {"web_search_call"}:
-                        item_type = "dynamicToolCall"
-                    elif pt in {"function_call", "custom_tool_call"}:
-                        item_type = "commandExecution" if str(p.get("name") or "").lower() in {"bash", "shell", "run_command", "exec_command", "command_execution"} else "mcpToolCall"
-                    else:
-                        item_type = "commandExecution"
-                    cur_turn["items"].append({"item_id": item_id, "rollout_ordinal": idx, "created_at_ms": now_ms, "started_at_ms": now_ms, "completed_at_ms": now_ms, "item_type": item_type, "item_json": json.dumps({**p, "type": item_type}, ensure_ascii=False)})
+                    cur_turn["items"].append({
+                        "item_id": item["id"], "rollout_ordinal": idx, "created_at_ms": now_ms,
+                        "started_at_ms": now_ms, "completed_at_ms": now_ms, "item_type": item["type"],
+                        "item_json": json.dumps(item, ensure_ascii=False),
+                    })
                 continue
             if obj.get("type") != "event_msg" or not isinstance(obj.get("payload"), dict):
                 continue
@@ -1416,7 +1579,8 @@ def merge_codex_state5_and_history_batch(
                     })
                 elif itype == "AgentMessage":
                     text_val = "".join(str(c.get("text") or "") for c in (it.get("content") or []) if isinstance(c, dict))
-                    cur_turn["final_agent_item_id"] = it_id
+                    if it.get("phase") != "commentary":
+                        cur_turn["final_agent_item_id"] = it_id
                     cur_turn["items"].append({
                         "item_id": it_id,
                         "rollout_ordinal": idx,
@@ -1428,7 +1592,7 @@ def merge_codex_state5_and_history_batch(
                             "type": "agentMessage",
                             "id": it_id,
                             "text": text_val,
-                            "phase": "final_answer",
+                            "phase": it.get("phase") or "final_answer",
                             "memoryCitation": None,
                             "delivery": None,
                         }, ensure_ascii=False),
@@ -1445,6 +1609,7 @@ def merge_codex_state5_and_history_batch(
 
         parsed_entries.append({
             "thread_id": tid,
+            "meta": sm0,
             "rollout_path": str(rp.resolve()),
             "cwd": cwd,
             "title": title,
@@ -1455,62 +1620,141 @@ def merge_codex_state5_and_history_batch(
         })
 
     state5_count = 0
+    global_state_updated = False
     if state5.is_file() and parsed_entries:
         conn = sqlite3.connect(str(state5), timeout=5.0)
         try:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            desktop = home / ".codex-global-state.sqlite"
+            attached = desktop.is_file()
+            if attached:
+                conn.execute("ATTACH DATABASE ? AS desktop", (str(desktop),))
+            conn.execute("BEGIN IMMEDIATE")
+            state5_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            schema = {
+                table: {r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")}
+                for table in ("threads", "projects", "project_roots", "thread_sections")
+                if table in state5_tables
+            }
+            cols = schema.get("threads", set())
             if {"id", "rollout_path", "cwd"} <= cols:
-                proj_map: list[tuple[str, str]] = []
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'").fetchone():
-                    for pid, ppath in conn.execute("SELECT project_id, path FROM project_roots"):
-                        if ppath:
-                            proj_map.append((str(pid), str(ppath)))
-                conn.execute("BEGIN IMMEDIATE")
+                settings = None
+                if attached and {"scope", "key", "value"} <= {
+                    r[1] for r in conn.execute("PRAGMA desktop.table_info(settings)")
+                }:
+                    settings = _CodexGlobalState(conn, home)
+                roots = {}
+                paths = {}
+                if "project_roots" in schema:
+                    for pid, path in conn.execute("SELECT project_id, path FROM project_roots"):
+                        if canon := _normalize_codex_project_path(path):
+                            roots.setdefault(canon, pid)
+                            paths.setdefault(pid, canon)
+                names = dict(conn.execute("SELECT id,name FROM projects")) if "projects" in schema else {}
+                legacy_ids = {}
+                if "project_idempotency_keys" in state5_tables:
+                    for pid, key in conn.execute(
+                        "SELECT project_id,key FROM project_idempotency_keys ORDER BY created_at_ms"
+                    ):
+                        legacy_ids.setdefault(pid, key)
                 for ent in parsed_entries:
-                    matched_pid = None
-                    try:
-                        ent_canon = str(Path(ent["cwd"]).resolve()) if ent["cwd"] else ""
-                    except OSError:
-                        ent_canon = ent["cwd"]
-                    for pid, ppath in proj_map:
-                        try:
-                            p_canon = str(Path(ppath).resolve())
-                        except OSError:
-                            p_canon = ppath
-                        if ppath == ent["cwd"] or (ent_canon and p_canon == ent_canon):
-                            matched_pid = pid
-                            break
-                    # Writers place source-qualified Project/Section metadata in
-                    # session_meta.  Materialize the native registry rows when a
-                    # target fixture did not already contain them.
-                    try:
-                        first_obj = json.loads(Path(ent["rollout_path"]).read_text(encoding="utf-8").splitlines()[0])
-                        sm = first_obj.get("payload") if isinstance(first_obj, dict) else {}
-                    except (OSError, ValueError, IndexError):
-                        sm = {}
-                    source_pid = str((sm or {}).get("project_id") or "").strip()
-                    source_pname = str((sm or {}).get("project_name") or Path(ent["cwd"]).name or source_pid or "Project")
-                    if source_pid and "projects" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
-                        pcols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
-                        vals = {"id": source_pid, "name": source_pname}
-                        active = [k for k in vals if k in pcols]
-                        if active:
-                            conn.execute(f"INSERT OR IGNORE INTO projects ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
-                        if "project_roots" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table")}:
-                            rcols = {r[1] for r in conn.execute("PRAGMA table_info(project_roots)")}
-                            rv = {"project_id": source_pid, "path": ent["cwd"]}
-                            ra = [k for k in rv if k in rcols]
-                            if ra:
-                                conn.execute(f"INSERT OR IGNORE INTO project_roots ({','.join(ra)}) VALUES ({','.join('?' for _ in ra)})", [rv[k] for k in ra])
-                        matched_pid = matched_pid or source_pid
-                    section_id = str((sm or {}).get("section_id") or "").strip()
-                    section_name = str((sm or {}).get("section_name") or section_id).strip()
-                    if section_id and "thread_sections" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table")}:
-                        scols = {r[1] for r in conn.execute("PRAGMA table_info(thread_sections)")}
-                        sv = {"id": section_id, "name": section_name}
-                        sa = [k for k in sv if k in scols]
-                        if sa:
-                            conn.execute(f"INSERT OR IGNORE INTO thread_sections ({','.join(sa)}) VALUES ({','.join('?' for _ in sa)})", [sv[k] for k in sa])
+                    sm = ent["meta"]
+                    tid = ent["thread_id"]
+                    existing = {}
+                    fields = [k for k in ("project_id", "thread_section_id") if k in cols]
+                    if fields:
+                        row = conn.execute(f"SELECT {','.join(fields)} FROM threads WHERE id=?", (tid,)).fetchone()
+                        if row:
+                            existing = dict(zip(fields, row))
+                    source_pid = str(sm.get("project_id") or "").strip()
+                    root = _normalize_codex_project_path(ent["cwd"])
+                    if not root and source_pid:
+                        root = paths.get(source_pid, "")
+                        if not root and settings:
+                            root = next(
+                                (path for path, legacy in settings.roots.items() if legacy == source_pid), ""
+                            )
+                    matched_pid = existing.get("project_id") or roots.get(root)
+                    if not root:
+                        matched_pid = matched_pid or (
+                            source_pid if source_pid in names or source_pid in paths else None
+                        )
+                    if matched_pid and roots.get(root) != matched_pid:
+                        root = paths.get(matched_pid, "")
+                    pname = str(sm.get("project_name") or Path(root).name or source_pid or "Project")
+                    if root and not matched_pid and {"projects", "project_roots"} <= state5_tables:
+                        matched_pid = _deterministic_uuid_v7(root, now_ms)
+                        position = (
+                            conn.execute("SELECT COALESCE(MAX(position), -1)+1 FROM projects").fetchone()[0]
+                            if "position" in schema["projects"]
+                            else 0
+                        )
+                        _insert_codex_row(
+                            conn,
+                            "projects",
+                            schema["projects"],
+                            {
+                                "id": matched_pid,
+                                "name": pname,
+                                "metadata": "{}",
+                                "position": position,
+                                "created_at_ms": now_ms,
+                                "updated_at_ms": now_ms,
+                            },
+                        )
+                        position = (
+                            conn.execute(
+                                "SELECT COALESCE(MAX(position), -1)+1 FROM project_roots WHERE project_id=?",
+                                (matched_pid,),
+                            ).fetchone()[0]
+                            if "position" in schema["project_roots"]
+                            else 0
+                        )
+                        _insert_codex_row(
+                            conn,
+                            "project_roots",
+                            schema["project_roots"],
+                            {
+                                "project_id": matched_pid,
+                                "position": position,
+                                "path": root,
+                            },
+                        )
+                        roots[root] = matched_pid
+                        paths[matched_pid] = root
+                        names[matched_pid] = pname
+                    if matched_pid and root:
+                        legacy = (settings.roots.get(root) if settings else None) or legacy_ids.get(matched_pid)
+                        legacy = legacy or "local-" + hashlib.sha256(root.encode()).hexdigest()[:32]
+                        if "project_idempotency_keys" in state5_tables:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO project_idempotency_keys(key,project_id,created_at_ms) VALUES(?,?,?)",
+                                (legacy, matched_pid, now_ms),
+                            )
+                            legacy_ids.setdefault(matched_pid, legacy)
+                        if settings:
+                            settings.project(
+                                tid, matched_pid, legacy, names.get(matched_pid) or pname, root, now_ms
+                            )
+                    incoming = str(sm.get("section_id") or "").strip()
+                    section_id = existing.get("thread_section_id") or incoming
+                    section_name = _readable_section_name(sm.get("section_name")) if section_id == incoming else ""
+                    if section_id and "thread_sections" in schema:
+                        if section_name:
+                            _insert_codex_row(
+                                conn,
+                                "thread_sections",
+                                schema["thread_sections"],
+                                {"id": section_id, "name": section_name, "appearance": None},
+                                "ON CONFLICT(id) DO UPDATE SET name = CASE WHEN excluded.name != '' AND excluded.name != excluded.id "
+                                "THEN excluded.name ELSE thread_sections.name END",
+                            )
+                        else:
+                            row = conn.execute(
+                                "SELECT name FROM thread_sections WHERE id=?", (section_id,)
+                            ).fetchone()
+                            section_name = _readable_section_name(row[0]) if row else ""
+                    if section_id and settings:
+                        settings.section(tid, section_id, section_name)
                     sec = now_ms // 1000
                     col_vals: dict[str, Any] = {
                         "id": ent["thread_id"],
@@ -1541,18 +1785,49 @@ def merge_codex_state5_and_history_batch(
                         col_vals["project_id"] = matched_pid
                     if section_id:
                         col_vals["thread_section_id"] = section_id
+                        col_vals["section_entered_at_ms"] = now_ms
+                        if {"thread_section_id", "section_position"} <= cols:
+                            col_vals["section_position"] = conn.execute(
+                                "SELECT COALESCE(MAX(section_position), -1)+1 FROM threads WHERE thread_section_id=?",
+                                (section_id,),
+                            ).fetchone()[0]
                     if profile["creator_user_id"]:
                         col_vals["creator_user_id"] = profile["creator_user_id"]
                     if profile["creator_account_id"]:
                         col_vals["creator_account_id"] = profile["creator_account_id"]
-                    active_cols = [c for c in col_vals if c in cols]
-                    ph = ",".join("?" * len(active_cols))
-                    upd = ",".join(f"{c}=excluded.{c}" for c in active_cols if c != "id")
-                    conn.execute(
-                        f"INSERT INTO threads ({','.join(active_cols)}) VALUES ({ph}) ON CONFLICT(id) DO UPDATE SET {upd}",
-                        [col_vals[c] for c in active_cols],
+                    refresh = {
+                        "rollout_path",
+                        "updated_at",
+                        "updated_at_ms",
+                        "recency_at",
+                        "recency_at_ms",
+                        "history_mode",
+                    }
+                    preserve = {
+                        "title",
+                        "first_user_message",
+                        "preview",
+                        "model",
+                        "name",
+                        "project_id",
+                        "thread_section_id",
+                        "section_position",
+                        "section_entered_at_ms",
+                    }
+                    updates = []
+                    for field in col_vals:
+                        if field not in cols:
+                            continue
+                        if field in refresh:
+                            updates.append(f"{field}=excluded.{field}")
+                        elif field in preserve:
+                            updates.append(f"{field}=COALESCE(NULLIF(threads.{field}, ''), excluded.{field})")
+                    _insert_codex_row(
+                        conn, "threads", cols, col_vals, "ON CONFLICT(id) DO UPDATE SET " + ",".join(updates)
                     )
                     state5_count += 1
+                if settings:
+                    global_state_updated = settings.flush(conn)
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         finally:
@@ -1608,7 +1883,7 @@ def merge_codex_state5_and_history_batch(
         finally:
             conn.close()
 
-    return {"state5_upserted": state5_count, "history_upserted": hist_count}
+    return {"state5_upserted": state5_count, "history_upserted": hist_count, "global_state_updated": global_state_updated}
 
 
 def _message_payload(record_type: Any, payload: dict[str, Any]) -> tuple[str | None, Any, str]:

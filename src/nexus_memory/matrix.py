@@ -6,11 +6,26 @@ is computed from authoritative schema descriptors — never guessed by an LLM at
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from typing import Any
 
-from .model import HarnessDescriptor
+from .model import HarnessDescriptor as _BaseHarnessDescriptor
 
-HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
+
+@dataclass(frozen=True, slots=True)
+class HarnessCapability(_BaseHarnessDescriptor):
+    """Extended capability descriptor adding governance `tier` and `experimental_write` flags."""
+
+    tier: str = "tier_b"  # tier_a | tier_b | tier_c | read_only
+    experimental_write: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+HarnessDescriptor = HarnessCapability
+
+HARNESS_CATALOG: tuple[HarnessCapability, ...] = (
     HarnessDescriptor(
         id="chatgpt-export",
         display_name="ChatGPT Export (JSON / ZIP)",
@@ -27,6 +42,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_skills=False,
         native_mcp=False,
         api_key_gateway_compatible=False,
+        tier="read_only",
+        experimental_write=False,
         notes="Offline export reader: preserves full mapping DAG, fork points, interruptions, ZIP binary assets (SHA-256), links, and explicit Projects/Sections.",
     ),
     HarnessDescriptor(
@@ -46,6 +63,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="E5 verified on real Codex 0.172.0: streams .jsonl/.jsonl.zst, joins state_5.sqlite + thread_history_1.sqlite; writer emits native task_started + item_completed (UserMessage/AgentMessage) + task_complete + paired function_call/output, verified with live `codex migrate-rollouts --apply` (populated title, first_user_message, thread_turns & thread_items).",
     ),
     HarnessDescriptor(
@@ -65,6 +84,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Shares ~/.codex/sessions rollout store with Codex CLI (full bidirectional Read+Write via `--to codex`) + preserves sidebar Sections separately from Projects.",
     ),
     HarnessDescriptor(
@@ -84,6 +105,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Primary Lane 4 (E5 verified): live `claude 2.1.332 -p --resume` verified across multi-hop relays with strict alternating-role coalescing & `~/.claude/sessions/` coexistence auto-detection.",
     ),
     HarnessDescriptor(
@@ -103,6 +126,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Primary Lane 1 (E4 aligned to Claude.app 7.37095.0): local sessions under Claude-3p/local-agent-mode-sessions/<ant-did>/<org>/local_<uuid>/ (mode=chat). Staged without private HMAC.",
     ),
     HarnessDescriptor(
@@ -122,6 +147,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Primary Lane 2 (E4 aligned to Claude.app 7.37095.0): local sessions under Claude-3p/local-agent-mode-sessions/<ant-did>/<org>/local_<uuid>/ (mode=cowork, audit.jsonl or embedded .claude/projects, todos, uploads, outputs). Never symlinked to claude-code-sessions.",
     ),
     HarnessDescriptor(
@@ -141,6 +168,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Primary Lane 3 (E4 dual-key verified on Claude.app 7.37095.0): dual-key join between Claude-3p/claude-code-sessions index and ~/.claude/projects/<encoded-cwd>/<cliSessionId>.jsonl.",
     ),
     HarnessDescriptor(
@@ -159,6 +188,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_skills=False,
         native_mcp=False,
         api_key_gateway_compatible=False,
+        tier="read_only",
+        experimental_write=False,
         notes="Explicitly OUT OF API-KEY GATEWAY SCOPE: requires claude.ai account auth; Enterprise Compliance API excludes API-key/3P Code sessions.",
     ),
     HarnessDescriptor(
@@ -178,6 +209,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="E5 verified on real opencode 2.4.1 (`session list` + `session export`): reads `opencode.db` (v1/v2) & split `storage/`; batch-merges `session_v2`/`session_message` with git root project ID.",
     ),
     HarnessDescriptor(
@@ -197,6 +230,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=False,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E5 verified with live `pi 0.73.0 --export` & Claude Code resume: native tree-DAG JSONL (`id`/`parentId`) preserves multi-branch topology inside one file.",
     ),
     HarnessDescriptor(
@@ -210,12 +245,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E5 verified on official `@deepseek-ai/dsh@0.2.2-rc.5` (`Session.fromRestore` + `decodeCurrentGeneration`): reads/writes V4 `sessions/<projectKey>/<id>/session.v4.jsonl[.zstd]` (2-frame checksummed Zstd) + legacy V4>V2 JSONL.",
     ),
     HarnessDescriptor(
@@ -229,12 +266,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="Bidirectional SQLite `state.vscdb` (`cursorDiskKV`: composerData/bubbleId) reader & atomic writer + .cursor/skills + .cursor/mcp.json.",
     ),
     HarnessDescriptor(
@@ -248,12 +287,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_c",
+        experimental_write=True,
         notes="Legacy/best-effort support (rebranded into Devin Desktop): bidirectional Cascade JSON (`cascade/<id>.json`) read/write + skills + mcp_config.json + .windsurfrules.",
     ),
     HarnessDescriptor(
@@ -267,12 +308,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=False,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E4 verified on real `cline 3.0.75 history --json`: reads & writes `data/db/sessions.db` + `data/tasks/<id>/{api_conversation_history,ui_messages}.json` + legacy `tasks/` + skills + MCP.",
     ),
     HarnessDescriptor(
@@ -286,12 +329,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="E5 verified with live `gemini 0.33.1 --list-sessions`: read + write `tmp/<slug>/chats/session-*.json` + `.project_root` + `projects.json` + ~/.gemini/skills (incl. symlinked skill folders) + settings.json MCP + GEMINI.md.",
     ),
     HarnessDescriptor(
@@ -311,6 +356,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="Full bidirectional `brain/<conv-id>/.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` + `metadata.json` read & write (protected by 0600 backup & pristine rollback); E5 verified live continuation into Claude & Codex; skills deployed in copy mode.",
     ),
     HarnessDescriptor(
@@ -324,12 +371,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E4 verified on real `goose 1.61.1 session list & export`: reads & writes `sessions/sessions.db` (schema v18) + legacy `sessions/<id>.jsonl` + skills.",
     ),
     HarnessDescriptor(
@@ -348,6 +397,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_skills=False,
         native_mcp=False,
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E4 verified on real `aider 0.86.2 --restore-chat-history`: reads & writes `.aider.chat.history[.sid].md` markdown turns with multi-line `#### ` prompt fidelity, CLI startup banner / `--api-key` scrubbing, and unique multi-branch source IDs.",
     ),
     HarnessDescriptor(
@@ -361,12 +412,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E4 verified with real `cn 1.5.47 ls --json` across 14-hop CLI relay: reads & writes `sessions/sessions.json` + `<id>.json` + sanitized `mcp.json`.",
     ),
     HarnessDescriptor(
@@ -380,12 +433,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_b",
+        experimental_write=False,
         notes="E4 verified on `Zed 1.30.2` schema (`threads/threads.db` `json`/`zstd` + SQLite integrity & FK checks) + sanitized `mcp.json` + skills.",
     ),
     HarnessDescriptor(
@@ -399,12 +454,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=True,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_a",
+        experimental_write=False,
         notes="E5 verified on real WorkBuddy 5.11.3 (`workbuddy.db` 42-col `sessions` + `workspaces` + `projects/<encoded-cwd>/<id>.jsonl` with `<user_query>` unwrapping & paired tools) + skills + MCP.",
     ),
     HarnessDescriptor(
@@ -424,6 +481,8 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="read_only",
+        experimental_write=False,
         notes="E5 verified with live `t3 v0.1.13` (`t3 serve` HTTP 200, 69/69 tables & 119/119 migrations): native batch-merge & read on `~/.t3/userdata/statev2.sqlite` (`projection_projects`, `orchestration_v2_projection_*`, `orchestration_events`, `tags`, and subagent `lineage`).",
     ),
     HarnessDescriptor(
@@ -437,12 +496,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_c",
+        experimental_write=True,
         notes="E5 verified on real `kiro-cli 3.6.2` & `Kiro.app 1.5.49`: full 8-table + `migrations` (v0..10) `data.sqlite3` (`conversations_v2`) + `sessions/cli/<id>.jsonl` + steering/MCP.",
     ),
     HarnessDescriptor(
@@ -456,12 +517,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_c",
+        experimental_write=True,
         notes="E4 verified with real `amp` CLI (`amp threads import detect`): reads & writes `~/.local/share/amp/threads/<id>.json` thread JSON with strict role alternation.",
     ),
     HarnessDescriptor(
@@ -475,12 +538,14 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_c",
+        experimental_write=True,
         notes="Read + write Trae trajectory JSON preserving workspace & alternating turns.",
     ),
     HarnessDescriptor(
@@ -494,17 +559,19 @@ HARNESS_CATALOG: tuple[HarnessDescriptor, ...] = (
         native_branch_dag=False,
         native_projects=True,
         native_sections=False,
-        native_tool_events=True,
+        native_tool_events=False,
         native_attachments=False,
         native_skills=True,
         native_mcp=True,
         skill_deploy_mode="copy",
         api_key_gateway_compatible=True,
+        tier="tier_c",
+        experimental_write=True,
         notes="Honest boundary (Warp 0.2026.11): Warp.app `warp.sqlite` `agent_conversations` stores cloud `server_conversation_token` pointers (server-hosted). Nexus reads local `ai_queries`/metadata (token-redacted) and writes portable `~/.warp/sessions/*.json` local archives + `.mcp.json` (not resumable in Warp cloud).",
     ),
 )
 
-HARNESS_BY_ID: dict[str, HarnessDescriptor] = {h.id: h for h in HARNESS_CATALOG}
+HARNESS_BY_ID: dict[str, HarnessCapability] = {h.id: h for h in HARNESS_CATALOG}
 HARNESS_ALIASES: dict[str, str] = {
     "continue-zed-kiro": "continue",
 }
@@ -535,11 +602,25 @@ def evaluate_pair(source_id: str, target_id: str) -> dict[str, Any]:
             return "native_preserved"
         return sidecar_fallback
 
+    warnings: list[str] = []
+    if dst.experimental_write:
+        warnings.append(
+            f"Target '{dst.id}' uses a Tier-C experimental local archive write format; full lossless session graph is preserved in portable.json."
+        )
+    if dst.id == "t3code":
+        warnings.append(
+            "Live ~/.t3/userdata/ is strictly read-only (V1 hard fence); direct SQLite merge is permitted only in isolated offline/sandbox directories."
+        )
+
     return {
         "source": src.id,
         "target": dst.id,
         "overall_mode": status,
+        "tiers": {"source": src.tier, "target": dst.tier},
+        "target_tier": dst.tier,
+        "experimental_write": dst.experimental_write,
         "evidence_levels": {"source": src.evidence_level, "target": dst.evidence_level},
+        "warnings": warnings,
         "object_fidelity": {
             "projects_workspaces": dim(src.native_projects, dst.native_projects, "preserved_in_portable_hierarchy_and_handoff"),
             "section_groups": dim(src.native_sections, dst.native_sections, "preserved_in_portable_hierarchy_no_target_section_api"),

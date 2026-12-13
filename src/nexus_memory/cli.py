@@ -112,6 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--config", type=Path, default=None)
     p_app.add_argument("--allow-cloud-sync-path", type=Path, default=None)
     p_app.add_argument(
+        "--experimental",
+        action="store_true",
+        help="explicitly opt in to writing Tier-C experimental targets into a live user home directory",
+    )
+    p_app.add_argument(
         "--cleanup-backup-after-verify",
         action="store_true",
         help="immediately remove pre-apply .tar.gz backup once post-write readback verification succeeds",
@@ -266,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_instructions=bool(args.include_instructions or args.include_resources),
                 gate_config=gate_cfg,
                 allow_cloud_sync_path=args.allow_cloud_sync_path,
+                allow_experimental=args.experimental,
                 cleanup_backup_after_verify=args.cleanup_backup_after_verify,
                 auto_prune_keep=args.keep_backups if args.keep_backups > 0 else None,
             )

@@ -49,7 +49,8 @@ from .harnesses_extended import (
     build_windsurf_sessions,
     build_workbuddy_sessions,
 )
-from .model import ConversationGraph, FidelityReport, ResourceBundle
+from .matrix import HARNESS_BY_ID
+from .model import ConversationGraph, FidelityReport, MessageNode, ResourceBundle
 from .resources import stage_resources_to_bundle
 from .security import (
     atomic_write_bytes,
@@ -117,15 +118,47 @@ def preview(
     return manifest
 
 
+def _is_tool_event_node(n: MessageNode) -> bool:
+    if n.role in {"tool_call", "tool_result", "tool"} or n.event_type in {
+        "tool_use",
+        "tool_result",
+        "command_execution",
+        "dynamic_tool",
+    }:
+        return True
+    if isinstance(n.content, list):
+        return any(
+            isinstance(b, dict) and b.get("type") in {"tool_use", "tool_result", "toolCall"}
+            for b in n.content
+        )
+    return False
+
+
+def _target_capability_for_lane(target: str) -> Any:
+    if target == "codex":
+        return HARNESS_BY_ID.get("codex-cli")
+    if target == "claude-desktop-3p-all":
+        return HARNESS_BY_ID.get("claude-desktop-3p-code")
+    return HARNESS_BY_ID.get(target)
+
+
 def _compute_fidelity(
     conversations: list[ConversationGraph],
     hierarchy: dict[str, Any],
     native_sessions: list[dict[str, Any]],
     target: str,
     resources: ResourceBundle | None,
+    losses: list[dict[str, Any]] | None = None,
 ) -> FidelityReport:
     total_nodes = sum(len(g.nodes) for g in conversations)
     projected_nodes = sum(len(s.get("source_node_ids", ())) for s in native_sessions)
+    total_unique_keys = {(g.source_id, n.node_id) for g in conversations for n in g.nodes}
+    projected_unique_keys = {
+        (str(s.get("source_id") or ""), str(nid))
+        for s in native_sessions
+        for nid in s.get("source_node_ids", ())
+    }
+    dropped_node_count = 0 if target == "portable" else len(total_unique_keys - projected_unique_keys)
     total_branches = sum(len(g.branch_paths()) for g in conversations)
     total_fork_points = sum(len(g.fork_points()) for g in conversations)
     total_assets = sum(len(g.assets) for g in conversations)
@@ -133,8 +166,22 @@ def _compute_fidelity(
     missing_assets = sum(1 for g in conversations for a in g.assets if a.disposition == "missing_in_export")
     total_links = sum(len(g.links) for g in conversations)
     interruptions = sum(int(g.metadata.get("interruption_count") or 0) for g in conversations)
-    tool_nodes = sum(1 for g in conversations for n in g.nodes if n.role in {"tool_call", "tool_result"} or n.event_type in {"tool_use", "tool_result"})
+    tool_nodes = sum(1 for g in conversations for n in g.nodes if _is_tool_event_node(n))
     subagent_nodes = sum(1 for g in conversations for n in g.nodes if n.parent_tool_use_id)
+
+    cap = _target_capability_for_lane(target)
+    has_tool_losses = any(
+        isinstance(item, dict) and item.get("feature") == "tool_calls_and_results"
+        for item in (losses or ())
+    )
+    if tool_nodes == 0:
+        tool_event_fidelity = "not_applicable_no_tool_events"
+    elif target == "portable":
+        tool_event_fidelity = "preserved_in_portable_canonical"
+    elif (cap is None or cap.native_tool_events) and not has_tool_losses:
+        tool_event_fidelity = "native_preserved"
+    else:
+        tool_event_fidelity = "preserved_in_portable_sidecar" 
 
     native_branch_dag = target in {"pi", "portable"}
     res_counts = resources.summary_counts() if resources else {}
@@ -183,7 +230,9 @@ def _compute_fidelity(
         message_event_fidelity={
             "source_nodes_total": total_nodes,
             "projected_native_nodes": projected_nodes,
+            "dropped_node_count": dropped_node_count,
             "tool_event_nodes": tool_nodes,
+            "tool_event_fidelity": tool_event_fidelity,
             "subagent_nested_nodes": subagent_nodes,
             "interruption_events": interruptions,
             "unique_links_extracted": total_links,
@@ -477,12 +526,17 @@ def _plan(
         warnings.append("Some sessions lack explicit project metadata; unknown memberships are kept unassigned rather than guessed.")
     if hierarchy["unknown_section_count"]:
         warnings.append("Some sessions lack explicit section-group metadata; section placement remains unknown.")
+    dst_cap = _target_capability_for_lane(target)
+    if dst_cap is not None and getattr(dst_cap, "experimental_write", False):
+        warnings.append(
+            f"Target '{target}' uses an experimental Tier-C local archive write format; full lossless session graph is preserved in portable.json."
+        )
     if losses:
         warnings.append("Some content is archived in portable.json but not represented in the native target transcript; inspect losses.")
     if secret_counts:
         warnings.append("Credential-like markers were detected. Their values are not copied to the report or MCP templates; inspect the source before resuming or transmitting context.")
 
-    fidelity = _compute_fidelity(conversations, hierarchy, native_sessions, target, resources)
+    fidelity = _compute_fidelity(conversations, hierarchy, native_sessions, target, resources, losses=losses)
 
     target_label = "claude-code-local-session-files" if target == "claude-code" else f"{target}-staged-bundle"
     manifest: dict[str, Any] = {
@@ -496,6 +550,8 @@ def _plan(
         "target_project_keys": sorted(project_keys),
         "native_session_count": len(native_sessions),
         "native_message_count": sum(len(item["source_node_ids"]) for item in native_sessions),
+        "dropped_node_count": fidelity.message_event_fidelity["dropped_node_count"],
+        "tool_event_fidelity": fidelity.message_event_fidelity["tool_event_fidelity"],
         "target_sessions": [
             {
                 "session_id": item["session_id"],

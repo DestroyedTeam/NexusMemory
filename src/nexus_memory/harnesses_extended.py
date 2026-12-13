@@ -16,6 +16,7 @@ losses for anything retained only in `portable.json`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -26,7 +27,135 @@ from pathlib import Path
 from typing import Any
 
 from .claude_code import _coalesce_alternating_turns
-from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
+from .model import ConversationGraph, LossItem, MessageNode, UsageSummary, content_text, extract_links
+
+
+def _node_has_tool_event(node: MessageNode) -> bool:
+    if node.role in {"tool_call", "tool_result", "tool"} or node.event_type in {
+        "tool_use",
+        "tool_result",
+        "command_execution",
+        "dynamic_tool",
+    }:
+        return True
+    if isinstance(node.content, list):
+        return any(
+            isinstance(b, dict) and b.get("type") in {"tool_use", "tool_result", "toolCall"}
+            for b in node.content
+        )
+    return False
+
+
+def _node_has_thinking_block(node: MessageNode) -> bool:
+    if node.role == "thinking" or node.event_type in {"thinking", "reasoning"}:
+        return True
+    if isinstance(node.content, list):
+        return any(
+            isinstance(b, dict) and b.get("type") in {"thinking", "reasoning"}
+            for b in node.content
+        )
+    return False
+
+
+def collect_degraded_feature_losses(
+    path: list[MessageNode],
+    *,
+    target: str,
+    graph: ConversationGraph | None = None,
+    drops_tools: bool = False,
+    drops_thinking: bool = False,
+    drops_sections: bool = False,
+    experimental_tier_c: bool = False,
+    include_graph_level: bool = True,
+) -> list[dict[str, Any]]:
+    """Collect honest `LossItem` dicts for features stripped or degraded by a target projection."""
+    out: list[dict[str, Any]] = []
+    src_id = graph.source_id if graph is not None else None
+
+    if drops_tools:
+        tool_nodes = [n for n in path if _node_has_tool_event(n)]
+        if tool_nodes:
+            d = LossItem(
+                feature="tool_calls_and_results",
+                disposition="preserved_in_portable_sidecar",
+                source_id=src_id,
+                source_node_id=tool_nodes[0].node_id,
+                target_capability=f"{target}:native_tool_events=False",
+                reason=f"Target '{target}' coalesces turns into alternating user/assistant text; {len(tool_nodes)} tool node(s) archived in portable.json.",
+            ).to_dict()
+            d["count"] = len(tool_nodes)
+            out.append(d)
+
+    if drops_thinking:
+        thinking_nodes = [n for n in path if _node_has_thinking_block(n)]
+        if thinking_nodes:
+            d = LossItem(
+                feature="thinking_blocks",
+                disposition="preserved_in_portable_sidecar",
+                source_id=src_id,
+                source_node_id=thinking_nodes[0].node_id,
+                target_capability=f"{target}:native_thinking=False",
+                reason=f"Target '{target}' strips private thinking/reasoning blocks during turn coalescing; {len(thinking_nodes)} thinking node(s) archived in portable.json.",
+            ).to_dict()
+            d["count"] = len(thinking_nodes)
+            out.append(d)
+
+    if include_graph_level and drops_sections and graph is not None:
+        sec_id = graph.metadata.get("section_id") or graph.metadata.get("group_id")
+        sec_name = graph.metadata.get("section_name") or graph.metadata.get("group_title")
+        if (isinstance(sec_id, str) and sec_id.strip()) or (isinstance(sec_name, str) and sec_name.strip()):
+            d = LossItem(
+                feature="sidebar_section_group",
+                disposition="unsupported_degraded",
+                source_id=src_id,
+                target_capability=f"{target}:native_sections=False",
+                reason=f"Target '{target}' does not support native sidebar section groups; section membership preserved in portable.json hierarchy.",
+            ).to_dict()
+            d["count"] = 1
+            out.append(d)
+
+    if include_graph_level and experimental_tier_c:
+        d = LossItem(
+            feature="experimental_tier_c_write_format",
+            disposition="experimental_local_archive",
+            source_id=src_id,
+            target_capability=f"{target}:tier=tier_c",
+            reason=f"Target '{target}' uses an experimental Tier-C local archive write format; full lossless session graph preserved in portable.json.",
+        ).to_dict()
+        d["count"] = 1
+        out.append(d)
+
+    return out
+
+
+def assert_not_live_t3_userdata_path(path: str | Path) -> None:
+    """Unconditional V1 read-only hard fence refusing writes to live `~/.t3/userdata/`."""
+    raw_target = Path(path).expanduser()
+    unresolved_target = Path(os.path.abspath(str(raw_target)))
+    resolved_target = raw_target.resolve()
+
+    home_roots: list[Path] = [Path.home()]
+    try:
+        import pwd
+
+        pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        if pw_home not in home_roots:
+            home_roots.append(pw_home)
+    except Exception:
+        pass
+
+    for home_root in home_roots:
+        unresolved_live_t3 = Path(os.path.abspath(str(home_root / ".t3" / "userdata")))
+        resolved_live_t3 = (home_root / ".t3" / "userdata").resolve()
+        for target_cand, live_cand in (
+            (resolved_target, resolved_live_t3),
+            (unresolved_target, unresolved_live_t3),
+        ):
+            if target_cand == live_cand or target_cand.is_relative_to(live_cand):
+                raise PermissionError(
+                    f"V1 hard fence: refusing write to live T3 Code userdata ({target_cand}); "
+                    "~/.t3/userdata/ is strictly read-only. Use an isolated temporary sandbox directory."
+                )
 
 
 def _chain(raw_items: list[dict[str, Any]]) -> tuple[tuple[MessageNode, ...], tuple[str, ...], str | None]:
@@ -436,37 +565,80 @@ def merge_workbuddy_sessions_batch(
             urow = conn.execute("SELECT user_id FROM sessions WHERE user_id IS NOT NULL AND user_id != '' LIMIT 1").fetchone()
             if urow and urow[0]:
                 default_uid = str(urow[0])
+        def _parse_wb_ts_ms(val: Any, fallback_ms: int) -> int:
+            if isinstance(val, (int, float)) and val > 0:
+                return int(val * 1000) if val < 10_000_000_000 else int(val)
+            if isinstance(val, str) and val.strip():
+                s = val.strip()
+                if s.isdigit():
+                    v = int(s)
+                    return v * 1000 if v < 10_000_000_000 else v
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    return int(dt.timestamp() * 1000)
+                except ValueError:
+                    pass
+            return fallback_ms
+
+        preserve_nonempty_cols = {
+            "workspace_path",
+            "cwd",
+            "title",
+            "custom_title",
+            "project_id",
+            "space_id",
+            "group_id",
+            "group_title",
+            "model",
+            "mode",
+            "permission_mode",
+            "session_settings",
+            "user_id",
+        }
+
         existing_ids = {str(r[0]) for r in conn.execute("SELECT id FROM sessions")}
         results: list[dict[str, Any]] = []
         for item in entries:
-            sid = str(item.get("id") or uuid.uuid4())
+            orig_sid = str(item.get("id") or item.get("sessionId") or item.get("session_id") or uuid.uuid4())
+            sid = orig_sid
             if sid in existing_ids:
                 if on_collision == "refuse":
                     raise FileExistsError(f"workbuddy session already exists in workbuddy.db: {sid}")
                 if on_collision == "skip":
-                    results.append({"session_id": sid, "action": "skipped"})
+                    results.append({"session_id": sid, "action": "skipped", "renamed_ids": {}})
                     continue
                 if on_collision == "rename":
-                    sid = str(uuid.uuid4())
-            cwd_val = str(item.get("cwd") or "")
+                    while sid in existing_ids:
+                        sid = str(uuid.uuid4())
+            renamed_ids = {orig_sid: sid} if orig_sid != sid else {}
+            cwd_val = str(item.get("cwd") or item.get("workspace_path") or "")
             title_val = str(item.get("title") or sid)
+            raw_created = item.get("createdAt") if item.get("createdAt") is not None else item.get("created_at")
+            raw_updated = item.get("updatedAt") if item.get("updatedAt") is not None else item.get("updated_at")
+            created_ms = _parse_wb_ts_ms(raw_created, now_ms)
+            updated_ms = _parse_wb_ts_ms(raw_updated, created_ms if raw_created is not None else now_ms)
+
             candidate_vals: dict[str, Any] = {
                 "id": sid,
                 "cwd": cwd_val,
+                "workspace_path": cwd_val,
                 "user_id": default_uid,
                 "title": title_val,
                 "custom_title": str(item.get("custom_title") or title_val),
                 "status": "completed",
-                "created_at": now_ms,
-                "updated_at": now_ms,
-                "last_activity_at": now_ms,
+                "created_at": created_ms,
+                "updated_at": updated_ms,
+                "last_activity_at": updated_ms,
                 "deleted_at": None,
                 "is_playground": 0,
                 "source_mode": "craft",
                 "mode": str(item.get("mode") or "craft"),
                 "model": str(item.get("model") or "auto"),
-                "permission_mode": "fullAccess",
+                "permission_mode": str(item.get("permission_mode") or "fullAccess"),
                 "project_id": item.get("project_id"),
+                "session_settings": item.get("session_settings"),
                 "transport": "local",
                 "group_id": item.get("group_id"),
                 "group_title": item.get("group_title"),
@@ -475,17 +647,41 @@ def merge_workbuddy_sessions_batch(
             }
             insert_cols = [c for c in candidate_vals if c in cols]
             placeholders = ", ".join("?" for _ in insert_cols)
+            update_clauses: list[str] = []
+            for col in insert_cols:
+                if col == "id":
+                    continue
+                if col in preserve_nonempty_cols:
+                    update_clauses.append(
+                        f"{col} = CASE WHEN sessions.{col} IS NOT NULL AND TRIM(CAST(sessions.{col} AS TEXT)) != '' "
+                        f"THEN sessions.{col} ELSE excluded.{col} END"
+                    )
+                elif col == "created_at":
+                    update_clauses.append(
+                        "created_at = CASE WHEN sessions.created_at IS NOT NULL AND sessions.created_at > 0 "
+                        "THEN sessions.created_at ELSE excluded.created_at END"
+                    )
+                elif col in {"updated_at", "last_activity_at"}:
+                    update_clauses.append(
+                        f"{col} = MAX(COALESCE(sessions.{col}, 0), COALESCE(excluded.{col}, 0))"
+                    )
+                else:
+                    update_clauses.append(f"{col} = COALESCE(sessions.{col}, excluded.{col})")
+            upsert_sql = f"INSERT INTO sessions ({', '.join(insert_cols)}) VALUES ({placeholders})"
+            if update_clauses:
+                upsert_sql += f" ON CONFLICT(id) DO UPDATE SET {', '.join(update_clauses)}"
             conn.execute(
-                f"INSERT OR REPLACE INTO sessions ({', '.join(insert_cols)}) VALUES ({placeholders})",
+                upsert_sql,
                 tuple(candidate_vals[c] for c in insert_cols),
             )
             if cwd_val and {"path", "last_opened_at"}.issubset(ws_cols):
                 conn.execute(
-                    "INSERT OR REPLACE INTO workspaces (path, last_opened_at) VALUES (?, ?)",
-                    (cwd_val, now_ms),
+                    "INSERT INTO workspaces (path, last_opened_at) VALUES (?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET last_opened_at = MAX(COALESCE(workspaces.last_opened_at, 0), excluded.last_opened_at)",
+                    (cwd_val, updated_ms),
                 )
             existing_ids.add(sid)
-            results.append({"session_id": sid, "action": "merged"})
+            results.append({"session_id": sid, "action": "merged", "renamed_ids": renamed_ids})
         conn.commit()
         try:
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -567,6 +763,18 @@ def build_workbuddy_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tu
             "source_node_ids": source_node_ids,
             "records": records,
         })
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="workbuddy",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=False,
+                experimental_tier_c=False,
+                include_graph_level=(branch_index == 1),
+            )
+        )
         if merged:
             losses.append({"feature": "consecutive_same_role_coalescing", "disposition": f"merged {merged} turn(s) for API validity"})
     if len(paths) > 1:
@@ -760,6 +968,7 @@ def merge_t3code_threads_batch(
       (`tags` -> `StoredThreadTags`), and Parent-Child Subagent/Fork `lineage`.
     - Performs ONE commit + ONE `PRAGMA wal_checkpoint(PASSIVE)` for 10x-30x faster bulk migrations.
     """
+    assert_not_live_t3_userdata_path(db_path)
     db = Path(db_path).expanduser()
     db.parent.mkdir(parents=True, exist_ok=True)
     now_dt = datetime.now(UTC)
@@ -787,6 +996,22 @@ def merge_t3code_threads_batch(
     conn.row_factory = sqlite3.Row
     try:
         _ensure_t3code_statev2_schema(conn)
+        existing_tables = {
+            str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        active_check_tables: list[str] = []
+        for cand_tbl in (
+            "orchestration_v2_projection_runs",
+            "orchestration_v2_projection_nodes",
+            "orchestration_v2_projection_turn_items",
+        ):
+            if cand_tbl in existing_tables:
+                try:
+                    tcols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{cand_tbl}")')}
+                    if {"thread_id", "status"}.issubset(tcols):
+                        active_check_tables.append(cand_tbl)
+                except sqlite3.Error:
+                    pass
         # Cache existing threads, model selections, and projects for O(1) lookups inside batch
         known_threads = {
             str(r[0]) for r in conn.execute("SELECT thread_id FROM orchestration_v2_projection_threads")
@@ -837,6 +1062,15 @@ def merge_t3code_threads_batch(
             messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
             rich_items = payload.get("turnItems") if isinstance(payload.get("turnItems"), list) else messages
 
+            active_statuses = ("queued", "preparing", "starting", "running", "waiting")
+            for active_tbl in active_check_tables:
+                active_row = conn.execute(
+                    f'SELECT 1 FROM "{active_tbl}" WHERE thread_id = ? AND LOWER(status) IN (?, ?, ?, ?, ?) LIMIT 1',
+                    (sid, *active_statuses),
+                ).fetchone()
+                if active_row is not None:
+                    raise RuntimeError(f"refusing to mutate T3 thread {sid} with active run")
+
             if sid in known_threads:
                 if on_collision == "refuse":
                     raise FileExistsError(f"t3code thread_id already exists in statev2.sqlite: {sid}")
@@ -846,12 +1080,16 @@ def merge_t3code_threads_batch(
                         on_progress("apply", step_i, total, title[:40])
                     continue
                 if on_collision == "rename":
-                    sid = str(uuid.uuid4())
+                    while sid in known_threads:
+                        sid = str(uuid.uuid4())
 
-            model_selection = model_by_provider.get(
+            raw_model_sel = model_by_provider.get(
                 provider_id,
-                {"instanceId": provider_id, "model": default_model},
+                {"instanceId": provider_id, "model": default_model, "options": {}},
             )
+            model_selection = dict(raw_model_sel)
+            if not isinstance(model_selection.get("options"), dict):
+                model_selection["options"] = {}
 
             project_id: str | None = None
             if workspace_path:
@@ -882,17 +1120,23 @@ def merge_t3code_threads_batch(
                         "createdAt": created_at,
                         "updatedAt": now_iso,
                     }
+                    proj_sv_row = conn.execute(
+                        "SELECT COALESCE(MAX(stream_version), 0), COUNT(*) FROM orchestration_events WHERE aggregate_kind = 'project' AND stream_id = ?",
+                        (project_id,),
+                    ).fetchone()
+                    proj_sv = 0 if (not proj_sv_row or int(proj_sv_row[1]) == 0) else int(proj_sv_row[0]) + 1
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO orchestration_events (
                             event_id, aggregate_kind, stream_id, stream_version, event_type,
                             occurred_at, command_id, causation_event_id, correlation_id,
                             actor_kind, payload_json, metadata_json, application_event_version
-                        ) VALUES (?, 'project', ?, 0, 'project.created', ?, ?, NULL, ?, 'client', ?, '{}', 2)
+                        ) VALUES (?, 'project', ?, ?, 'project.created', ?, ?, NULL, ?, 'client', ?, '{}', 2)
                         """,
                         (
                             f"event:nexus-project:{project_id}:{uuid.uuid4()}",
                             project_id,
+                            proj_sv,
                             now_iso,
                             proj_cmd,
                             proj_cmd,
@@ -929,11 +1173,18 @@ def merge_t3code_threads_batch(
                 else:
                     resolved_root = resolved_parent
 
-            stream_ver = 0
+            sv_row = conn.execute(
+                "SELECT COALESCE(MAX(stream_version), 0), COUNT(*) FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?",
+                (sid,),
+            ).fetchone()
+            existing_evt_count = int(sv_row[1]) if sv_row and len(sv_row) > 1 else 0
+            max_existing_sv = int(sv_row[0]) if sv_row else 0
+            stream_ver = (max_existing_sv + 1) if existing_evt_count > 0 else 0
             cmd_id = f"nexus-import:{sid}"
 
             def emit_event(event_id: str, event_type: str, evt_payload: dict[str, Any], meta: dict[str, Any], occurred: str) -> None:
                 nonlocal stream_ver
+                eff_event_id = f"{event_id}:sv{stream_ver}" if existing_evt_count > 0 else event_id
                 conn.execute(
                     """
                     INSERT INTO orchestration_events (
@@ -943,7 +1194,7 @@ def merge_t3code_threads_batch(
                     ) VALUES (?, 'thread', ?, ?, ?, ?, ?, NULL, ?, 'server', ?, ?, 2)
                     """,
                     (
-                        event_id,
+                        eff_event_id,
                         sid,
                         stream_ver,
                         event_type,
@@ -1026,58 +1277,86 @@ def merge_t3code_threads_batch(
             known_threads.add(sid)
 
             inserted_msgs = 0
+            inserted_items = 0
             for m in rich_items:
                 if not isinstance(m, dict):
                     continue
                 raw_type = str(m.get("type") or "")
-                if raw_type in {"reasoning", "thinking"}:
+                raw_role = str(m.get("role") or "").lower()
+                if raw_type in {"reasoning", "thinking"} or raw_role == "thinking":
                     role, item_type = "assistant", "reasoning"
                     text = content_text(m.get("summary", m.get("content", m.get("text", ""))))
-                elif raw_type in {"command_execution", "commandExecution"} or str(m.get("role") or "") == "tool_call":
+                elif raw_type in {"command_execution", "commandExecution", "tool_use", "tool_call"} or raw_role == "tool_call":
                     role, item_type = "assistant", "command_execution"
                     text = content_text(m.get("command", m.get("text", m.get("content", ""))))
-                elif raw_type in {"dynamic_tool", "dynamicToolCall", "mcpToolCall", "web_search"}:
+                elif raw_type in {"dynamic_tool", "dynamicToolCall", "mcpToolCall", "tool_result"} or raw_role in {"tool_result", "tool"}:
                     role, item_type = "assistant", "dynamic_tool"
-                    text = content_text(m.get("text", m.get("name", m.get("content", ""))))
-                elif raw_type in {"file_change", "fileChange", "file_search", "webSearch"}:
-                    role, item_type = "assistant", raw_type.replace("Change", "_change").replace("Search", "_search")
+                    raw_out_field = m.get("output") if m.get("output") is not None else m.get("text", m.get("content", ""))
+                    text = raw_out_field if isinstance(raw_out_field, str) else content_text(raw_out_field)
+                elif raw_type in {"file_change", "fileChange", "file_search", "fileSearch", "web_search", "webSearch"}:
+                    role = "assistant"
+                    item_type = raw_type.replace("Change", "_change").replace("Search", "_search")
                     text = content_text(m.get("text", m.get("content", "")))
                 else:
-                    role = "assistant" if str(m.get("role") or "").lower() == "assistant" else "user"
+                    role = "assistant" if (raw_role == "assistant" or raw_type == "assistant_message") else "user"
                     item_type = "assistant_message" if role == "assistant" else "user_message"
                     text = content_text(m.get("content", m.get("text", "")))
-                if not text.strip():
+
+                raw_args = m.get("arguments") if m.get("arguments") is not None else m.get("input")
+                cmd_val = m.get("command") or (raw_args.get("command") if isinstance(raw_args, dict) else None)
+                tool_name_val = m.get("toolName") or m.get("tool_name") or m.get("name") or m.get("tool")
+                call_id_val = m.get("callId") or m.get("call_id") or m.get("tool_use_id")
+                exit_code_val = m.get("exitCode") if m.get("exitCode") is not None else m.get("exit_code")
+                has_output = "output" in m and m.get("output") is not None
+
+                if item_type in {"command_execution", "dynamic_tool"}:
+                    has_tool_payload = bool(
+                        text.strip()
+                        or cmd_val
+                        or tool_name_val
+                        or raw_args
+                        or has_output
+                        or call_id_val
+                    )
+                    if not has_tool_payload:
+                        continue
+                elif not text.strip():
                     continue
-                ordinal = inserted_msgs + 1
-                suffix = f"{inserted_msgs:06d}"
-                msg_id = f"{sid}:{suffix}"
-                turn_item_id = f"{import_prefix}:turn-item:{sid}:{suffix}"
+
+                ordinal = inserted_items + 1
+                item_suffix = f"{inserted_items:06d}"
+                turn_item_id = f"{import_prefix}:turn-item:{sid}:{item_suffix}"
                 mts = _iso_utc(m.get("createdAt"), updated_at)
 
-                msg_payload = {
-                    "createdBy": "user" if role == "user" else "agent",
-                    "creationSource": "server",
-                    "id": msg_id,
-                    "threadId": sid,
-                    "runId": None,
-                    "nodeId": None,
-                    "role": role,
-                    "text": text,
-                    "attachments": [],
-                    "streaming": False,
-                    "createdAt": mts,
-                    "updatedAt": mts,
-                }
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO orchestration_v2_projection_messages (
-                        message_id, thread_id, run_id, node_id, role, streaming,
-                        created_at, updated_at, payload_json, search_text
-                    ) VALUES (?, ?, NULL, NULL, ?, 0, ?, ?, ?, NULL)
-                    """,
-                    (msg_id, sid, role, mts, mts, json.dumps(msg_payload, ensure_ascii=False)),
-                )
-                emit_event(f"{import_prefix}:message:{sid}:{suffix}", "message.updated", msg_payload, {}, mts)
+                msg_id: str | None = None
+                if item_type in {"user_message", "assistant_message"}:
+                    msg_suffix = f"{inserted_msgs:06d}"
+                    msg_id = f"{sid}:{msg_suffix}"
+                    msg_payload = {
+                        "createdBy": "user" if item_type == "user_message" else "system",
+                        "creationSource": "server",
+                        "id": msg_id,
+                        "threadId": sid,
+                        "runId": None,
+                        "nodeId": None,
+                        "role": "user" if item_type == "user_message" else "assistant",
+                        "text": text,
+                        "attachments": [],
+                        "streaming": False,
+                        "createdAt": mts,
+                        "updatedAt": mts,
+                    }
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO orchestration_v2_projection_messages (
+                            message_id, thread_id, run_id, node_id, role, streaming,
+                            created_at, updated_at, payload_json, search_text
+                        ) VALUES (?, ?, NULL, NULL, ?, 0, ?, ?, ?, NULL)
+                        """,
+                        (msg_id, sid, msg_payload["role"], mts, mts, json.dumps(msg_payload, ensure_ascii=False)),
+                    )
+                    emit_event(f"{import_prefix}:message:{sid}:{msg_suffix}", "message.updated", msg_payload, {}, mts)
+                    inserted_msgs += 1
 
                 common_item: dict[str, Any] = {
                     "id": turn_item_id,
@@ -1095,8 +1374,7 @@ def merge_t3code_threads_batch(
                     "completedAt": mts,
                     "updatedAt": mts,
                 }
-                if role == "user":
-                    item_type = "user_message"
+                if item_type == "user_message":
                     item_payload = {
                         **common_item,
                         "createdBy": "user",
@@ -1108,17 +1386,62 @@ def merge_t3code_threads_batch(
                         "attachments": [],
                     }
                 elif item_type == "reasoning":
-                    item_payload = {**common_item, "type": "reasoning", "summary": text, "text": text}
+                    item_payload = {
+                        **common_item,
+                        "createdBy": "system",
+                        "creationSource": "server",
+                        "type": "reasoning",
+                        "summary": text,
+                        "text": text,
+                    }
                 elif item_type == "command_execution":
-                    item_payload = {**common_item, "type": "command_execution", "command": m.get("command") or text, "cwd": m.get("cwd"), "exitCode": m.get("exit_code"), "output": m.get("output", "")}
+                    out_val = m.get("output", "")
+                    out_str = out_val if isinstance(out_val, str) else content_text(out_val)
+                    item_payload = {
+                        **common_item,
+                        "createdBy": "system",
+                        "creationSource": "server",
+                        "type": "command_execution",
+                        "callId": str(call_id_val) if call_id_val else None,
+                        "toolName": str(tool_name_val or "run_command"),
+                        "command": str(cmd_val or text or tool_name_val or ""),
+                        "cwd": m.get("cwd") or (workspace_path or None),
+                        "exitCode": exit_code_val,
+                        "output": out_str,
+                    }
+                    if isinstance(raw_args, dict) and raw_args:
+                        item_payload["arguments"] = raw_args
                 elif item_type == "dynamic_tool":
-                    item_payload = {**common_item, "type": "dynamic_tool", "name": m.get("name") or "tool", "arguments": m.get("arguments", m.get("input", {})), "output": m.get("output", "")}
+                    out_val = m.get("output") if m.get("output") is not None else text
+                    out_str = out_val if isinstance(out_val, str) else content_text(out_val)
+                    resolved_tname = str(tool_name_val or "tool")
+                    item_payload = {
+                        **common_item,
+                        "createdBy": "system",
+                        "creationSource": "server",
+                        "type": "dynamic_tool",
+                        "callId": str(call_id_val) if call_id_val else None,
+                        "toolName": resolved_tname,
+                        "name": resolved_tname,
+                        "arguments": raw_args if raw_args is not None else {},
+                        "exitCode": exit_code_val,
+                        "output": out_str,
+                    }
                 elif item_type in {"file_change", "file_search", "web_search"}:
-                    item_payload = {**common_item, "type": item_type, "text": text, **{k: v for k, v in m.items() if k not in {"type", "text"}}}
+                    item_payload = {
+                        **common_item,
+                        "createdBy": "system",
+                        "creationSource": "server",
+                        "type": item_type,
+                        "text": text,
+                        **{k: v for k, v in m.items() if k not in {"type", "text", "role"}},
+                    }
                 else:
                     item_type = "assistant_message"
                     item_payload = {
                         **common_item,
+                        "createdBy": "system",
+                        "creationSource": "server",
                         "type": "assistant_message",
                         "messageId": msg_id,
                         "text": text,
@@ -1146,7 +1469,22 @@ def merge_t3code_threads_batch(
                     (sid, turn_item_id, ordinal),
                 )
                 emit_event(turn_item_id, "turn-item.updated", item_payload, {}, mts)
-                inserted_msgs += 1
+                inserted_items += 1
+
+            if "orchestration_v2_projection_thread_item_counts" in existing_tables:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?",
+                    (sid,),
+                ).fetchone()
+                exact_item_cnt = int(cnt_row[0]) if cnt_row else inserted_items
+                conn.execute(
+                    """
+                    INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)
+                    VALUES (?, ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET item_count = excluded.item_count
+                    """,
+                    (sid, exact_item_cnt),
+                )
 
             results[orig_idx] = {
                 "thread_id": sid,
@@ -1154,6 +1492,7 @@ def merge_t3code_threads_batch(
                 "parent_thread_id": resolved_parent,
                 "action": "merged",
                 "message_count": inserted_msgs,
+                "turn_item_count": inserted_items,
             }
             if on_progress:
                 on_progress("apply", step_i, total, title[:40])
@@ -1185,6 +1524,7 @@ def merge_t3code_thread_into_statev2(
     on_collision: str = "refuse",
 ) -> dict[str, Any]:
     """Single-thread wrapper around `merge_t3code_threads_batch`."""
+    assert_not_live_t3_userdata_path(db_path)
     return merge_t3code_threads_batch(db_path, [payload], on_collision=on_collision)[0]
 
 
@@ -1350,11 +1690,68 @@ def parse_t3code_source(
                     native_items = item_by_tid.get(tid) or []
                     if native_items:
                         for idx, m in enumerate(native_items):
-                            pj = m.get("_payload") or {}
-                            text = str(pj.get("text") or pj.get("summary") or pj.get("command") or pj.get("output") or "")
+                            pj = m.get("_payload") if isinstance(m.get("_payload"), dict) else {}
                             typ = str(m.get("type") or pj.get("type") or "message")
-                            role = "user" if typ == "user_message" else ("assistant" if typ in {"assistant_message", "reasoning", "command_execution", "dynamic_tool", "file_change", "file_search", "web_search"} else typ)
-                            raw_items.append({"node_id": str(m.get("turn_item_id") or f"t3-{idx}"), "role": role, "text": text, "timestamp": m.get("updated_at") or pj.get("updatedAt"), "content": pj, "raw_record": pj, "event_type": typ})
+                            item_nid = str(m.get("turn_item_id") or f"t3-{idx}")
+                            item_ts = m.get("updated_at") or pj.get("updatedAt")
+                            if typ == "user_message":
+                                role = "user"
+                                text = str(pj.get("text") or "")
+                                c_obj: Any = pj
+                            elif typ == "assistant_message":
+                                role = "assistant"
+                                text = str(pj.get("text") or "")
+                                c_obj = pj
+                            elif typ == "reasoning":
+                                role = "thinking"
+                                text = str(pj.get("text") or pj.get("summary") or "")
+                                c_obj = pj
+                            elif typ == "command_execution":
+                                role = "tool_call"
+                                call_id = str(pj.get("callId") or pj.get("call_id") or item_nid)
+                                tname = str(pj.get("toolName") or pj.get("tool_name") or pj.get("name") or "run_command")
+                                cmd = str(pj.get("command") or "")
+                                text = cmd or str(pj.get("text") or f"tool:{tname}")
+                                c_obj = {
+                                    **pj,
+                                    "call_id": call_id,
+                                    "name": tname,
+                                    "command": cmd,
+                                    "arguments": pj.get("arguments") or ({"command": cmd} if cmd else {}),
+                                }
+                            elif typ == "dynamic_tool":
+                                role = "tool_result"
+                                call_id = str(pj.get("callId") or pj.get("call_id") or item_nid)
+                                tname = str(pj.get("toolName") or pj.get("tool_name") or pj.get("name") or "tool")
+                                raw_out = pj.get("output") if pj.get("output") is not None else pj.get("text", "")
+                                text = raw_out if isinstance(raw_out, str) else content_text(raw_out)
+                                c_obj = {
+                                    **pj,
+                                    "call_id": call_id,
+                                    "tool_name": tname,
+                                    "name": tname,
+                                    "output": text,
+                                    **({"exit_code": pj["exitCode"]} if pj.get("exitCode") is not None else {}),
+                                }
+                            elif typ in {"file_change", "file_search", "web_search"}:
+                                role = "assistant"
+                                text = str(pj.get("text") or pj.get("summary") or "")
+                                c_obj = pj
+                            else:
+                                role = typ
+                                text = str(pj.get("text") or pj.get("summary") or pj.get("command") or pj.get("output") or "")
+                                c_obj = pj
+                            raw_items.append(
+                                {
+                                    "node_id": item_nid,
+                                    "role": role,
+                                    "text": text,
+                                    "timestamp": item_ts,
+                                    "content": c_obj,
+                                    "raw_record": pj,
+                                    "event_type": typ,
+                                }
+                            )
                     else:
                         for idx, m in enumerate(msg_by_tid.get(tid, [])):
                             pj = m.get("_payload") or {}
@@ -1496,15 +1893,48 @@ def build_t3code_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple
             title = f"{title} [branch {branch_index}]"
         msgs = [{"id": str(uuid.uuid4()), "role": t["role"], "content": "\n\n".join(t["texts"]), "createdAt": t["timestamp"] if isinstance(t["timestamp"], str) else now_iso} for t in turns]
         rich_items: list[dict[str, Any]] = []
+        rich_source_node_ids: list[str] = []
         for node in path:
-            if not node.text.strip() and node.role not in {"tool_call", "tool_result", "tool"}:
+            cdict = node.content if isinstance(node.content, dict) else {}
+            is_tool_like = node.role in {"tool_call", "tool_result", "tool"} or node.event_type in {
+                "tool_use",
+                "tool_result",
+                "command_execution",
+                "dynamic_tool",
+            }
+            if not node.text.strip() and not is_tool_like and not cdict:
                 continue
-            item_type = node.event_type if node.event_type != "message" else {"user": "user_message", "assistant": "assistant_message", "thinking": "reasoning", "tool_call": "command_execution", "tool_result": "dynamic_tool", "tool": "dynamic_tool"}.get(node.role or "", "assistant_message")
-            item: dict[str, Any] = {"id": str(uuid.uuid4()), "type": item_type, "role": node.role, "text": node.text, "createdAt": node.timestamp if isinstance(node.timestamp, str) else now_iso}
-            if isinstance(node.content, dict):
-                item.update({k: v for k, v in node.content.items() if k not in {"type", "role", "text"}})
+            if node.role == "thinking" or node.event_type in {"thinking", "reasoning"}:
+                item_type = "reasoning"
+            elif node.role == "tool_call" or node.event_type in {"tool_use", "command_execution"}:
+                item_type = "command_execution"
+            elif node.role in {"tool_result", "tool"} or node.event_type in {"tool_result", "dynamic_tool"}:
+                item_type = "dynamic_tool"
+            elif node.event_type in {"file_change", "file_search", "web_search"}:
+                item_type = node.event_type
+            elif node.role == "user":
+                item_type = "user_message"
+            else:
+                item_type = "assistant_message"
+            item: dict[str, Any] = {
+                "id": str(uuid.uuid4()),
+                "type": item_type,
+                "role": node.role,
+                "text": node.text,
+                "createdAt": node.timestamp if isinstance(node.timestamp, str) else now_iso,
+            }
+            if cdict:
+                item.update({k: v for k, v in cdict.items() if k not in {"type", "role", "text"}})
+                if cdict.get("call_id") and "callId" not in item:
+                    item["callId"] = cdict["call_id"]
+                tname = cdict.get("tool_name") or cdict.get("name") or cdict.get("tool")
+                if tname and "toolName" not in item:
+                    item["toolName"] = tname
+                if cdict.get("exit_code") is not None and "exitCode" not in item:
+                    item["exitCode"] = cdict["exit_code"]
             rich_items.append(item)
-        source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
+            rich_source_node_ids.append(node.node_id)
+        source_node_ids = rich_source_node_ids or [nid for t in turns for nid in t["source_node_ids"]]
         branch_parent = first_branch_sid if branch_index > 1 else mapped_parent_id
         branch_rel = "fork" if branch_index > 1 else ("subagent" if mapped_parent_id else None)
         branch_depth = nesting_depth + (1 if branch_index > 1 else 0)
@@ -1595,6 +2025,18 @@ def build_kiro_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[l
             records.append({"id": f"km-{idx}", "role": t["role"], "content": "\n\n".join(t["texts"]), "timestamp": t["timestamp"] if isinstance(t["timestamp"], str) else now_iso})
             source_node_ids.extend(t["source_node_ids"])
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "records": records})
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="kiro",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=True,
+                experimental_tier_c=True,
+                include_graph_level=(branch_index == 1),
+            )
+        )
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_kiro_session_per_leaf_path; exact graph in portable.json"})
     return sessions, losses
@@ -1634,6 +2076,18 @@ def build_amp_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[li
         source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
         payload = {"v": 1, "id": sid, "title": title, "created": now_ms, "env": {"initial": {"cwd": resolved_cwd}}, "messages": msgs}
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "payload": payload})
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="amp",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=True,
+                experimental_tier_c=True,
+                include_graph_level=(branch_index == 1),
+            )
+        )
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_amp_thread_per_leaf_path; exact graph in portable.json"})
     return sessions, losses
@@ -1678,6 +2132,18 @@ def build_trae_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[l
         source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
         payload = {"schema": "trae.trajectory.v1", "id": sid, "title": title, "workspace": resolved_cwd, "model": graph.metadata.get("model") or "auto", "messages": msgs}
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "payload": payload})
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="trae",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=True,
+                experimental_tier_c=True,
+                include_graph_level=(branch_index == 1),
+            )
+        )
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_trae_trajectory_per_leaf_path; exact graph in portable.json"})
     return sessions, losses
@@ -1715,6 +2181,18 @@ def build_warp_oz_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tupl
         source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
         payload = {"schema": "warp.oz.session.v1", "conversation_id": sid, "title": title, "working_directory": resolved_cwd, "agent_mode": "oz", "blocks": blocks}
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "payload": payload})
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="warp-oz",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=True,
+                experimental_tier_c=True,
+                include_graph_level=(branch_index == 1),
+            )
+        )
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_warp_oz_session_per_leaf_path; exact graph in portable.json"})
     return sessions, losses
@@ -2198,6 +2676,18 @@ def build_windsurf_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
         source_node_ids = [nid for t in turns for nid in t["source_node_ids"]]
         payload = {"schema": "windsurf.cascade.v1", "cascadeId": sid, "title": title, "workspace": resolved_cwd, "steps": steps}
         sessions.append({"session_id": sid, "branch_index": branch_index, "title": title, "cwd": resolved_cwd, "source_node_ids": source_node_ids, "payload": payload})
+        losses.extend(
+            collect_degraded_feature_losses(
+                path,
+                target="windsurf",
+                graph=graph,
+                drops_tools=True,
+                drops_thinking=True,
+                drops_sections=True,
+                experimental_tier_c=True,
+                include_graph_level=(branch_index == 1),
+            )
+        )
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_windsurf_cascade_per_leaf_path; exact graph in portable.json"})
     return sessions, losses

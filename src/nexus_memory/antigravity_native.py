@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import urllib.parse
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,10 +70,14 @@ def encode_timestamp_ms(ms: int) -> bytes:
 
 
 def decode_pb_fields(data: bytes) -> list[tuple[int, str, Any]]:
+    return [(field, kind, value) for field, kind, value, _, _ in _pb_fields_with_offsets(data)]
+
+
+def _pb_fields_with_offsets(data: bytes) -> Iterator[tuple[int, str, Any, int, int]]:
     i = 0
     n = len(data)
-    out: list[tuple[int, str, Any]] = []
     while i < n:
+        start = i
         key, i = _read_varint(data, i)
         field = key >> 3
         wtype = key & 7
@@ -79,26 +85,26 @@ def decode_pb_fields(data: bytes) -> list[tuple[int, str, Any]]:
             raise ValueError("invalid protobuf field 0")
         if wtype == 0:
             v, i = _read_varint(data, i)
-            out.append((field, "varint", v))
+            kind, value = "varint", v
         elif wtype == 1:
             if i + 8 > n:
                 raise ValueError("truncated fixed64")
-            out.append((field, "fixed64", int.from_bytes(data[i : i + 8], "little")))
+            kind, value = "fixed64", int.from_bytes(data[i : i + 8], "little")
             i += 8
         elif wtype == 2:
             ln, i = _read_varint(data, i)
             if i + ln > n:
                 raise ValueError("truncated bytes")
-            out.append((field, "bytes", data[i : i + ln]))
+            kind, value = "bytes", data[i : i + ln]
             i += ln
         elif wtype == 5:
             if i + 4 > n:
                 raise ValueError("truncated fixed32")
-            out.append((field, "fixed32", int.from_bytes(data[i : i + 4], "little")))
+            kind, value = "fixed32", int.from_bytes(data[i : i + 4], "little")
             i += 4
         else:
             raise ValueError(f"unsupported wire type {wtype}")
-    return out
+        yield field, kind, value, start, i
 
 
 def _read_varint(data: bytes, i: int) -> tuple[int, int]:
@@ -724,6 +730,17 @@ def read_antigravity_conv_db_steps(conv_db_path: Path, *, fallback_ms: int | Non
         steps = _decode_antigravity_steps(conn, fallback_ms)
     finally:
         conn.close()
+    if conv_db_path.parent.name == "conversations":
+        groups = read_antigravity_conversation_groups(conv_db_path.parent.parent)
+        cid = meta.get("conversation_id") or conv_db_path.stem
+        for gid, group in groups.items():
+            ids = group.get("conversationIds")
+            if isinstance(ids, list) and cid in ids:
+                meta["section_id"] = meta["group_id"] = gid
+                name = str(group.get("name") or "").strip()
+                if name and not _is_uuid_like(name):
+                    meta["section_name"] = name
+                break
     return steps, meta
 
 
@@ -734,6 +751,160 @@ def read_antigravity_conv_db_turns(conv_db_path: Path) -> tuple[list[dict[str, A
 
 
 # ── Native 5-Component Writer for Apply ──────────────────────────────────────
+
+
+def _is_uuid_like(val: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", val.strip(), re.I))
+
+
+def _parse_pbtxt_fields(raw: str) -> list[tuple[str, str]]:
+    """Return top-level names and raw values, including quotes or braces."""
+    fields = []
+    pattern = re.compile(r"[A-Za-z_]\w*\s*:\s*")
+    pos = 0
+    while pos < len(raw):
+        match = pattern.search(raw, pos)
+        if not match:
+            break
+        name = match.group().partition(":")[0].strip()
+        start = pos = match.end()
+        depth = 0
+        quoted = False
+        while pos < len(raw):
+            char = raw[pos]
+            if quoted and char == "\\":
+                pos += 2
+                continue
+            if char == '"':
+                quoted = not quoted
+            elif not quoted:
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                elif not depth and (char.isspace() or char in ",;"):
+                    break
+            pos += 1
+            if not quoted and not depth and char in ('"', '}'):
+                break
+        if pos > start:
+            fields.append((name, raw[start:pos]))
+    return fields
+
+
+def _agyhub_entries(data: bytes) -> Iterator[tuple[str | None, bytes | None, int, int]]:
+    for field, kind, value, start, end in _pb_fields_with_offsets(data):
+        if field == 1 and kind == "bytes":
+            try:
+                entry = decode_pb_fields(value)
+            except ValueError:
+                continue  # Keep opaque entries intact during replacement.
+            yield _pb_first_str(entry, 1), _pb_first_bytes(entry, 2), start, end
+
+
+def read_agyhub_summaries_proto(ag_root: Path) -> dict[str, bytes]:
+    path = ag_root / "agyhub_summaries_proto.pb"
+    if not path.is_file():
+        return {}
+    try:
+        return {cid: blob for cid, blob, _, _ in _agyhub_entries(path.read_bytes()) if cid and blob is not None}
+    except ValueError:
+        return {}
+
+
+def upsert_agyhub_summaries_proto(ag_root: Path, conv_id: str, raw_summary_blob: bytes) -> bool:
+    path = ag_root / "agyhub_summaries_proto.pb"
+    if not path.is_file() or not raw_summary_blob:
+        return False
+    data = path.read_bytes()
+    out = bytearray()
+    cursor = 0
+    try:
+        for cid, _, start, end in _agyhub_entries(data):
+            if cid == conv_id:
+                out.extend(data[cursor:start])
+                cursor = end
+    except ValueError:
+        return False
+    out.extend(data[cursor:])
+    entry = encode_field_str(1, conv_id) + encode_field_bytes(2, raw_summary_blob)
+    out.extend(encode_field_bytes(1, entry))
+    atomic_write_bytes(path, bytes(out), mode=0o600)
+    return True
+
+
+def _group_config(ag_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    path = ag_root.parent / "config" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+    if not isinstance(config, dict) or not isinstance(config.setdefault("conversationGroups", {}), dict):
+        raise ValueError("invalid Antigravity conversationGroups config")
+    groups = config["conversationGroups"].setdefault("groups", {})
+    if not isinstance(groups, dict):
+        raise ValueError("invalid Antigravity groups map")
+    return config, groups
+
+
+def read_antigravity_conversation_groups(ag_root: Path) -> dict[str, dict[str, Any]]:
+    try:
+        _, groups = _group_config(ag_root)
+    except (OSError, ValueError):
+        return {}
+    return {gid: group for gid, group in groups.items() if isinstance(group, dict)}
+
+
+def upsert_antigravity_conversation_group(
+    ag_root: Path, conv_id: str, *, group_id: str = "", section_name: str = ""
+) -> tuple[str, bool]:
+    config, groups = _group_config(ag_root)
+    name = section_name.strip()
+    if group_id not in groups:
+        if not name or _is_uuid_like(name):
+            return group_id, False
+        group_id = next((gid for gid, g in groups.items() if isinstance(g, dict) and g.get("name") == name),
+                        group_id or str(uuid.uuid4()))
+    if group_id not in groups:
+        groups[group_id] = {"name": name, "conversationIds": [], "sortOrder": len(groups),
+                            "sortMode": "CONVERSATION_GROUP_SORT_MODE_LAST_UPDATED"}
+    group = groups[group_id]
+    if not isinstance(group, dict) or not isinstance(group.setdefault("conversationIds", []), list):
+        raise ValueError("invalid Antigravity conversation group")
+    if conv_id in group["conversationIds"]:
+        return group_id, False
+    group["conversationIds"].append(conv_id)
+    directory = ensure_private_dir(ag_root.parent / "config")
+    atomic_write_json(directory / "config.json", config, mode=0o600)
+    return group_id, True
+
+
+def read_antigravity_summaries(ag_root: Path) -> dict[str, dict[str, Any]]:
+    """Resolve native group membership even on pre-group_id summary schemas."""
+    summaries: dict[str, dict[str, Any]] = {cid: {"raw_summary": blob} for cid, blob in read_agyhub_summaries_proto(ag_root).items()}
+    db = ag_root / "conversation_summaries.db"
+    if db.is_file():
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            if any(r[1] == "conversation_id" for r in conn.execute("PRAGMA table_info(conversation_summaries)")):
+                for row in conn.execute("SELECT * FROM conversation_summaries"):
+                    summaries.setdefault(row["conversation_id"], {}).update(dict(row))
+        finally:
+            conn.close()
+    groups = read_antigravity_conversation_groups(ag_root)
+    for gid, group in groups.items():
+        ids = group.get("conversationIds")
+        if isinstance(ids, list):
+            for cid in ids:
+                if isinstance(cid, str):
+                    item = summaries.setdefault(cid, {})
+                    if not item.get("group_id"):
+                        item["group_id"] = gid
+    for item in summaries.values():
+        gid = item.get("group_id")
+        if gid:
+            item["section_id"] = gid
+            name = str(groups.get(gid, {}).get("name") or "").strip()
+            item["section_name"] = name if name and not _is_uuid_like(name) else None
+    return summaries
 
 
 def resolve_or_register_antigravity_project(
@@ -773,7 +944,11 @@ def resolve_or_register_antigravity_project(
                     dec_res = str(Path(dec).expanduser().resolve())
                 except OSError:
                     dec_res = dec
-                if dec == effective_ws or dec_res == effective_ws:
+                try:
+                    same_folder = Path(dec_res).samefile(effective_ws)
+                except OSError:
+                    same_folder = False
+                if dec_res == effective_ws or same_folder:
                     matched = True
                     break
             if not matched:
@@ -831,6 +1006,7 @@ def write_antigravity_native_conversation(
     turns: list[tuple[str, str, str] | dict[str, Any]],
     now_ms: int,
     group_id: str = "",
+    section_name: str = "",
 ) -> dict[str, Any]:
     """Write native Antigravity 2.x `conversations/<uuid>.db`, `annotations/<uuid>.pbtxt`,
     `config/projects/<project_uuid>.json`, and `conversation_summaries.db` (`raw_summary` + FTS5)."""
@@ -869,6 +1045,13 @@ def write_antigravity_native_conversation(
             pass
         finally:
             ro.close()
+
+    section_name = (section_name or "").strip()
+    config_group_updated = False
+    if section_name or (group_id and (ag_root.parent / "config").exists()):
+        group_id, config_group_updated = upsert_antigravity_conversation_group(
+            ag_root, conv_id, group_id=group_id, section_name=section_name
+        )
 
     # 1. Project registry under `<gemini_home>/config/projects/<uuid>.json`
     gemini_home = ag_root.parent if ag_root.parent.name == ".gemini" else None
@@ -963,7 +1146,7 @@ def write_antigravity_native_conversation(
     escaped = title.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     secs = max(0, now_ms) // 1000
     nanos = (max(0, now_ms) % 1000) * 1_000_000
-    ts_token = f"{{seconds:{secs}  nanos:{nanos}}}"
+    ts_token = f"{{seconds:{secs} nanos:{nanos}}}"
     existing_raw = ann_path.read_text(encoding="utf-8", errors="replace") if ann_path.is_file() else ""
     parts_pb: list[str] = [f'title:"{escaped}"', f"last_user_view_time:{ts_token}"]
     if proj_id:
@@ -972,23 +1155,30 @@ def write_antigravity_native_conversation(
     if group_id:
         eg = group_id.replace("\\", "\\\\").replace('"', '\\"')
         parts_pb.append(f'conversation_group_id:"{eg}"')
-    for m_line in existing_raw.split("  "):
-        tok = m_line.strip()
-        if not tok or ":" not in tok:
+    tags: set[str] = set()
+    for key, value in _parse_pbtxt_fields(existing_raw):
+        if key in {"title", "last_user_view_time", "nanos"}:
             continue
-        k = tok.split(":", 1)[0].strip()
-        if k in {"title", "last_user_view_time"}:
+        if (key == "project_id" and proj_id) or (key == "conversation_group_id" and group_id):
             continue
-        if k == "project_id" and proj_id:
-            continue
-        if k == "conversation_group_id" and group_id:
-            continue
-        parts_pb.append(tok)
+        if key == "tags":
+            try:
+                tag = json.loads(value)
+            except ValueError:
+                tag = value
+            if isinstance(tag, str):
+                if tag in tags or (tag.startswith("section:") and _is_uuid_like(tag[8:])):
+                    continue
+                tags.add(tag)
+        parts_pb.append(f"{key}:{value}")
+    if section_name and not _is_uuid_like(section_name) and f"section:{section_name}" not in tags:
+        parts_pb.append("tags:" + json.dumps(f"section:{section_name}", ensure_ascii=False))
     atomic_write_bytes(ann_path, "  ".join(parts_pb).encode("utf-8"), mode=0o600)
 
     # 4. `conversation_summaries.db` (if initialized by Antigravity)
-    summary_updated = False
-    if summaries_db.is_file():
+    summary_updated = agyhub_updated = False
+    has_summary_db = summaries_db.is_file()
+    if has_summary_db or (ag_root / "agyhub_summaries_proto.pb").is_file():
         last_user_idx = -1
         last_user_ms = now_ms
         for idx, item in enumerate(turns):
@@ -1009,6 +1199,8 @@ def write_antigravity_native_conversation(
             folder_uri=folder_uri,
             traj_meta_blob=traj_meta_blob,
         )
+        agyhub_updated = upsert_agyhub_summaries_proto(ag_root, conv_id, raw_summary)
+    if has_summary_db:
         rw = sqlite3.connect(str(summaries_db), timeout=5.0)
         try:
             cols = {r[1] for r in rw.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
@@ -1017,30 +1209,28 @@ def write_antigravity_native_conversation(
                 last_mod_sql = epoch_ms_to_antigravity_sqlite_ts(now_ms)
                 last_user_sql = epoch_ms_to_antigravity_sqlite_ts(last_user_ms)
                 rw.execute("BEGIN IMMEDIATE")
-                if "raw_summary" in cols:
-                    rw.execute(
-                        """INSERT INTO conversation_summaries (
-                            conversation_id, title, preview, step_count, last_modified_time,
-                            workspace_uris, status, source, project_id, agent_name,
-                            parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
-                            not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
-                            app_data_dir, raw_summary, group_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', ?, '', '', 0, '', '', 0, 0, ?, ?, ?, ?, ?)
-                        ON CONFLICT(conversation_id) DO UPDATE SET
-                            title=excluded.title, preview=excluded.preview, step_count=excluded.step_count,
-                            last_modified_time=excluded.last_modified_time, workspace_uris=excluded.workspace_uris,
-                            status='CASCADE_RUN_STATUS_IDLE',
-                            project_id=CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE conversation_summaries.project_id END,
-                            parent_conversation_id=CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE conversation_summaries.parent_conversation_id END,
-                            last_user_input_time=excluded.last_user_input_time,
-                            last_user_input_step_index=excluded.last_user_input_step_index,
-                            raw_summary=excluded.raw_summary,
-                            group_id=CASE WHEN excluded.group_id != '' THEN excluded.group_id ELSE conversation_summaries.group_id END""",
-                        (
-                            conv_id, title, preview, len(turns), last_mod_sql, ws_uris_json,
-                            proj_id, last_user_sql, last_user_idx, ag_root.name or "antigravity", raw_summary, group_id,
-                        ),
-                    )
+                values = {
+                    "conversation_id": conv_id, "title": title, "preview": preview, "step_count": len(turns),
+                    "last_modified_time": last_mod_sql, "workspace_uris": ws_uris_json,
+                    "status": "CASCADE_RUN_STATUS_IDLE", "source": "", "project_id": proj_id, "agent_name": "",
+                    "parent_conversation_id": "", "nesting_depth": 0, "battle_id": "", "winning_conversation_id": "",
+                    "not_fully_idle": 0, "killed": 0, "last_user_input_time": last_user_sql,
+                    "last_user_input_step_index": last_user_idx, "app_data_dir": ag_root.name or "antigravity",
+                    "raw_summary": raw_summary, "group_id": group_id,
+                }
+                active = [key for key in values if key in cols]
+                update = {"title", "preview", "step_count", "last_modified_time", "workspace_uris", "status",
+                          "last_user_input_time", "last_user_input_step_index", "raw_summary"}
+                if proj_id:
+                    update.add("project_id")
+                if group_id:
+                    update.add("group_id")
+                assignments = [f"{key}=excluded.{key}" for key in active if key in update]
+                rw.execute(
+                    f"INSERT INTO conversation_summaries ({','.join(active)}) VALUES ({','.join('?' for _ in active)}) "
+                    f"ON CONFLICT(conversation_id) DO UPDATE SET {','.join(assignments)}",
+                    [values[key] for key in active],
+                )
                 has_fts = rw.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
                 if has_fts:
                     rw.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (conv_id,))
@@ -1061,4 +1251,5 @@ def write_antigravity_native_conversation(
         finally:
             rw.close()
 
-    return {"conv_db": str(conv_db), "project_id": proj_id, "summary_updated": summary_updated}
+    return {"conv_db": str(conv_db), "project_id": proj_id, "summary_updated": summary_updated,
+            "agyhub_updated": agyhub_updated, "config_group_updated": config_group_updated, "group_id": group_id}

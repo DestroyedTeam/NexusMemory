@@ -20,6 +20,7 @@ import os
 import shutil
 import sqlite3
 import tarfile
+import tempfile
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -210,6 +211,181 @@ def _target_mcp_relpath(lane: str) -> tuple[str, Path, str]:
     return "resources/mcp.sanitized.json", Path("mcp.json"), "mcp-json-merge"
 
 
+_TIER_C_EXPERIMENTAL_LANES = frozenset({"warp-oz", "windsurf", "trae", "kiro", "amp"})
+
+
+def _is_temp_or_sandbox_path(path: Path) -> bool:
+    """Return True when `path` lives inside a system temporary or isolated sandbox directory."""
+    resolved = path.expanduser().resolve()
+    temp_roots = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
+    if Path("/private/tmp").exists():
+        temp_roots.append(Path("/private/tmp").resolve())
+    if Path("/var/folders").exists():
+        temp_roots.append(Path("/var/folders").resolve())
+    if Path("/private/var/folders").exists():
+        temp_roots.append(Path("/private/var/folders").resolve())
+    for tr in temp_roots:
+        if resolved == tr or resolved.is_relative_to(tr):
+            return True
+    lowered_parts = {p.lower() for p in resolved.parts}
+    return bool(lowered_parts & {"nexus-memory-sandbox", "pytest-of-root"}) or any(
+        p.startswith("pytest-") or p.startswith("nexus-sandbox") for p in lowered_parts
+    )
+
+
+def _assert_tier_c_live_guard(lane: str, target_root: Path, *, allow_experimental: bool) -> None:
+    """Block unverified Tier-C writes to live user home directories unless `--experimental` is explicitly passed."""
+    if lane not in _TIER_C_EXPERIMENTAL_LANES or allow_experimental:
+        return
+    resolved = target_root.expanduser().resolve()
+    home = Path.home().resolve()
+    if (resolved == home or resolved.is_relative_to(home)) and not _is_temp_or_sandbox_path(resolved):
+        raise PermissionError(
+            f"Tier-C target '{lane}' does not have an officially verified live write contract; "
+            f"refusing write to live home path {resolved} without allow_experimental=True (--experimental)."
+        )
+
+
+def _detect_db_merge_collisions(src: Path, dst: Path, kind: str) -> list[str]:
+    """Read-only pre-flight collision inspection for `*-db-merge` and `*-vscdb-merge` operations."""
+    if not dst.is_file():
+        return []
+    found: list[str] = []
+    try:
+        conn = sqlite3.connect(f"file:{dst.resolve()}?mode=ro", uri=True, timeout=3.0)
+    except sqlite3.Error:
+        return []
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if kind == "cursor-vscdb-merge":
+            if "cursorDiskKV" in tables:
+                payload = json.loads(src.read_text(encoding="utf-8-sig"))
+                ckey = str(payload.get("composer_key") or "")
+                if ckey and conn.execute("SELECT 1 FROM cursorDiskKV WHERE key = ?", (ckey,)).fetchone():
+                    found.append(f"{dst} ({ckey})")
+        elif kind == "t3code-statev2-merge":
+            if "orchestration_v2_projection_threads" in tables:
+                payload = json.loads(src.read_text(encoding="utf-8-sig"))
+                sid = str(payload.get("threadId") or payload.get("id") or src.stem)
+                if sid and conn.execute("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (thread_id={sid})")
+        elif kind == "workbuddy-db-merge":
+            if "sessions" in tables:
+                hdr_line = _read_first_nonempty_line(src)
+                hdr = json.loads(hdr_line) if hdr_line else {}
+                sid = str((hdr.get("id") or hdr.get("sessionId") or src.stem) if isinstance(hdr, dict) else src.stem)
+                if sid and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (session_id={sid})")
+        elif kind == "opencode-db-merge":
+            payload = json.loads(src.read_text(encoding="utf-8-sig"))
+            info = payload.get("info") if isinstance(payload, dict) else {}
+            sid = str((info.get("id") if isinstance(info, dict) else None) or payload.get("id") or src.stem)
+            if sid:
+                if "session_v2" in tables and conn.execute("SELECT 1 FROM session_v2 WHERE id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (session_v2.id={sid})")
+                elif "session" in tables and conn.execute("SELECT 1 FROM session WHERE id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (session.id={sid})")
+        elif kind == "goose-db-merge":
+            if "sessions" in tables:
+                first_line = _read_first_nonempty_line(src)
+                hdr = json.loads(first_line) if first_line else {}
+                sid = str((hdr.get("id") if isinstance(hdr, dict) and "role" not in hdr else None) or src.stem)
+                if sid and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (session_id={sid})")
+        elif kind == "cline-db-merge":
+            sid = src.parent.name
+            if sid:
+                for tbl, col in (("sessions", "id"), ("tasks", "id")):
+                    if tbl in tables:
+                        tcols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+                        if col in tcols and conn.execute(f"SELECT 1 FROM {tbl} WHERE {col} = ?", (sid,)).fetchone():
+                            found.append(f"{dst} ({tbl}.{col}={sid})")
+                            break
+        elif kind == "zed-threads-db-merge":
+            if "threads" in tables:
+                payload = json.loads(src.read_text(encoding="utf-8-sig"))
+                sid = str((payload.get("id") if isinstance(payload, dict) else None) or src.stem)
+                if sid and conn.execute("SELECT 1 FROM threads WHERE id = ?", (sid,)).fetchone():
+                    found.append(f"{dst} (thread_id={sid})")
+        elif kind == "kiro-db-merge":
+            if "conversations_v2" in tables:
+                first_line = _read_first_nonempty_line(src)
+                hdr = json.loads(first_line) if first_line else {}
+                cid = str((hdr.get("conversation_id") if isinstance(hdr, dict) else None) or src.stem)
+                cwd = str((hdr.get("cwd") if isinstance(hdr, dict) else None) or "")
+                kcols = {r[1] for r in conn.execute("PRAGMA table_info(conversations_v2)")}
+                if cid and "conversation_id" in kcols:
+                    if conn.execute("SELECT 1 FROM conversations_v2 WHERE conversation_id = ?", (cid,)).fetchone():
+                        found.append(f"{dst} (conversation_id={cid})")
+                elif cid and "key" in kcols and cwd:
+                    row = conn.execute("SELECT value FROM conversations_v2 WHERE key = ?", (cwd,)).fetchone()
+                    if row and row[0] and cid in str(row[0]):
+                        found.append(f"{dst} (conversation_id={cid})")
+    except (OSError, json.JSONDecodeError, sqlite3.Error, ValueError):
+        return []
+    finally:
+        conn.close()
+    return found
+
+
+def _upsert_cursor_item_table_composer(conn: sqlite3.Connection, composer: dict[str, Any]) -> None:
+    """Maintain Cursor's `ItemTable['composer.composerData']` (`allComposers`) sidebar index."""
+    conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+    row = conn.execute("SELECT value FROM ItemTable WHERE key = 'composer.composerData'").fetchone()
+    doc: dict[str, Any] = {}
+    if row and row[0] is not None:
+        raw_val = row[0].decode("utf-8", errors="replace") if isinstance(row[0], (bytes, bytearray)) else str(row[0])
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict):
+                doc = parsed
+        except json.JSONDecodeError:
+            doc = {}
+    all_composers = doc.get("allComposers")
+    if not isinstance(all_composers, list):
+        all_composers = []
+    cid = str(composer.get("composerId") or "")
+    if not cid:
+        return
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    created_at = int(composer.get("createdAt") or now_ms)
+    updated_at = int(composer.get("lastUpdatedAt") or created_at)
+    entry = {
+        "type": "head",
+        "composerId": cid,
+        "name": str(composer.get("name") or composer.get("title") or cid),
+        "createdAt": created_at,
+        "lastUpdatedAt": updated_at,
+        "unifiedMode": str(composer.get("unifiedMode") or "agent"),
+        "forceMode": str(composer.get("forceMode") or "edit"),
+        "isArchived": bool(composer.get("isArchived", False)),
+        "isDraft": bool(composer.get("isDraft", False)),
+        "subtitle": str(composer.get("subtitle") or ""),
+        "contextUsagePercent": composer.get("contextUsagePercent", 0),
+        "totalLinesAdded": composer.get("totalLinesAdded", 0),
+        "totalLinesRemoved": composer.get("totalLinesRemoved", 0),
+        "filesChangedCount": composer.get("filesChangedCount", 0),
+        "hasUnreadMessages": bool(composer.get("hasUnreadMessages", False)),
+    }
+    replaced = False
+    for idx, item in enumerate(all_composers):
+        if isinstance(item, dict) and str(item.get("composerId") or "") == cid:
+            merged = dict(item)
+            merged.update(entry)
+            all_composers[idx] = merged
+            replaced = True
+            break
+    if not replaced:
+        all_composers.insert(0, entry)
+    doc["allComposers"] = all_composers
+    if not doc.get("selectedComposerIds"):
+        doc["selectedComposerIds"] = [cid]
+    conn.execute(
+        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('composer.composerData', ?)",
+        (json.dumps(doc, ensure_ascii=False),),
+    )
+
+
 def _plan_apply_operations(
     bundle_root: Path,
     manifest: dict[str, Any],
@@ -223,6 +399,11 @@ def _plan_apply_operations(
     """Return list of `(src_in_bundle, dst_in_target, kind)` operations cleanly validated."""
     ops: list[tuple[Path, Path, str]] = []
     lane = manifest.get("target_lane", "claude-code")
+    if lane == "t3code":
+        from .harnesses_extended import assert_not_live_t3_userdata_path
+
+        assert_not_live_t3_userdata_path(target_root)
+        assert_not_live_t3_userdata_path(target_root / "userdata" / "statev2.sqlite")
 
     for sess in manifest.get("target_sessions", []):
         rel = sess.get("target_relative_path")
@@ -237,16 +418,31 @@ def _plan_apply_operations(
             dst = ensure_within_root(target_root / "projects" / project_key / Path(rel).name, target_root)
             ops.append((src, dst, "claude-code-transcript"))
         elif lane in {"claude-desktop-3p-chat", "claude-desktop-3p-cowork"}:
-            # Map claude_desktop_3p/local-agent-mode-sessions/... -> <target_root>/local-agent-mode-sessions/...
+            # Map claude_desktop_3p/local-agent-mode-sessions/... -> <target_root>/local-agent-mode-sessions/<real-dev>/<real-org>/...
+            from .claude_desktop_3p import DEFAULT_3P_DEVICE_ID, discover_claude_desktop_scope_dirs
+
             rel_under_3p = Path(*Path(rel).parts[1:])
-            dst_audit = ensure_within_root(target_root / rel_under_3p, target_root)
-            ops.append((src, dst_audit, "desktop-3p-audit"))
+            real_dirs = discover_claude_desktop_scope_dirs(target_root, subdir="local-agent-mode-sessions")
             side_rel = sess.get("sidecar_relative_path")
-            if side_rel:
-                side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
-                side_under_3p = Path(*Path(side_rel).parts[1:])
-                dst_side = ensure_within_root(target_root / side_under_3p, target_root)
-                ops.append((side_src, dst_side, "desktop-3p-sidecar"))
+            if real_dirs and DEFAULT_3P_DEVICE_ID in rel_under_3p.parts:
+                # rel_under_3p is local-agent-mode-sessions/<dev>/<org>/local_<sid>/audit.jsonl
+                tail_parts = rel_under_3p.parts[3:] if len(rel_under_3p.parts) >= 4 else (rel_under_3p.parent.name, rel_under_3p.name)
+                for rdir in real_dirs:
+                    dst_audit = ensure_within_root(rdir.joinpath(*tail_parts), target_root)
+                    ops.append((src, dst_audit, "desktop-3p-audit"))
+                    if side_rel:
+                        side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
+                        side_under_3p = Path(*Path(side_rel).parts[1:])
+                        dst_side = ensure_within_root(rdir / side_under_3p.name, target_root)
+                        ops.append((side_src, dst_side, "desktop-3p-sidecar"))
+            else:
+                dst_audit = ensure_within_root(target_root / rel_under_3p, target_root)
+                ops.append((src, dst_audit, "desktop-3p-audit"))
+                if side_rel:
+                    side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
+                    side_under_3p = Path(*Path(side_rel).parts[1:])
+                    dst_side = ensure_within_root(target_root / side_under_3p, target_root)
+                    ops.append((side_src, dst_side, "desktop-3p-sidecar"))
         elif lane == "claude-desktop-3p-code":
             idx_rel = sess.get("index_relative_path")
             if idx_rel:
@@ -286,12 +482,24 @@ def _plan_apply_operations(
                 dst_tr = ensure_within_root(cc_base / "projects" / project_key / Path(rel).name, cc_base)
                 ops.append((src, dst_tr, "claude-code-transcript"))
             else:
+                from .claude_desktop_3p import DEFAULT_3P_DEVICE_ID, discover_claude_desktop_scope_dirs
+
                 rel_under_3p = Path(*Path(rel).parts[1:])
-                ops.append((src, ensure_within_root(target_root / rel_under_3p, target_root), "desktop-3p-audit"))
+                real_dirs = discover_claude_desktop_scope_dirs(target_root, subdir="local-agent-mode-sessions")
                 side_rel = sess.get("sidecar_relative_path")
-                if side_rel:
-                    side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
-                    ops.append((side_src, ensure_within_root(target_root / Path(*Path(side_rel).parts[1:]), target_root), "desktop-3p-sidecar"))
+                if real_dirs and DEFAULT_3P_DEVICE_ID in rel_under_3p.parts:
+                    tail_parts = rel_under_3p.parts[3:] if len(rel_under_3p.parts) >= 4 else (rel_under_3p.parent.name, rel_under_3p.name)
+                    for rdir in real_dirs:
+                        ops.append((src, ensure_within_root(rdir.joinpath(*tail_parts), target_root), "desktop-3p-audit"))
+                        if side_rel:
+                            side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
+                            side_under_3p = Path(*Path(side_rel).parts[1:])
+                            ops.append((side_src, ensure_within_root(rdir / side_under_3p.name, target_root), "desktop-3p-sidecar"))
+                else:
+                    ops.append((src, ensure_within_root(target_root / rel_under_3p, target_root), "desktop-3p-audit"))
+                    if side_rel:
+                        side_src = ensure_within_root(bundle_root / side_rel, bundle_root)
+                        ops.append((side_src, ensure_within_root(target_root / Path(*Path(side_rel).parts[1:]), target_root), "desktop-3p-sidecar"))
         elif lane == "codex":
             rel_parts = Path(rel).parts
             rel_under_codex = Path(*rel_parts[1:]) if len(rel_parts) >= 2 and rel_parts[0] == "codex_sessions" else (Path("sessions") / Path(rel).name)
@@ -326,7 +534,8 @@ def _plan_apply_operations(
         elif lane == "pi":
             parts = Path(rel).parts
             project_key = parts[1] if len(parts) >= 2 else "default"
-            dst = ensure_within_root(target_root / "agent" / "sessions" / project_key / Path(rel).name, target_root)
+            pi_agent_base = target_root if target_root.name == "agent" else (target_root / "agent")
+            dst = ensure_within_root(pi_agent_base / "sessions" / project_key / Path(rel).name, target_root)
             ops.append((src, dst, "pi-session"))
         elif lane == "dsh":
             rel_parts = Path(rel).parts
@@ -550,6 +759,7 @@ def apply_bundle(
     include_instructions: bool = False,
     gate_config: GateConfig | None = None,
     allow_cloud_sync_path: str | Path | None = None,
+    allow_experimental: bool = False,
     on_progress: Callable[[str, int, int, str], None] | None = None,
     cleanup_backup_after_verify: bool = False,
     auto_prune_keep: int | None = DEFAULT_MAX_KEEP_TRANSACTIONS,
@@ -606,6 +816,9 @@ def apply_bundle(
                 "codex-session-index-merge",
                 "continue-sessions-index-merge",
                 "gemini-projects-merge",
+            }:
+                action = "merge_existing"
+            elif kind in {
                 "cursor-vscdb-merge",
                 "t3code-statev2-merge",
                 "workbuddy-db-merge",
@@ -615,7 +828,12 @@ def apply_bundle(
                 "zed-threads-db-merge",
                 "kiro-db-merge",
             }:
-                action = "merge_existing"
+                db_cols = _detect_db_merge_collisions(src, dst, kind)
+                if db_cols:
+                    collisions.extend(db_cols)
+                    action = "collision_refused" if on_collision == "refuse" else "merge_existing"
+                else:
+                    action = "merge_existing"
             elif kind == "gemini-project-root":
                 action = "skip_existing"
             else:
@@ -655,6 +873,14 @@ def apply_bundle(
     if not apply:
         return plan_summary
 
+    # Hard V1 T3 read-only fence & Tier-C live-home experimental guard
+    if lane == "t3code":
+        from .harnesses_extended import assert_not_live_t3_userdata_path
+
+        assert_not_live_t3_userdata_path(troot)
+        assert_not_live_t3_userdata_path(troot / "userdata" / "statev2.sqlite")
+    _assert_tier_c_live_guard(lane, troot, allow_experimental=allow_experimental)
+
     # Stage 1 & 2 Write Gate check
     for write_root in [troot, *([croot] if croot else [])]:
         gate = check_write_gate(write_root, gate_config=gate_config, allow_cloud_sync_path=allow_cloud_sync_path)
@@ -680,12 +906,20 @@ def apply_bundle(
         if op["action"] != "skip_existing" and Path(op["dst"]).resolve().is_relative_to(troot)
     ]
     if lane == "codex":
-        for extra_db in (troot / "state_5.sqlite", troot / "thread_history_1.sqlite"):
+        for extra_db in (
+            troot / "state_5.sqlite",
+            troot / "thread_history_1.sqlite",
+            troot / ".codex-global-state.sqlite",
+        ):
             if extra_db.is_file():
                 primary_touched.append(extra_db)
     elif lane == "antigravity":
-        if (troot / "conversation_summaries.db").is_file():
-            primary_touched.append(troot / "conversation_summaries.db")
+        for extra_ag in (
+            troot / "conversation_summaries.db",
+            troot / "agyhub_summaries_proto.pb",
+        ):
+            if extra_ag.is_file():
+                primary_touched.append(extra_ag)
         for op in resolved_ops:
             if op["action"] != "skip_existing" and op["kind"] == "antigravity-transcript":
                 tp = Path(op["dst"])
@@ -698,6 +932,34 @@ def apply_bundle(
     backup_sha = primary_bk["backup_sha256"]
     pre_count = len(primary_bk["modified_files"])
     pre_sha = primary_bk["scoped_pre_sha256"]
+
+    ag_cfg_backup: dict[str, Any] | None = None
+    ag_cfg_pre_files: set[str] = set()
+    ag_cfg_root = troot.parent / "config"
+    if lane == "antigravity":
+        ag_cfg_touched: list[Path] = []
+        if ag_cfg_root.is_dir():
+            for cand in (ag_cfg_root / "config.json", ag_cfg_root / "app_storage.json"):
+                if cand.is_file() and not cand.is_symlink():
+                    ag_cfg_touched.append(cand)
+            proj_dir = ag_cfg_root / "projects"
+            if proj_dir.is_dir():
+                for pf in sorted(proj_dir.glob("*.json")):
+                    if pf.is_file() and not pf.is_symlink():
+                        ag_cfg_touched.append(pf)
+            ag_cfg_pre_files = {p.relative_to(ag_cfg_root).as_posix() for p in ag_cfg_touched}
+            ag_cfg_tar = journal_root / "pristine_antigravity_config_backup.tar.gz"
+            ag_cfg_bk = _create_scoped_backup(ag_cfg_root, ag_cfg_touched, ag_cfg_tar)
+            ag_cfg_backup = {
+                "root": str(ag_cfg_root),
+                "rollback_mode": "scoped",
+                "pre_file_count": len(ag_cfg_bk["modified_files"]),
+                "pre_tree_sha256": ag_cfg_bk["scoped_pre_sha256"],
+                "backup_archive": str(ag_cfg_tar),
+                "backup_sha256": ag_cfg_bk["backup_sha256"],
+                "created_rel_paths": list(ag_cfg_bk["created_rel_paths"]),
+                "modified_files": ag_cfg_bk["modified_files"],
+            }
 
     extra_backup: dict[str, Any] | None = None
     if croot is not None:
@@ -799,23 +1061,41 @@ def apply_bundle(
         elif op["kind"] == "cursor-vscdb-merge":
             payload = json.loads(src.read_text(encoding="utf-8-sig"))
             ensure_private_dir(dst.parent)
-            conn = sqlite3.connect(dst)
+            conn = sqlite3.connect(dst, timeout=20.0)
             try:
                 conn.execute("CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
                 ckey = str(payload["composer_key"])
+                composer_obj = dict(payload.get("composer") or {})
+                bubbles_obj = dict(payload.get("bubbles") or {})
                 existing = conn.execute("SELECT 1 FROM cursorDiskKV WHERE key = ?", (ckey,)).fetchone()
                 if existing and on_collision == "refuse":
                     raise FileExistsError(f"cursor composer key already exists in state.vscdb: {ckey}")
+                if existing and on_collision == "rename":
+                    old_cid = str(composer_obj.get("composerId") or ckey.removeprefix("composerData:"))
+                    new_cid = str(uuid.uuid4())
+                    while conn.execute("SELECT 1 FROM cursorDiskKV WHERE key = ?", (f"composerData:{new_cid}",)).fetchone():
+                        new_cid = str(uuid.uuid4())
+                    ckey = f"composerData:{new_cid}"
+                    composer_obj["composerId"] = new_cid
+                    remapped_bubbles: dict[str, Any] = {}
+                    old_prefix = f"bubbleId:{old_cid}:"
+                    for bkey, bval in bubbles_obj.items():
+                        bkey_str = str(bkey)
+                        new_bkey = f"bubbleId:{new_cid}:{bkey_str[len(old_prefix):]}" if bkey_str.startswith(old_prefix) else bkey_str
+                        remapped_bubbles[new_bkey] = bval
+                    bubbles_obj = remapped_bubbles
+                    existing = None
                 if not existing or on_collision != "skip":
                     conn.execute(
                         "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
-                        (ckey, json.dumps(payload["composer"], ensure_ascii=False)),
+                        (ckey, json.dumps(composer_obj, ensure_ascii=False)),
                     )
-                    for bkey, bval in (payload.get("bubbles") or {}).items():
+                    for bkey, bval in bubbles_obj.items():
                         conn.execute(
                             "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
                             (str(bkey), json.dumps(bval, ensure_ascii=False)),
                         )
+                    _upsert_cursor_item_table_composer(conn, composer_obj)
                 conn.commit()
             finally:
                 conn.close()
@@ -871,22 +1151,39 @@ def apply_bundle(
         else:
             if op["kind"] == "skill-file" and dst.is_symlink():
                 raise PermissionError(f"refusing to overwrite hub-managed symlink skill file: {dst}")
-            atomic_copy_file(src, dst, mode=0o600)
+            if op["kind"] == "pi-session" and op["action"] == "create_renamed":
+                raw_lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
+                if raw_lines:
+                    try:
+                        hdr = json.loads(raw_lines[0])
+                        if isinstance(hdr, dict) and hdr.get("type") == "session":
+                            hdr["id"] = dst.stem
+                            raw_lines[0] = json.dumps(hdr, ensure_ascii=False)
+                    except json.JSONDecodeError:
+                        pass
+                atomic_write_bytes(dst, ("\n".join(raw_lines) + "\n").encode("utf-8"), mode=0o600)
+            else:
+                atomic_copy_file(src, dst, mode=0o600)
         written_files.append({**op, "written_sha256": sha256_file(dst)})
         done_ops += 1
         if on_progress is not None:
             on_progress("apply", done_ops, max(total_ops, 1), dst.name)
 
-    # Post-copy native SQLite index sync for Codex 0.173+ (`state_5.sqlite` + `thread_history_1.sqlite`)
+    # Post-copy native SQLite index sync for Codex 0.173+ (`state_5.sqlite` + `thread_history_1.sqlite` + `.codex-global-state.sqlite`)
     if lane == "codex":
         codex_rollouts = [Path(w["dst"]) for w in written_files if w.get("kind") == "codex-rollout" and Path(w["dst"]).is_file()]
-        if codex_rollouts and ((troot / "state_5.sqlite").is_file() or (troot / "thread_history_1.sqlite").is_file()):
+        if codex_rollouts and (
+            (troot / "state_5.sqlite").is_file()
+            or (troot / "thread_history_1.sqlite").is_file()
+            or (troot / ".codex-global-state.sqlite").is_file()
+        ):
             from .codex import merge_codex_state5_and_history_batch
 
             merge_codex_state5_and_history_batch(troot, codex_rollouts)
             for wf in written_files:
                 if wf.get("kind") == "codex-rollout" and Path(wf["dst"]).is_file():
                     wf["written_sha256"] = sha256_file(wf["dst"])
+                    wf["post_synced"] = True
 
     # Post-copy native 5-component Antigravity 2.x sync (`conversations/<uuid>.db`, `conversation_summaries.db`
     # non-NULL `raw_summary` + FTS5, `annotations/<uuid>.pbtxt`, and `~/.gemini/config/projects/<uuid>.json`)
@@ -938,7 +1235,38 @@ def apply_bundle(
                         turns=turns_ag,
                         now_ms=now_ag_ms,
                         group_id=str(meta_d.get("section_id") or meta_d.get("group_id") or ""),
+                        section_name=str(meta_d.get("section_name") or ""),
                     )
+            if ag_cfg_root.is_dir():
+                post_cfg_files: set[str] = set()
+                for cand in (ag_cfg_root / "config.json", ag_cfg_root / "app_storage.json"):
+                    if cand.is_file() and not cand.is_symlink():
+                        post_cfg_files.add(cand.relative_to(ag_cfg_root).as_posix())
+                proj_dir = ag_cfg_root / "projects"
+                if proj_dir.is_dir():
+                    for pf in sorted(proj_dir.glob("*.json")):
+                        if pf.is_file() and not pf.is_symlink():
+                            post_cfg_files.add(pf.relative_to(ag_cfg_root).as_posix())
+                newly_created_cfg = sorted(post_cfg_files - ag_cfg_pre_files)
+                if newly_created_cfg:
+                    if ag_cfg_backup is None:
+                        ag_cfg_tar = journal_root / "pristine_antigravity_config_backup.tar.gz"
+                        empty_bk = _create_scoped_backup(ag_cfg_root, [], ag_cfg_tar)
+                        ag_cfg_backup = {
+                            "root": str(ag_cfg_root),
+                            "rollback_mode": "scoped",
+                            "pre_file_count": 0,
+                            "pre_tree_sha256": empty_bk["scoped_pre_sha256"],
+                            "backup_archive": str(ag_cfg_tar),
+                            "backup_sha256": empty_bk["backup_sha256"],
+                            "created_rel_paths": newly_created_cfg,
+                            "modified_files": [],
+                        }
+                    else:
+                        existing_created = set(ag_cfg_backup.get("created_rel_paths", []))
+                        for rel_c in newly_created_cfg:
+                            if rel_c not in existing_created:
+                                ag_cfg_backup["created_rel_paths"].append(rel_c)
 
     # Batch-merge T3 Code threads per statev2.sqlite (single SQLite transaction, parent-before-child ordering)
     if t3_groups:
@@ -981,6 +1309,46 @@ def apply_bundle(
                     hdr = {}
                 wb_entries.append(hdr if isinstance(hdr, dict) else {})
             wb_metas = merge_workbuddy_sessions_batch(dst, wb_entries, on_collision=on_collision)
+            renamed_wb: dict[str, str] = {}
+            for meta in wb_metas:
+                if isinstance(meta.get("renamed_ids"), dict):
+                    renamed_wb.update({str(k): str(v) for k, v in meta["renamed_ids"].items()})
+            if renamed_wb:
+                for wf in written_files:
+                    if wf.get("kind") != "workbuddy-project-session":
+                        continue
+                    cur_dst = Path(wf["dst"])
+                    old_sid = Path(wf.get("original_dst") or cur_dst).stem
+                    new_sid = renamed_wb.get(old_sid) or renamed_wb.get(cur_dst.stem)
+                    if not new_sid or new_sid == cur_dst.stem or not cur_dst.is_file():
+                        continue
+                    new_dst = cur_dst.with_name(f"{new_sid}{cur_dst.suffix}")
+                    rewritten_lines: list[str] = []
+                    for ln in cur_dst.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not ln.strip():
+                            continue
+                        try:
+                            obj = json.loads(ln)
+                            if isinstance(obj, dict):
+                                if obj.get("id") == old_sid:
+                                    obj["id"] = new_sid
+                                if obj.get("sessionId") == old_sid:
+                                    obj["sessionId"] = new_sid
+                            rewritten_lines.append(json.dumps(obj, ensure_ascii=False))
+                        except json.JSONDecodeError:
+                            rewritten_lines.append(ln)
+                    atomic_write_bytes(new_dst, ("\n".join(rewritten_lines) + "\n").encode("utf-8"), mode=0o600)
+                    old_rel = cur_dst.relative_to(troot).as_posix()
+                    cur_dst.unlink(missing_ok=True)
+                    wf["dst"] = str(new_dst)
+                    wf["written_sha256"] = sha256_file(new_dst)
+                    wf["src_sha256"] = wf["written_sha256"]
+                    wf["post_synced"] = True
+                    if old_rel in primary_bk["created_rel_paths"]:
+                        primary_bk["created_rel_paths"].remove(old_rel)
+                    new_rel = new_dst.relative_to(troot).as_posix()
+                    if new_rel not in primary_bk["created_rel_paths"]:
+                        primary_bk["created_rel_paths"].append(new_rel)
             db_sha = sha256_file(dst) if dst.is_file() else ""
             for op, meta in zip(group_ops, wb_metas):
                 written_files.append({**op, "workbuddy_session_id": meta.get("session_id"), "written_sha256": db_sha})
@@ -1116,10 +1484,18 @@ def apply_bundle(
     for wf in written_files:
         post_h.update(f"{wf['dst']}\x00{wf['written_sha256']}\n".encode("utf-8"))
     post_sha = post_h.hexdigest()
-    total_backup_bytes = int(primary_bk.get("backup_bytes") or 0) + (
-        int(Path(extra_backup["backup_archive"]).stat().st_size)
-        if extra_backup and Path(extra_backup["backup_archive"]).is_file()
-        else 0
+    total_backup_bytes = (
+        int(primary_bk.get("backup_bytes") or 0)
+        + (
+            int(Path(extra_backup["backup_archive"]).stat().st_size)
+            if extra_backup and Path(extra_backup["backup_archive"]).is_file()
+            else 0
+        )
+        + (
+            int(Path(ag_cfg_backup["backup_archive"]).stat().st_size)
+            if ag_cfg_backup and Path(ag_cfg_backup["backup_archive"]).is_file()
+            else 0
+        )
     )
     tx_record: dict[str, Any] = {
         "schema": "nexus-memory.transaction.v2",
@@ -1139,6 +1515,7 @@ def apply_bundle(
         "created_rel_paths": primary_bk["created_rel_paths"],
         "modified_files": primary_bk["modified_files"],
         "claude_dir_backup": extra_backup,
+        "antigravity_config_backup": ag_cfg_backup,
         "written_files": written_files,
         "journal_dir": str(journal_root),
     }
@@ -1196,7 +1573,15 @@ def verify_transaction(tx_dir: str | Path) -> dict[str, Any]:
             errors.append(f"missing written file: {dst}")
             continue
         actual = sha256_file(dst)
-        expected_hash = wf["written_sha256"] if (wf.get("action") == "merge_existing" or str(wf.get("kind") or "").endswith("-merge")) else wf["src_sha256"]
+        expected_hash = (
+            wf["written_sha256"]
+            if (
+                wf.get("post_synced")
+                or wf.get("action") in {"merge_existing", "create_renamed"}
+                or str(wf.get("kind") or "").endswith("-merge")
+            )
+            else wf["src_sha256"]
+        )
         if actual != expected_hash:
             errors.append(f"hash mismatch on {dst}: expected {expected_hash}, got {actual}")
         if wf.get("kind") == "t3code-statev2-merge" and wf.get("t3code_thread_id"):
@@ -1371,7 +1756,23 @@ def rollback_transaction(tx_dir: str | Path, *, cleanup_backup: bool = False) ->
                 cb["pre_tree_sha256"],
             )
 
-    ok = primary["exact_match"] and (extra["exact_match"] if extra is not None else True)
+    ag_cfg_restore = None
+    if tx.get("antigravity_config_backup"):
+        acb = tx["antigravity_config_backup"]
+        ag_cfg_restore = _restore_scoped_backup(
+            Path(acb["root"]),
+            Path(acb["backup_archive"]),
+            acb["backup_sha256"],
+            acb["pre_tree_sha256"],
+            acb.get("created_rel_paths", []),
+            acb.get("modified_files", []),
+        )
+
+    ok = (
+        primary["exact_match"]
+        and (extra["exact_match"] if extra is not None else True)
+        and (ag_cfg_restore["exact_match"] if ag_cfg_restore is not None else True)
+    )
     cleanup_res = None
     if ok:
         tx["rolled_back"] = True
@@ -1391,5 +1792,6 @@ def rollback_transaction(tx_dir: str | Path, *, cleanup_backup: bool = False) ->
         "transaction_id": tx.get("transaction_id"),
         "primary_restore": primary,
         "claude_dir_restore": extra,
+        "antigravity_config_restore": ag_cfg_restore,
         "backup_cleanup": cleanup_res,
     }

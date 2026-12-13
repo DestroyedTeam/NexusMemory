@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from typing import Any, Iterable
 
 from .live_protocol import (
     GENESIS_HASH,
+    MAX_SAFE_SEQUENCE,
     create_session_event,
     validate_session_event,
 )
@@ -56,6 +58,80 @@ def _safe_id(raw: str, prefix: str) -> str:
     return f"{prefix}:{cleaned}"[:240]
 
 
+def _readable_name(value: str) -> str:
+    value = value.strip()
+    return "" if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.I) else value
+
+
+def _redacted_content(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_text(value)[0]
+    if isinstance(value, list):
+        return [_redacted_content(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redacted_content(item) for key, item in value.items()}
+    return value
+
+
+def _needs_json_encoding(value: Any, depth: int = 0) -> bool:
+    # The hash-chain protocol rejects floats, large integers and deep payloads.
+    if depth > 63 or isinstance(value, float):
+        return True
+    if isinstance(value, int):
+        return abs(value) > MAX_SAFE_SEQUENCE
+    if isinstance(value, (list, dict)):
+        items = value.values() if isinstance(value, dict) else value
+        return any(_needs_json_encoding(item, depth + 1) for item in items)
+    return False
+
+
+def _message_content(payload: dict[str, Any], text: str) -> Any:
+    if "content" in payload:
+        return payload["content"]
+    if isinstance(payload.get("nexus_content_json"), str):
+        return json.loads(payload["nexus_content_json"])
+    return {k: payload[k] for k in _TOOL_FIELDS if k in payload} or text
+
+
+_TOOL_FIELDS = ("call_id", "tool_name", "name", "arguments_json", "arguments", "command", "cwd", "output", "exit_code", "is_error")
+
+
+def _section_columns(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    return ({r[1] for r in conn.execute("PRAGMA table_info(section_groups)")},
+            {r[1] for r in conn.execute("PRAGMA table_info(section_memberships)")})
+
+
+def _column(columns: set[str], *names: str) -> str | None:
+    return next((name for name in names if name in columns), None)
+
+
+def _write_section(conn: sqlite3.Connection, columns: tuple[set[str], set[str]], sid: str,
+                   sec_id: str, name: str, origin: str, source_key: Any, now_ms: int) -> None:
+    groups, members = columns
+    gid = _column(groups, "section_id", "group_id", "id")
+    if not gid:
+        return
+    if name:
+        values = {"section_id": sec_id, "group_id": sec_id, "id": sec_id, "name": name, "title": name,
+                  "source_origin": origin, "updated_at_ms": now_ms}
+        active = [key for key in values if key in groups]
+        conflict = "ON CONFLICT DO NOTHING"
+        if {"section_id", "updated_at_ms"} <= groups:
+            updates = [f"{key}=excluded.{key}" for key in ("name", "title") if key in groups]
+            updates.append("updated_at_ms=MAX(section_groups.updated_at_ms, excluded.updated_at_ms)")
+            conflict = "ON CONFLICT(section_id) DO UPDATE SET " + ",".join(updates)
+        conn.execute(f"INSERT INTO section_groups ({','.join(active)}) VALUES ({','.join('?' for _ in active)}) {conflict}",
+                     [values[key] for key in active])
+    elif not conn.execute(f"SELECT 1 FROM section_groups WHERE {gid}=?", (sec_id,)).fetchone():
+        return
+    if members & {"session_id", "thread_id"} and members & {"section_id", "group_id"}:
+        values = {"session_id": sid, "thread_id": sid, "section_id": sec_id, "group_id": sec_id,
+                  "source_item_key": source_key, "added_at_ms": now_ms}
+        active = [key for key in values if key in members]
+        conn.execute(f"INSERT INTO section_memberships ({','.join(active)}) VALUES ({','.join('?' for _ in active)}) "
+                     "ON CONFLICT DO NOTHING", [values[key] for key in active])
+
+
 def import_graphs_to_canonical_sqlite(
     db_path: str | Path,
     graphs: Iterable[ConversationGraph],
@@ -81,6 +157,7 @@ def import_graphs_to_canonical_sqlite(
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+        columns = _section_columns(conn)
         for graph in graphs:
             sid = (graph.source_id or "").strip()
             if not sid:
@@ -112,6 +189,10 @@ def import_graphs_to_canonical_sqlite(
             fencing_token = str(max(1, fencing_floor))
             src_fmt = graph.source_format or "python-import"
 
+            sec_id = str(graph.metadata.get("section_id") or graph.metadata.get("group_id") or "").strip()
+            raw_name = str(graph.metadata.get("section_name") or graph.metadata.get("group_title") or "")
+            sec_name = _readable_name(raw_name) or _readable_name(sec_id)
+
             # Emit `session.created` if brand new
             if seq == 0:
                 meta_payload: dict[str, Any] = {
@@ -122,12 +203,10 @@ def import_graphs_to_canonical_sqlite(
                     meta_payload["cwd"] = ws
                 if proj_id:
                     meta_payload["project_id"] = proj_id
-                sec_id = str(graph.metadata.get("section_id") or graph.metadata.get("group_id") or "").strip()
                 if sec_id:
                     meta_payload["section_id"] = sec_id
-                    meta_payload["section_name"] = str(
-                        graph.metadata.get("section_name") or graph.metadata.get("group_title") or sec_id
-                    )
+                if sec_name:
+                    meta_payload["section_name"] = sec_name
                 seq += 1
                 ev = create_session_event(
                     event_id=_safe_id(f"{sid}-meta", "py"),
@@ -151,6 +230,13 @@ def import_graphs_to_canonical_sqlite(
 
             for idx, node in enumerate(graph.nodes):
                 text = (node.text or "").strip()
+                content = node.content
+                if redact_secrets and isinstance(content, (dict, list)):
+                    content = _redacted_content(content)
+                if not text and content and node.role in {"tool_call", "tool_result", "tool", "thinking"}:
+                    data = content if isinstance(content, dict) else {}
+                    label = data.get("tool_name") or data.get("name") or data.get("command") or data.get("output")
+                    text = str(label or json.dumps(content, ensure_ascii=False)).strip()[:240] or node.role
                 if not text:
                     continue
                 if redact_secrets:
@@ -176,10 +262,15 @@ def import_graphs_to_canonical_sqlite(
                     payload["cwd"] = ws
                 if node.event_type:
                     payload["event_type"] = node.event_type
-                if isinstance(node.content, dict):
-                    for key in ("call_id", "tool_name", "name", "arguments_json", "arguments", "command", "cwd", "output", "exit_code", "is_error"):
-                        if key in node.content:
-                            payload[key] = node.content[key]
+                if isinstance(content, (dict, list)):
+                    if _needs_json_encoding(content):
+                        payload["nexus_content_json"] = json.dumps(content, ensure_ascii=False)
+                    else:
+                        payload["content"] = content
+                if isinstance(content, dict):
+                    for key in _TOOL_FIELDS:
+                        if key in content and not _needs_json_encoding(content[key]):
+                            payload[key] = content[key]
                 seq += 1
                 ev = create_session_event(
                     event_id=eid,
@@ -202,6 +293,28 @@ def import_graphs_to_canonical_sqlite(
 
             # Sync summary row in `sessions` and `projects` if those tables exist
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "projects" in tables and proj_id and ws:
+                existing_proj = conn.execute(
+                    "SELECT project_id FROM projects WHERE canonical_root_path = ?",
+                    (ws,),
+                ).fetchone()
+                if existing_proj and existing_proj[0]:
+                    proj_id = str(existing_proj[0])
+                    conn.execute(
+                        "UPDATE projects SET updated_at_ms = MAX(updated_at_ms, ?) WHERE project_id = ?",
+                        (now_ms, proj_id),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO projects(project_id, canonical_root_path, title, git_remote, updated_at_ms)
+                        VALUES (?, ?, ?, NULL, ?)
+                        ON CONFLICT(project_id) DO UPDATE SET
+                            canonical_root_path = excluded.canonical_root_path,
+                            title = excluded.title,
+                            updated_at_ms = MAX(projects.updated_at_ms, excluded.updated_at_ms)""",
+                        (proj_id, ws, Path(ws).name or proj_id, now_ms),
+                    )
+                projects_upserted += 1
             if "sessions" in tables:
                 conn.execute(
                     """INSERT INTO sessions(
@@ -216,33 +329,8 @@ def import_graphs_to_canonical_sqlite(
                         updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)""",
                     (sid, proj_id, sid, title, ws, seq, prev_hash, now_ms, now_ms),
                 )
-            if "projects" in tables and proj_id and ws:
-                conn.execute(
-                    """INSERT INTO projects(project_id, canonical_root_path, title, git_remote, updated_at_ms)
-                    VALUES (?, ?, ?, NULL, ?)
-                    ON CONFLICT(project_id) DO UPDATE SET
-                        canonical_root_path = excluded.canonical_root_path,
-                        title = excluded.title,
-                        updated_at_ms = excluded.updated_at_ms""",
-                    (proj_id, ws, Path(ws).name or proj_id, now_ms),
-                )
-                projects_upserted += 1
-            # Canonical v5 deployments expose section groups/memberships as
-            # normalized tables; older fixtures omit them, so keep this optional.
-            sec_id = str(graph.metadata.get("section_id") or graph.metadata.get("group_id") or "").strip()
-            sec_name = str(graph.metadata.get("section_name") or graph.metadata.get("group_title") or sec_id).strip()
-            if sec_id and "section_groups" in tables:
-                scols = {r[1] for r in conn.execute("PRAGMA table_info(section_groups)")}
-                vals = {"group_id": sec_id, "section_id": sec_id, "id": sec_id, "name": sec_name, "title": sec_name}
-                active = [k for k in ("group_id", "section_id", "id", "name", "title") if k in scols]
-                if active:
-                    conn.execute(f"INSERT OR IGNORE INTO section_groups ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
-            if sec_id and "section_memberships" in tables:
-                mcols = {r[1] for r in conn.execute("PRAGMA table_info(section_memberships)")}
-                vals = {"session_id": sid, "group_id": sec_id, "section_id": sec_id, "thread_id": sid}
-                active = [k for k in ("session_id", "thread_id", "group_id", "section_id") if k in mcols]
-                if active:
-                    conn.execute(f"INSERT OR IGNORE INTO section_memberships ({','.join(active)}) VALUES ({','.join('?' for _ in active)})", [vals[k] for k in active])
+            if sec_id:
+                _write_section(conn, columns, sid, sec_id, sec_name, src_fmt, graph.metadata.get("source_item_key"), now_ms)
             sessions_imported += 1
 
         conn.commit()
@@ -285,6 +373,11 @@ def export_canonical_sqlite_to_graphs(
                 )
             ]
 
+        groups, members = _section_columns(conn)
+        gid = _column(groups, "section_id", "group_id", "id")
+        label = _column(groups, "name", "title")
+        mid = _column(members, "section_id", "group_id")
+        session = _column(members, "session_id", "thread_id")
         for sid in sids:
             rows = conn.execute(
                 "SELECT event_json FROM session_events WHERE session_id = ? ORDER BY sequence ASC",
@@ -314,7 +407,7 @@ def export_canonical_sqlite_to_graphs(
                 if isinstance(pl.get("section_id"), str) and pl["section_id"].strip():
                     section_id = pl["section_id"].strip()
                 if isinstance(pl.get("section_name"), str) and pl["section_name"].strip():
-                    section_name = pl["section_name"].strip()
+                    section_name = _readable_name(pl["section_name"]) or None
                 if ev["event_type"] != "message.appended":
                     continue
                 role = str(pl.get("role") or "user")
@@ -329,12 +422,22 @@ def export_canonical_sqlite_to_graphs(
                         role=role,
                         text=text,
                         timestamp=ev["recorded_at"],
-                        content={k: pl[k] for k in ("call_id", "tool_name", "name", "arguments_json", "arguments", "command", "cwd", "output", "exit_code", "is_error") if k in pl} or text,
+                        content=_message_content(pl, text),
                         raw_record=ev,
                         event_type=str(pl.get("event_type") or "message"),
                     )
                 )
                 prev_node_id = nid
+
+            if (not section_id or not section_name) and gid and label and mid and session:
+                match = conn.execute(
+                    f"SELECT g.{gid}, g.{label} FROM section_memberships m JOIN section_groups g ON m.{mid}=g.{gid} "
+                    f"WHERE m.{session}=? AND (? IS NULL OR g.{gid}=?) ORDER BY g.{gid} LIMIT 1",
+                    (sid, section_id, section_id),
+                ).fetchone()
+                if match:
+                    section_id = match[0]
+                    section_name = section_name or _readable_name(match[1] or "") or None
 
             roots = tuple(n.node_id for n in nodes if not n.parent_id)
             active = nodes[-1].node_id if nodes else None

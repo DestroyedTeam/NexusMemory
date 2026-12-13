@@ -20,7 +20,8 @@ from typing import Any
 
 from .claude_code import (
     TESTED_CLAUDE_CODE_VERSION,
-    _coalesce_alternating_turns,
+    _native_rich_turns_with_losses,
+    _stop_reason,
     build_native_sessions,
     encode_jsonl,
     parse_claude_code_session,
@@ -94,6 +95,9 @@ def parse_local_agent_session(
         except (json.JSONDecodeError, OSError):
             pass
     sidecar = _sanitize_sidecar(raw_sidecar)
+    provenance = sidecar.get("nexusProvenance")
+    if not isinstance(provenance, dict):
+        provenance = {}
     if not sdir.is_dir() and resolved_sidecar.is_file():
         short_prefix = resolved_sidecar.stem.removeprefix("local_").split("-", 1)[0]
         alt_dir = resolved_sidecar.parent / short_prefix
@@ -288,6 +292,8 @@ def parse_local_agent_session(
         active_node_id=nodes[-1].node_id if nodes else None,
         metadata={
             "desktop_lane": lane,
+            "section_id": provenance.get("section_id"),
+            "section_name": provenance.get("section_name"),
             "model": sidecar.get("model"),
             "is_archived": bool(sidecar.get("isArchived", False)),
             "process_name": sidecar.get("processName"),
@@ -575,7 +581,12 @@ def build_desktop_3p_local_agent_sessions(
     safe_org = sanitize_single_segment(org_id, fallback=DEFAULT_3P_ORG_ID)
 
     for branch_index, path in enumerate(paths, 1):
-        turns, merged_count, _ = _coalesce_alternating_turns(path)
+        turns, _, omitted = _native_rich_turns_with_losses(path)
+        losses.extend(omitted)
+        merged_count = sum(max(0, len(t["source_node_ids"]) - 1) for t in turns)
+        if merged_count:
+            losses.append({"feature": "consecutive_same_role_coalescing", "count": merged_count,
+                           "disposition": "preserved_in_portable_sidecar"})
         sid = str(uuid.uuid4())
         cli_sid = str(uuid.uuid4())
         title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
@@ -600,10 +611,9 @@ def build_desktop_3p_local_agent_sessions(
         initial_msg = ""
         for turn in turns:
             ts = turn["timestamp"] if isinstance(turn["timestamp"], str) and turn["timestamp"] else now_iso
-            joined = "\n\n".join(turn["texts"])
+            content_payload = turn["blocks"]
             if not initial_msg and turn["role"] == "user":
-                initial_msg = joined[:240]
-            content_payload: Any = joined if turn["role"] == "user" else [{"type": "text", "text": joined}]
+                initial_msg = content_text(content_payload)[:240]
             rec: dict[str, Any] = {
                 "type": turn["role"],
                 "session_id": f"local_{sid}",
@@ -611,6 +621,8 @@ def build_desktop_3p_local_agent_sessions(
                 "_audit_timestamp": ts,
                 "message": {"role": turn["role"], "content": content_payload},
             }
+            if turn["role"] == "assistant":
+                rec["message"]["stop_reason"] = _stop_reason(content_payload)
             if turn["usage"]:
                 rec["message"]["usage"] = turn["usage"]
             audit_records.append(rec)
@@ -652,7 +664,8 @@ def build_desktop_3p_local_agent_sessions(
                 "source_format": graph.source_format,
                 "source_id": graph.source_id,
                 "project_name": graph.metadata.get("project_name"),
-                "section_name": graph.metadata.get("section_name"),
+                "section_name": graph.metadata.get("section_name") or graph.metadata.get("group_title"),
+                "section_id": graph.metadata.get("section_id") or graph.metadata.get("group_id"),
                 "lane": lane,
                 "merged_consecutive_turns": merged_count,
             },
@@ -688,7 +701,7 @@ def build_desktop_3p_local_agent_sessions(
             "disposition": "staged_without_private_hmac_key; validate inside Claude Desktop 3P UI",
         }
     )
-    if graph.metadata.get("section_name"):
+    if any(graph.metadata.get(k) for k in ("section_name", "section_id", "group_id", "group_title")):
         losses.append(
             {
                 "feature": "sidebar_section_group",
