@@ -1349,7 +1349,8 @@ class _CodexGlobalState:
         for scope, key, raw in conn.execute("""
             SELECT scope, key, value FROM desktop.settings
             WHERE (scope='global' AND key IN ('local-projects','project-order','thread-project-assignments',
-                   'app-server-project-id-by-legacy-project-id-by-host'))
+                   'app-server-project-id-by-legacy-project-id-by-host',
+                   'projectless-thread-ids','thread-project-membership-host-ids'))
                OR (scope GLOB 'electron-owner-atoms:*' AND key IN
                    ('unified-sidebar-project-order-v1','sidebar-custom-sections-v3'))
         """):
@@ -1381,6 +1382,12 @@ class _CodexGlobalState:
             order.append(legacy)
         assignments = self.values.setdefault(("global", "thread-project-assignments"), {})
         assignments[tid] = {"projectKind": "local", "projectId": legacy}
+        projectless = self.values.get(("global", "projectless-thread-ids"))
+        if isinstance(projectless, list) and tid in projectless:
+            self.values[("global", "projectless-thread-ids")] = [x for x in projectless if x != tid]
+        membership_hosts = self.values.setdefault(("global", "thread-project-membership-host-ids"), {})
+        if isinstance(membership_hosts, dict):
+            membership_hosts[tid] = "local"
         item = f"codex:project:{legacy}"
         for (_, key), value in self.values.items():
             if key == "unified-sidebar-project-order-v1" and item not in value:
@@ -1415,8 +1422,12 @@ class _CodexGlobalState:
                 items = section.get("itemKeys") or []
                 section["itemKeys"] = list(dict.fromkeys([*items, f"codex:thread:local:{tid}"]))
                 order = account.setdefault("sectionOrder", [])
-                if section["id"] not in order:
-                    order.append(section["id"])
+                order_key = f"custom:{section['id']}"
+                if section["id"] in order:
+                    order = [order_key if x == section["id"] else x for x in order]
+                    account["sectionOrder"] = list(dict.fromkeys(order))
+                elif order_key not in order:
+                    order.append(order_key)
                 account.setdefault("threadHostIds", {})[tid] = "local"
 
     def flush(self, conn: sqlite3.Connection) -> bool:
@@ -1740,6 +1751,12 @@ def merge_codex_state5_and_history_batch(
                     section_name = _readable_section_name(sm.get("section_name")) if section_id == incoming else ""
                     if section_id and "thread_sections" in schema:
                         if section_name:
+                            by_name = conn.execute(
+                                "SELECT id FROM thread_sections WHERE lower(name) = lower(?)",
+                                (section_name,),
+                            ).fetchone()
+                            if by_name and by_name[0] and not existing.get("thread_section_id"):
+                                section_id = str(by_name[0])
                             _insert_codex_row(
                                 conn,
                                 "thread_sections",

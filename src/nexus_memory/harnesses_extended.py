@@ -128,6 +128,19 @@ def collect_degraded_feature_losses(
     return out
 
 
+def _normalize_guard_path(path: Path) -> str:
+    norm = os.path.normpath(str(path))
+    if sys.platform in {"darwin", "win32"}:
+        return norm.lower()
+    return norm
+
+
+def _path_is_within_guard(candidate: Path, protected_root: Path) -> bool:
+    cand_n = _normalize_guard_path(candidate)
+    root_n = _normalize_guard_path(protected_root)
+    return cand_n == root_n or cand_n.startswith(root_n + os.sep)
+
+
 def assert_not_live_t3_userdata_path(path: str | Path) -> None:
     """Unconditional V1 read-only hard fence refusing writes to live `~/.t3/userdata/`."""
     raw_target = Path(path).expanduser()
@@ -135,6 +148,12 @@ def assert_not_live_t3_userdata_path(path: str | Path) -> None:
     resolved_target = raw_target.resolve()
 
     home_roots: list[Path] = [Path.home()]
+    for env_key in ("HOME", "USERPROFILE"):
+        ev = os.environ.get(env_key)
+        if ev:
+            ep = Path(ev)
+            if ep not in home_roots:
+                home_roots.append(ep)
     try:
         import pwd
 
@@ -151,7 +170,7 @@ def assert_not_live_t3_userdata_path(path: str | Path) -> None:
             (resolved_target, resolved_live_t3),
             (unresolved_target, unresolved_live_t3),
         ):
-            if target_cand == live_cand or target_cand.is_relative_to(live_cand):
+            if _path_is_within_guard(target_cand, live_cand):
                 raise PermissionError(
                     f"V1 hard fence: refusing write to live T3 Code userdata ({target_cand}); "
                     "~/.t3/userdata/ is strictly read-only. Use an isolated temporary sandbox directory."

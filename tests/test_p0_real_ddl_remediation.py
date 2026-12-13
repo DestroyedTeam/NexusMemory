@@ -580,6 +580,9 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
             for s in sc_v3["sections"]
         )
         assert sc_v3["threadHostIds"][tid] == "local"
+        assert "custom:sec-destruction-era" in sc_v3["sectionOrder"]
+        assert "sec-destruction-era" not in sc_v3["sectionOrder"]
+        assert kv[("global", "thread-project-membership-host-ids")][tid] == "local"
 
     # Verify structured thread_items (paired commandExecution + mcpToolCall + reasoning; zero orphan output)
     with sqlite3.connect(th) as c:
@@ -801,10 +804,27 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
     # Same workspace URI must NOT duplicate project JSONs
     assert len(list((cfg_dir / "projects").glob("*.json"))) == 1
 
+    # Moving conv_id to a new group removes it from the old group & replaces old section tag
+    write_antigravity_native_conversation(
+        ag_root,
+        conv_id=conv_id,
+        title="Clean AG Title",
+        workspace=str(ws),
+        turns=[{"role": "user", "text": "Hello AG", "timestamp": "2026-12-13T01:00:00Z"}],
+        now_ms=1765600001234,
+        group_id="grp-moved-2",
+        section_name="Moved Section",
+    )
+    cfg_moved = json.loads(cfg_json.read_text(encoding="utf-8"))
+    assert conv_id not in cfg_moved["conversationGroups"]["groups"]["grp-de-1"]["conversationIds"]
+    assert conv_id in cfg_moved["conversationGroups"]["groups"]["grp-moved-2"]["conversationIds"]
+    ann_moved = ann_file.read_text(encoding="utf-8")
+    assert 'tags:"section:Moved Section"' in ann_moved and 'tags:"section:Destruction Era"' not in ann_moved
+
     # Reader resolves human-readable section_name into ConversationGraph.metadata
     parsed_graphs = parse_antigravity_brain_dir(ag_root)
     by_id = {g.source_id: g for g in parsed_graphs}
-    assert by_id[conv_id].metadata["section_name"] == "Destruction Era"
+    assert by_id[conv_id].metadata["section_name"] == "Moved Section"
 
     # Pre-group_id legacy conversation_summaries.db schema must not crash
     legacy_root = tmp_path / "legacy-ag"
@@ -959,14 +979,19 @@ def test_p0_4_t3_live_hard_fence_active_run_guard_and_message_tool_separation(tm
     live_t3_ud = live_t3_root / "userdata"
     with pytest.raises(PermissionError, match="V1 hard fence"):
         assert_not_live_t3_userdata_path(live_t3_ud / "statev2.sqlite")
+    # Case-insensitive APFS bypass & non-existent nested path bypass must ALSO be blocked!
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        assert_not_live_t3_userdata_path(Path.home() / ".T3" / "UserData" / "new_sub" / "statev2.sqlite")
     with pytest.raises(PermissionError, match="V1 hard fence"):
         merge_t3code_threads_batch(live_t3_ud / "statev2.sqlite", [])
     with pytest.raises(PermissionError, match="V1 hard fence"):
         merge_t3code_thread_into_statev2(live_t3_ud / "statev2.sqlite", {})
 
-    # Symlink pointing to live ~/.t3/userdata must also be blocked unconditionally
+    # Symlink pointing to live ~/.t3/userdata (even with non-existent tail) must also be blocked unconditionally
     sym_dir = tmp_path / "sneaky_t3_link"
     sym_dir.symlink_to(live_t3_root)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        assert_not_live_t3_userdata_path(sym_dir / "UserData" / "future" / "statev2.sqlite")
     ws = tmp_path / "t3-ws"
     ws.mkdir()
     bdir = tmp_path / "bundle-t3"
@@ -1040,13 +1065,17 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     _assert_tier_c_live_guard("windsurf", Path.home() / ".codeium" / "windsurf", allow_experimental=True)
     _assert_tier_c_live_guard("windsurf", tmp_path / "sandbox-ws", allow_experimental=False)
 
-    # 2. Cursor ItemTable['composer.composerData'] index update + non-destructive rename + refuse pre-flight
+    # 2. Cursor ItemTable['composer.composerData'] (real BLOB column) index update + non-destructive rename + refuse pre-flight
     b_cur = tmp_path / "bundle-cursor"
     write_bundle([graph], target="cursor", cwd=ws, out=b_cur)
     cur_root = tmp_path / "cursor-root"
+    vscdb = cur_root / "User" / "globalStorage" / "state.vscdb"
+    vscdb.parent.mkdir(parents=True)
+    with sqlite3.connect(vscdb) as c:
+        c.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+        c.execute("INSERT INTO ItemTable (key, value) VALUES ('composer.composerData', ?)", (b'{"allComposers": []}',))
     tx1 = apply_bundle(b_cur, target_root=cur_root, apply=True)
     assert tx1["post_write_verification"]["ok"] is True
-    vscdb = cur_root / "User" / "globalStorage" / "state.vscdb"
     with sqlite3.connect(vscdb) as c:
         item_row = c.execute("SELECT value FROM ItemTable WHERE key = 'composer.composerData'").fetchone()
         assert item_row is not None

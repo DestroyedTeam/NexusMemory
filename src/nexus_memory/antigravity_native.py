@@ -868,9 +868,19 @@ def upsert_antigravity_conversation_group(
     group = groups[group_id]
     if not isinstance(group, dict) or not isinstance(group.setdefault("conversationIds", []), list):
         raise ValueError("invalid Antigravity conversation group")
-    if conv_id in group["conversationIds"]:
+    changed = False
+    for other_gid, other_group in groups.items():
+        if other_gid == group_id or not isinstance(other_group, dict):
+            continue
+        other_ids = other_group.get("conversationIds")
+        if isinstance(other_ids, list) and conv_id in other_ids:
+            other_group["conversationIds"] = [c for c in other_ids if c != conv_id]
+            changed = True
+    if conv_id not in group["conversationIds"]:
+        group["conversationIds"].append(conv_id)
+        changed = True
+    if not changed:
         return group_id, False
-    group["conversationIds"].append(conv_id)
     directory = ensure_private_dir(ag_root.parent / "config")
     atomic_write_json(directory / "config.json", config, mode=0o600)
     return group_id, True
@@ -1168,6 +1178,8 @@ def write_antigravity_native_conversation(
                 tag = value
             if isinstance(tag, str):
                 if tag in tags or (tag.startswith("section:") and _is_uuid_like(tag[8:])):
+                    continue
+                if section_name and not _is_uuid_like(section_name) and tag.startswith("section:") and tag != f"section:{section_name}":
                     continue
                 tags.add(tag)
         parts_pb.append(f"{key}:{value}")

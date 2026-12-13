@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -214,18 +215,26 @@ def _target_mcp_relpath(lane: str) -> tuple[str, Path, str]:
 _TIER_C_EXPERIMENTAL_LANES = frozenset({"warp-oz", "windsurf", "trae", "kiro", "amp"})
 
 
+def _norm_case_path(p: Path) -> str:
+    s = os.path.normpath(str(p))
+    return s.lower() if os.name == "nt" or sys.platform == "darwin" else s
+
+
+def _path_within(cand: Path, root: Path) -> bool:
+    cn, rn = _norm_case_path(cand), _norm_case_path(root)
+    return cn == rn or cn.startswith(rn + os.sep)
+
+
 def _is_temp_or_sandbox_path(path: Path) -> bool:
     """Return True when `path` lives inside a system temporary or isolated sandbox directory."""
     resolved = path.expanduser().resolve()
     temp_roots = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
-    if Path("/private/tmp").exists():
-        temp_roots.append(Path("/private/tmp").resolve())
-    if Path("/var/folders").exists():
-        temp_roots.append(Path("/var/folders").resolve())
-    if Path("/private/var/folders").exists():
-        temp_roots.append(Path("/private/var/folders").resolve())
+    for extra in ("/private/tmp", "/var/folders", "/private/var/folders"):
+        ep = Path(extra)
+        if ep.exists():
+            temp_roots.append(ep.resolve())
     for tr in temp_roots:
-        if resolved == tr or resolved.is_relative_to(tr):
+        if _path_within(resolved, tr):
             return True
     lowered_parts = {p.lower() for p in resolved.parts}
     return bool(lowered_parts & {"nexus-memory-sandbox", "pytest-of-root"}) or any(
@@ -238,8 +247,14 @@ def _assert_tier_c_live_guard(lane: str, target_root: Path, *, allow_experimenta
     if lane not in _TIER_C_EXPERIMENTAL_LANES or allow_experimental:
         return
     resolved = target_root.expanduser().resolve()
-    home = Path.home().resolve()
-    if (resolved == home or resolved.is_relative_to(home)) and not _is_temp_or_sandbox_path(resolved):
+    home_roots: list[Path] = [Path.home().resolve()]
+    for env_key in ("HOME", "USERPROFILE"):
+        ev = os.environ.get(env_key)
+        if ev:
+            ep = Path(ev).resolve()
+            if ep not in home_roots:
+                home_roots.append(ep)
+    if any(_path_within(resolved, hr) for hr in home_roots) and not _is_temp_or_sandbox_path(resolved):
         raise PermissionError(
             f"Tier-C target '{lane}' does not have an officially verified live write contract; "
             f"refusing write to live home path {resolved} without allow_experimental=True (--experimental)."
