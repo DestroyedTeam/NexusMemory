@@ -38,7 +38,14 @@ from pathlib import Path
 from typing import Any
 
 from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
-from .security import atomic_write_bytes, is_ephemeral_scratch_path, is_synthetic_mesh_id, sqlite_readonly_uri
+from .security import (
+    assert_not_live_t3_userdata_path,
+    atomic_write_bytes,
+    is_ephemeral_scratch_path,
+    is_synthetic_mesh_id,
+    safe_expanduser,
+    sqlite_readonly_uri,
+)
 
 CODEX_TARGET_CLI_VERSION = "0.173.0"
 
@@ -1635,7 +1642,10 @@ def merge_codex_state5_and_history_batch(
     """Synchronize applied Codex 0.173+ rollouts into `state_5.sqlite` (`history_mode='paginated'`,
     `creator_user_id`/`creator_account_id`, `project_roots` match) AND `thread_history_1.sqlite`
     (`thread_turns`, `thread_items`, `thread_history_projection_state`)."""
-    home = Path(codex_home).expanduser()
+    home = safe_expanduser(codex_home)
+    assert_not_live_t3_userdata_path(home)
+    for rp in rollout_paths:
+        assert_not_live_t3_userdata_path(rp)
     state5 = home / "state_5.sqlite"
     hist1 = home / "thread_history_1.sqlite"
     profile = read_codex_runtime_profile(home)

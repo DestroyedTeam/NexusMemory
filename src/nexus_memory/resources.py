@@ -33,11 +33,13 @@ from .model import (
     SkillRecord,
 )
 from .security import (
+    assert_not_live_t3_userdata_path,
     atomic_write_bytes,
     atomic_write_json,
     ensure_private_dir,
     ensure_within_root,
     redact_text,
+    safe_expanduser,
     sanitize_mcp_mapping,
     sanitize_single_segment,
 )
@@ -476,6 +478,8 @@ def stage_resources_to_bundle(
     target_harness: str,
 ) -> dict[str, Any]:
     """Write sanitized Skills, MCP templates, instructions, memories, permissions, schedules into bundle."""
+    bundle_resources_dir = safe_expanduser(bundle_resources_dir)
+    assert_not_live_t3_userdata_path(bundle_resources_dir)
     ensure_private_dir(bundle_resources_dir)
     staged_skills: list[dict[str, Any]] = []
     skipped_skills: list[dict[str, Any]] = []

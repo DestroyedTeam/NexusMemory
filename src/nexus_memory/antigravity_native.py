@@ -1215,16 +1215,10 @@ def write_antigravity_native_conversation(
     raw_section_name = (section_name or "").strip()
     section_name = "" if _is_uuid_like(raw_section_name) else raw_section_name
     config_group_updated = False
-    if (
-        raw_section_name
-        or (ag_root.parent / "config").exists()
-        or ag_root.parent.name == ".gemini"
-        or _is_uuid_like(group_id)
-    ):
-        if group_id or raw_section_name:
-            group_id, section_name, config_group_updated = _upsert_antigravity_conversation_group_with_name(
-                ag_root, conv_id, group_id=group_id, section_name=raw_section_name
-            )
+    if group_id or raw_section_name:
+        group_id, section_name, config_group_updated = _upsert_antigravity_conversation_group_with_name(
+            ag_root, conv_id, group_id=group_id, section_name=raw_section_name
+        )
 
     # 1. Project registry under `<gemini_home>/config/projects/<uuid>.json`
     gemini_home = ag_root.parent if ag_root.parent.name == ".gemini" else None

@@ -1061,7 +1061,7 @@ def merge_t3code_threads_batch(
     - Performs ONE commit + ONE `PRAGMA wal_checkpoint(PASSIVE)` for 10x-30x faster bulk migrations.
     """
     assert_not_live_t3_userdata_path(db_path)
-    db = Path(db_path).expanduser()
+    db = safe_expanduser(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     now_dt = datetime.now(UTC)
     now_iso = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")

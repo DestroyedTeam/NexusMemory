@@ -105,6 +105,7 @@ def test_antigravity_streaming_barrier_and_annotation_preserve(tmp_path: Path) -
         turns=[{"role": "user", "text": "Inspect DB", "timestamp": "2026-01-01T00:00:00Z"}],
         now_ms=1760000000000,
         group_id="sec-9",
+        section_name="Release Stream",
     )
     ann_raw = (ann_dir / "conv-stream.pbtxt").read_text(encoding="utf-8")
     assert "starred:true" in ann_raw
@@ -176,6 +177,7 @@ def test_antigravity_empty_group_id_does_not_clobber_existing_summary(tmp_path: 
         turns=[{"role": "user", "text": "Hello", "timestamp": "2026-01-01T00:00:00Z"}],
         now_ms=1760000000000,
         group_id="sec-existing-1",
+        section_name="Existing Section",
     )
     # Second write with empty group_id MUST NOT clobber existing group_id!
     write_antigravity_native_conversation(

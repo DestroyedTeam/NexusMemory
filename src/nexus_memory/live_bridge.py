@@ -32,7 +32,7 @@ from .live_protocol import (
     validate_session_event,
 )
 from .model import ConversationGraph, MessageNode, expand_message_node_blocks
-from .security import redact_text, sqlite_readonly_uri
+from .security import assert_not_live_t3_userdata_path, redact_text, safe_expanduser, sqlite_readonly_uri
 
 
 def _now_rfc3339() -> str:
@@ -737,7 +737,8 @@ def import_graphs_to_canonical_sqlite(
     Requires `canonical.sqlite` to have been initialized by `nexus-core` (Schema v1–v7)
     or creates minimal compatible v7 tables if absent.
     """
-    p = Path(db_path)
+    p = safe_expanduser(db_path)
+    assert_not_live_t3_userdata_path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=5.0)
     conn.execute("PRAGMA journal_mode = WAL")

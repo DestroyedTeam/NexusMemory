@@ -1332,7 +1332,7 @@ def apply_bundle(
             if on_progress is not None:
                 on_progress("apply", done_ops, max(total_ops, 1), dst.name)
 
-        # Synchronize Claude Desktop 3P Code sidecar index `cliSessionId` when transcript was renamed on collision
+        # Synchronize Claude Desktop 3P Code sidecar index `cliSessionId` and `sessionId` on collision rename
         if lane in {"claude-desktop-3p-code", "claude-desktop-3p-all"}:
             renamed_3p_sids: dict[str, str] = {}
             for wf in written_files:
@@ -1341,28 +1341,31 @@ def apply_bundle(
                     new_stem = Path(wf["dst"]).stem
                     if orig_stem and new_stem and orig_stem != new_stem:
                         renamed_3p_sids[orig_stem] = new_stem
-            if renamed_3p_sids:
-                for wf in written_files:
-                    if wf.get("kind") != "desktop-3p-code-index":
-                        continue
-                    idx_dst = Path(wf["dst"])
-                    if not idx_dst.is_file():
-                        continue
-                    try:
-                        idx_doc = json.loads(idx_dst.read_text(encoding="utf-8-sig"))
-                    except (OSError, json.JSONDecodeError):
-                        continue
-                    if not isinstance(idx_doc, dict):
-                        continue
-                    cur_cli_sid = str(idx_doc.get("cliSessionId") or "").removeprefix("local_")
-                    if cur_cli_sid in renamed_3p_sids:
-                        idx_doc["cliSessionId"] = renamed_3p_sids[cur_cli_sid]
-                        if wf.get("action") == "create_renamed" and idx_dst.stem.startswith("local_"):
-                            idx_doc["sessionId"] = idx_dst.stem
-                        atomic_write_json(idx_dst, idx_doc, mode=0o600)
-                        wf["written_sha256"] = sha256_file(idx_dst)
-                        wf["src_sha256"] = wf["written_sha256"]
-                        wf["post_synced"] = True
+            for wf in written_files:
+                if wf.get("kind") != "desktop-3p-code-index":
+                    continue
+                idx_dst = Path(wf["dst"])
+                if not idx_dst.is_file():
+                    continue
+                try:
+                    idx_doc = json.loads(idx_dst.read_text(encoding="utf-8-sig"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(idx_doc, dict):
+                    continue
+                changed_idx = False
+                cur_cli_sid = str(idx_doc.get("cliSessionId") or "").removeprefix("local_")
+                if cur_cli_sid in renamed_3p_sids:
+                    idx_doc["cliSessionId"] = renamed_3p_sids[cur_cli_sid]
+                    changed_idx = True
+                if wf.get("action") == "create_renamed" and idx_dst.stem and idx_doc.get("sessionId") != idx_dst.stem:
+                    idx_doc["sessionId"] = idx_dst.stem
+                    changed_idx = True
+                if changed_idx:
+                    atomic_write_json(idx_dst, idx_doc, mode=0o600)
+                    wf["written_sha256"] = sha256_file(idx_dst)
+                    wf["src_sha256"] = wf["written_sha256"]
+                    wf["post_synced"] = True
 
         # Post-copy native SQLite index sync for Codex 0.173+ (`state_5.sqlite` + `thread_history_1.sqlite` + `.codex-global-state.sqlite`)
         if lane == "codex":
@@ -1535,11 +1538,18 @@ def apply_bundle(
                 payloads = [json.loads(Path(op["src"]).read_text(encoding="utf-8-sig")) for op in group_ops]
                 oc_metas = merge_opencode_sessions_batch(dst, payloads, on_collision=on_collision)
                 renamed_oc: dict[str, str] = {}
+                mid_remap_oc: dict[tuple[str, str], str] = {}
                 for meta in oc_metas:
-                    if isinstance(meta.get("renamed_ids"), dict):
-                        renamed_oc.update({str(k): str(v) for k, v in meta["renamed_ids"].items()})
+                    rmap = meta.get("renamed_ids")
+                    if isinstance(rmap, dict):
+                        m_rmap = meta.get("renamed_message_ids")
+                        for k_sid, v_sid in rmap.items():
+                            old_s, new_s = str(k_sid), str(v_sid)
+                            renamed_oc[old_s] = new_s
+                            if isinstance(m_rmap, dict):
+                                for old_m, new_m in m_rmap.items():
+                                    mid_remap_oc[(old_s, str(old_m))] = str(new_m)
                 if renamed_oc:
-                    mid_remap_oc: dict[tuple[str, str], str] = {}
                     for wf in written_files:
                         if wf.get("kind") != "opencode-split-file":
                             continue
@@ -1549,7 +1559,7 @@ def apply_bundle(
                         if len(orig_rel.parts) >= 4 and orig_rel.parts[:2] == ("storage", "message"):
                             m_sid = orig_rel.parts[2]
                             old_mid = Path(orig_rel.parts[3]).stem
-                            if m_sid in renamed_oc:
+                            if m_sid in renamed_oc and (m_sid, old_mid) not in mid_remap_oc:
                                 new_sid_m = renamed_oc[m_sid]
                                 if cur_p != orig_p or (troot / "storage" / "message" / new_sid_m / f"{old_mid}.json").exists():
                                     mid_remap_oc[(m_sid, old_mid)] = f"msg_{uuid.uuid4().hex[:26]}"
@@ -1578,6 +1588,12 @@ def apply_bundle(
                                     oc_doc["info"]["id"] = new_sid_oc
                                 if "id" in oc_doc:
                                     oc_doc["id"] = new_sid_oc
+                                if isinstance(oc_doc.get("messages"), list):
+                                    for m_entry in oc_doc["messages"]:
+                                        if isinstance(m_entry, dict) and m_entry.get("id"):
+                                            om = str(m_entry["id"])
+                                            if (old_sid_oc, om) in mid_remap_oc:
+                                                m_entry["id"] = mid_remap_oc[(old_sid_oc, om)]
                                 new_oc_dst = orig_p.with_name(f"{new_sid_oc}{orig_p.suffix}")
                         elif len(orig_rel.parts) >= 3 and orig_rel.parts[:2] == ("storage", "session"):
                             old_sid_oc = Path(orig_rel.name).stem

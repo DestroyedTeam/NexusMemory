@@ -344,14 +344,24 @@ def _normalize_guard_path(path: Path) -> str:
     return os.path.normpath(str(path)).lower()
 
 
+def _is_filesystem_root(path: Path) -> bool:
+    try:
+        return path.parent == path
+    except Exception:
+        return False
+
+
 def _path_is_within_guard(candidate: Path, protected_root: Path) -> bool:
     cand_n = _normalize_guard_path(candidate)
     root_n = _normalize_guard_path(protected_root)
-    return cand_n == root_n or cand_n.startswith(root_n + os.sep)
+    if cand_n == root_n:
+        return True
+    prefix = root_n if root_n.endswith(os.sep) else root_n + os.sep
+    return cand_n.startswith(prefix)
 
 
 def get_real_user_home_dirs() -> list[Path]:
-    """Return all real/configured home directories (including OS passwd DB) without failing when HOME is unset."""
+    """Return all real/configured home directories (including OS passwd DB) without failing when HOME is unset/empty."""
     homes: list[Path] = []
     seen: set[str] = set()
 
@@ -362,23 +372,27 @@ def get_real_user_home_dirs() -> list[Path]:
         if not raw_s:
             return
         abs_p = Path(os.path.abspath(raw_s))
-        key = _normalize_guard_path(abs_p)
-        if key not in seen:
-            seen.add(key)
-            homes.append(abs_p)
+        if not _is_filesystem_root(abs_p):
+            key = _normalize_guard_path(abs_p)
+            if key not in seen:
+                seen.add(key)
+                homes.append(abs_p)
         try:
             res = abs_p.resolve()
-            key_r = _normalize_guard_path(res)
-            if key_r not in seen:
-                seen.add(key_r)
-                homes.append(res)
+            if not _is_filesystem_root(res):
+                key_r = _normalize_guard_path(res)
+                if key_r not in seen:
+                    seen.add(key_r)
+                    homes.append(res)
         except OSError:
             pass
 
-    try:
-        _add(Path.home())
-    except RuntimeError:
-        pass
+    home_env_blank = os.name != "nt" and ("HOME" in os.environ) and not os.environ.get("HOME", "").strip()
+    if not home_env_blank:
+        try:
+            _add(Path.home())
+        except RuntimeError:
+            pass
     for env_key in ("HOME", "USERPROFILE"):
         ev = os.environ.get(env_key)
         if ev and ev.strip():
@@ -403,37 +417,49 @@ def _get_os_passwd_homes() -> list[Path]:
         pw_dir = pwd.getpwuid(os.getuid()).pw_dir
         if pw_dir:
             p = Path(os.path.abspath(pw_dir))
-            out.append(p)
-            try:
-                out.append(p.resolve())
-            except OSError:
-                pass
+            if not _is_filesystem_root(p):
+                out.append(p)
+                try:
+                    rp = p.resolve()
+                    if not _is_filesystem_root(rp):
+                        out.append(rp)
+                except OSError:
+                    pass
     except Exception:
         pass
     if os.name == "nt":
         up = os.environ.get("USERPROFILE")
         if up and up.strip():
             p = Path(os.path.abspath(up.strip()))
-            out.append(p)
-            try:
-                out.append(p.resolve())
-            except OSError:
-                pass
+            if not _is_filesystem_root(p):
+                out.append(p)
+                try:
+                    rp = p.resolve()
+                    if not _is_filesystem_root(rp):
+                        out.append(rp)
+                except OSError:
+                    pass
     return out
 
 
 def safe_expanduser(path: str | Path) -> Path:
-    """Expand `~` safely even when `HOME` is unset or empty by falling back to OS passwd DB."""
+    """Expand `~` safely even when `HOME` is unset or empty (POSIX `HOME=""` returns `/` otherwise)."""
     raw = str(path)
     if raw == "~" or raw.startswith("~/") or raw.startswith("~\\"):
-        try:
-            return Path(raw).expanduser()
-        except RuntimeError:
-            homes = get_real_user_home_dirs()
-            if homes:
-                suffix = raw[2:] if len(raw) > 1 else ""
-                return homes[0] / suffix if suffix else homes[0]
-            return Path(raw)
+        suffix = raw[2:] if len(raw) > 1 else ""
+        home_env_blank = os.name != "nt" and ("HOME" in os.environ) and not os.environ.get("HOME", "").strip()
+        if not home_env_blank:
+            try:
+                expanded = Path(raw).expanduser()
+                expanded_home = Path("~").expanduser()
+                if not _is_filesystem_root(expanded_home):
+                    return expanded
+            except RuntimeError:
+                pass
+        homes = get_real_user_home_dirs()
+        if homes:
+            return homes[0] / suffix if suffix else homes[0]
+        return Path(raw)
     try:
         return Path(raw).expanduser()
     except RuntimeError:

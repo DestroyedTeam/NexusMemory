@@ -1849,3 +1849,123 @@ def test_pr26_r1_p1_codex_antigravity_tx_atomic_and_renames(tmp_path: Path, monk
     dummy_src.write_text('{"threadId": "t1"}', encoding="utf-8")
     with pytest.raises(sqlite3.DatabaseError):
         _detect_db_merge_collisions(dummy_src, corrupt_db, "t3code-statev2-merge")
+
+
+def test_pr26_r2_v1_v7_opencode_3p_and_ag_ghost_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR #26 Round 2 fixes: P0-1 (3 missed V1 write entrypoints), P0-2 (HOME='' + '~' + '/' prefix), P1-1 (OpenCode DB/storage msg ID parity & 3P-Code index-only rename), and P1-2 (non-.gemini non-UUID ghost group_id)."""
+    import tempfile
+
+    from nexus_memory.antigravity_native import write_antigravity_native_conversation
+    from nexus_memory.codex import merge_codex_state5_and_history_batch
+    from nexus_memory.live_bridge import import_graphs_to_canonical_sqlite
+    from nexus_memory.model import ResourceBundle
+    from nexus_memory.resources import stage_resources_to_bundle
+    from nexus_memory.security import (
+        _path_is_within_guard,
+        assert_not_live_t3_userdata_path,
+        assert_tier_c_live_guard,
+        get_real_user_home_dirs,
+        safe_expanduser,
+    )
+
+    ws = tmp_path / "ws-r2"
+    ws.mkdir()
+    real_homes = get_real_user_home_dirs()
+    assert real_homes
+    real_home = real_homes[-1]
+    live_t3_sub = real_home / ".t3" / "userdata" / "r2-probe"
+
+    # ── P0-1: 3 previously missed V1 write entrypoints MUST refuse live ~/.t3/userdata/ ──
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        merge_codex_state5_and_history_batch(live_t3_sub, [])
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        merge_codex_state5_and_history_batch(tmp_path / "cx-ok", [live_t3_sub / "rollout.jsonl"])
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        import_graphs_to_canonical_sqlite(live_t3_sub / "canonical.sqlite", [])
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        stage_resources_to_bundle(ResourceBundle(), bundle_resources_dir=live_t3_sub / "res", target_harness="codex")
+    assert not live_t3_sub.exists()
+
+    # ── P0-2: POSIX HOME="" + "~" expansion & root "/" prefix guard ──
+    root_anchor = Path(real_home.anchor)
+    assert _path_is_within_guard(real_home / ".warp", root_anchor) is True
+    if os.name != "nt":
+        monkeypatch.setenv("HOME", "")
+        assert Path("/") not in get_real_user_home_dirs()
+        expanded = safe_expanduser("~/.codeium/windsurf")
+        assert expanded != Path("/.codeium/windsurf")
+        assert str(expanded).startswith(str(real_home))
+        with pytest.raises(PermissionError, match="Tier-C"):
+            assert_tier_c_live_guard("windsurf", "~/.codeium/windsurf", allow_experimental=False)
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            assert_not_live_t3_userdata_path("~/.t3/userdata/statev2.sqlite")
+        monkeypatch.setenv("TMPDIR", "/")
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        with pytest.raises(PermissionError, match="Tier-C"):
+            assert_tier_c_live_guard("windsurf", real_home / ".codeium" / "windsurf", allow_experimental=False)
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(tempfile, "tempdir", None)
+
+    # ── P1-1(a): OpenCode rename keeps opencode.db session_message IDs 100% identical to storage/message & storage/part ──
+    b_oc = tmp_path / "bundle-oc-r2"
+    write_bundle([_rich_graph(ws, source_id="oc-r2-parity")], target="opencode", cwd=ws, out=b_oc)
+    oc_root = tmp_path / "oc-r2-target"
+    tx_oc1 = apply_bundle(b_oc, target_root=oc_root, apply=True)
+    assert tx_oc1["post_write_verification"]["ok"] is True
+    tx_oc2 = apply_bundle(b_oc, target_root=oc_root, apply=True, on_collision="rename")
+    assert tx_oc2["post_write_verification"]["ok"] is True
+    renamed_oc_sids = [wf["opencode_session_id"] for wf in tx_oc2["written_files"] if wf.get("opencode_session_id")]
+    assert len(renamed_oc_sids) == 1
+    new_oc_sid = renamed_oc_sids[0]
+    with _open_db(oc_root / "opencode.db") as c:
+        db_mids = {r[0] for r in c.execute("SELECT id FROM session_message WHERE session_id = ?", (new_oc_sid,))}
+    storage_msg_dir = oc_root / "storage" / "message" / new_oc_sid
+    assert storage_msg_dir.is_dir()
+    storage_mids = {p.stem for p in storage_msg_dir.glob("*.json")}
+    assert db_mids and db_mids == storage_mids, f"DB vs storage message ID mismatch: {db_mids} != {storage_mids}"
+    for mid in db_mids:
+        assert (oc_root / "storage" / "part" / mid).is_dir(), f"Missing storage/part/{mid} for renamed OpenCode message"
+
+    # ── P1-1(b): Claude Desktop 3P Code index-only rename MUST update idx_doc["sessionId"] = idx_dst.stem ──
+    b_3p = tmp_path / "bundle-3p-r2"
+    write_bundle([_rich_graph(ws, source_id="c3p-r2-idx")], target="claude-desktop-3p-code", cwd=ws, out=b_3p)
+    c3p_root = tmp_path / "c3p-r2-app"
+    cc_root = tmp_path / "cc-r2-dir"
+    tx_3p1 = apply_bundle(b_3p, target_root=c3p_root, claude_dir=cc_root, apply=True)
+    assert tx_3p1["post_write_verification"]["ok"] is True
+    # Remove ONLY the Claude JSONL transcript so only local_<sid>.json collides on the 2nd apply!
+    for jfile in list(cc_root.rglob("*.jsonl")):
+        jfile.unlink()
+    tx_3p2 = apply_bundle(b_3p, target_root=c3p_root, claude_dir=cc_root, apply=True, on_collision="rename")
+    assert tx_3p2["post_write_verification"]["ok"] is True
+    idx_files = sorted((c3p_root / "claude-code-sessions").rglob("local_*.json"))
+    assert len(idx_files) == 2
+    idx_sids = set()
+    for idxf in idx_files:
+        doc = json.loads(idxf.read_text(encoding="utf-8"))
+        assert doc["sessionId"] == idxf.stem, f"Stale duplicate sessionId in {idxf.name}: {doc['sessionId']}"
+        idx_sids.add(doc["sessionId"])
+    assert len(idx_sids) == 2
+
+    # ── P1-2: Standalone non-.gemini Antigravity root MUST reject non-UUID ghost group_id with empty section_name ──
+    standalone_ag = tmp_path / "standalone-ag"
+    write_antigravity_native_conversation(
+        standalone_ag,
+        conv_id="conv-orphan-r2",
+        title="Standalone Ghost Check",
+        workspace=str(ws),
+        turns=[("user", "hello", "2026-12-13T10:00:00Z")],
+        now_ms=1700000000000,
+        group_id="custom:orphan-group-123",
+        section_name="",
+    )
+    ann_txt = (standalone_ag / "annotations" / "conv-orphan-r2.pbtxt").read_text(encoding="utf-8")
+    assert "conversation_group_id" not in ann_txt
+    assert "orphan-group-123" not in ann_txt
+    with _open_db(standalone_ag / "conversation_summaries.db") as c:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(conversation_summaries)")}
+        if "group_id" in cols:
+            grow = c.execute(
+                "SELECT group_id FROM conversation_summaries WHERE conversation_id = 'conv-orphan-r2'"
+            ).fetchone()
+            assert grow is not None and not grow[0]

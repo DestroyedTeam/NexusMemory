@@ -40,6 +40,7 @@ from .lifecycle import (
 )
 from .matrix import build_matrix_data, evaluate_pair, render_matrix_markdown
 from .resources import scan_resources, stage_resources_to_bundle
+from .security import safe_expanduser
 from .transaction import apply_bundle, rollback_transaction, verify_bundle, verify_transaction
 from .viewer import serve_bundle
 from .write_gate import load_gate_config
@@ -206,7 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload: dict[str, object] = {"summary": res.summary_counts(), "resources": res.to_dict()}
             if args.stage_out:
                 payload["staged"] = stage_resources_to_bundle(
-                    res, bundle_resources_dir=args.stage_out.expanduser(), target_harness=args.target
+                    res, bundle_resources_dir=safe_expanduser(args.stage_out), target_harness=args.target
                 )
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
