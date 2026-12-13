@@ -1638,10 +1638,12 @@ fn p0_3_and_p0_6_v1_bypass_vectors_and_readonly_t3_antigravity_discovery() {
         is_experimental_tier_c_write_allowed, is_live_t3_userdata_resource_write_allowed,
     };
 
-    let Ok(real_home_str) = std::env::var("HOME") else {
+    let Some(real_home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
         return;
     };
-    let real_home = PathBuf::from(&real_home_str);
 
     // 1. P0-6 bypass vector A: missing deeply nested ancestor under `$HOME/.t3/userdata/`
     let deep_missing = real_home.join(".t3/userdata/nonexistent-a/nonexistent-b/statev2.sqlite");
@@ -1657,15 +1659,21 @@ fn p0_3_and_p0_6_v1_bypass_vectors_and_readonly_t3_antigravity_discovery() {
         "P0-6: .. traversal must NOT bypass V1 fence"
     );
 
-    // 3. P0-6 bypass vector C: macOS APFS case-insensitive path (`/.T3/UserData/`)
-    #[cfg(target_os = "macos")]
+    // 3. P0-6 bypass vector C: case-insensitive path (`/.T3/UserData/`) on macOS APFS & Windows NTFS
+    #[cfg(any(target_os = "macos", windows))]
     {
         let upper_case = real_home.join(".T3/UserData/statev2.sqlite");
         assert!(
             reject_live_t3_userdata_write(&upper_case).is_err(),
-            "P0-6: APFS case variation must NOT bypass V1 fence"
+            "P0-6: case-insensitive path variation must NOT bypass V1 fence"
         );
     }
+
+    // 3b. Cross-platform V7 Tier-C write fence on live `$HOME` / `%USERPROFILE%`
+    assert!(
+        !is_experimental_tier_c_write_allowed(&real_home.join(".codeium/windsurf/x.json")),
+        "P0-6: live home Tier-C write must be denied by default across Unix and Windows"
+    );
 
     // 4. P0-6 bypass vector D: `/tmp/symlink -> $HOME` must NOT bypass V1 or resource write fence!
     #[cfg(unix)]
