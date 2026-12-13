@@ -508,17 +508,51 @@ fn codex_real_ddl_dual_layer_projects_sections_and_nullable_first_user_item_id()
     .unwrap();
     let expected_item_key = format!("codex:thread:local:{tid}");
     let sec_arr = custom_secs["acct1"]["sections"].as_array().unwrap();
-    assert!(
-        sec_arr.iter().any(|s| {
+    let matched_sec = sec_arr
+        .iter()
+        .find(|s| {
             s["name"] == sec_name
                 && s["itemKeys"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|k| k == &expected_item_key)
-        }),
-        "sidebar-custom-sections-v3 must include {expected_item_key}: {custom_secs}"
+        })
+        .unwrap_or_else(|| {
+            panic!("sidebar-custom-sections-v3 must include {expected_item_key}: {custom_secs}")
+        });
+    let ui_sec_id = matched_sec["id"].as_str().unwrap();
+    // P0-1: sectionOrder MUST use `"custom:{ui_id}"` prefix (NEVER bare UUID)!
+    let sec_order = custom_secs["acct1"]["sectionOrder"].as_array().unwrap();
+    assert!(
+        sec_order
+            .iter()
+            .any(|v| v.as_str() == Some(&format!("custom:{ui_sec_id}"))),
+        "P0-1: sectionOrder must contain custom:{ui_sec_id}, got {sec_order:?}"
     );
+    assert!(
+        !sec_order.iter().any(|v| v.as_str() == Some(ui_sec_id)),
+        "P0-1: sectionOrder must NEVER contain bare ui_id {ui_sec_id}: {sec_order:?}"
+    );
+    // P1-3: threadHostIds[tid] MUST be `"local"`!
+    assert_eq!(
+        custom_secs["acct1"]["threadHostIds"][tid].as_str(),
+        Some("local"),
+        "P1-3: sidebar-custom-sections-v3.threadHostIds must map {tid} -> local"
+    );
+    // P2-2: newly created section must include `"appearance": null`!
+    assert!(matched_sec.get("appearance").is_some());
+    // P2-1: thread-project-membership-host-ids[tid] == "local"
+    let tmh: Value = serde_json::from_str(
+        &gs.query_row(
+            "SELECT value FROM settings WHERE scope='global' AND key='thread-project-membership-host-ids'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tmh[tid].as_str(), Some("local"));
 
     // 3. Verify thread_history_1.sqlite ER-008: NULL first_user_item_id when turn has no userMessage
     let th = Connection::open(&hist_db).unwrap();
@@ -898,8 +932,8 @@ fn opencode_real_ddl_session_part_and_v1_live_t3_and_v7_tier_c_fences() {
         "real OpenCode session_part without `id` column MUST pass schema guard: {status:?}"
     );
 
-    // 2. upsert_opencode_v2_db_session MUST populate project, project_directory, session_v2,
-    //    session_message, session_part, AND event_sequence!
+    // 2. upsert_opencode_v2_db_session MUST populate project_directory (non-global, NULL type/strategy, P2-5),
+    //    session_v2, session_message, session_part, AND event_sequence!
     let now_ms = 1_796_000_200_000i64;
     let turns = vec![
         ("user".to_string(), "Hello OpenCode".to_string()),
@@ -908,6 +942,16 @@ fn opencode_real_ddl_session_part_and_v1_live_t3_and_v7_tier_c_fences() {
             "Synced with event_sequence!".to_string(),
         ),
     ];
+    // Pre-seed a non-global project matching `/tmp/opencode-repo` to verify P2-5 `project_directory` values
+    {
+        let c = Connection::open(&oc_db).unwrap();
+        c.execute(
+            "INSERT INTO project(id, worktree, vcs, name, time_created, time_updated, sandboxes)
+             VALUES ('proj-oc-1', '/tmp/opencode-repo', 'git', 'opencode-repo', ?1, ?1, '[]')",
+            [now_ms],
+        )
+        .unwrap();
+    }
     let ok = nexus_memory_system_core::adapters_tier1::upsert_opencode_v2_db_session(
         &oc_db,
         "ses_realddl1234567890123456",
@@ -919,10 +963,21 @@ fn opencode_real_ddl_session_part_and_v1_live_t3_and_v7_tier_c_fences() {
     .unwrap();
     assert!(ok);
     let conn = Connection::open(&oc_db).unwrap();
-    let pd_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM project_directory", [], |r| r.get(0))
+    let (pd_type, pd_strategy): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT type, strategy FROM project_directory WHERE project_id = 'proj-oc-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
-    assert_eq!(pd_cnt, 1, "project_directory must be populated");
+    assert!(
+        pd_type.is_none(),
+        "P2-5: real host project_directory.type is NULL"
+    );
+    assert!(
+        pd_strategy.is_none(),
+        "P2-5: real host primary project_directory.strategy is NULL"
+    );
     let ev_seq: i64 = conn
         .query_row(
             "SELECT seq FROM event_sequence WHERE aggregate_id = 'ses_realddl1234567890123456'",
@@ -1096,17 +1151,50 @@ fn p1_claude_workbuddy_cursor_and_gemini_contracts() {
         )
         .unwrap();
     assert_eq!(inserted_uid, "real-wechat-uid-99");
+    // P2-6: Verify soft-deleted `wb-soft-del` is NEVER resurrected by projection AND skipped by discovery!
+    let wb_soft_jsonl = wb_home.join("projects/tmp-demo/wb-soft-del.jsonl");
+    fs::create_dir_all(wb_soft_jsonl.parent().unwrap()).unwrap();
+    fs::write(
+        &wb_soft_jsonl,
+        "{\"id\":\"m1\",\"role\":\"user\",\"content\":\"deleted\",\"timestamp\":1796000300000}\n",
+    )
+    .unwrap();
+    store
+        .project_harness_session(
+            cc_sid,
+            "workbuddy",
+            "wb-soft-del",
+            &wb_soft_jsonl,
+            Some(&wb_home),
+            "/tmp/demo",
+            now_ms + 10,
+        )
+        .unwrap();
+    let still_deleted: Option<i64> = wb_conn
+        .query_row(
+            "SELECT deleted_at FROM sessions WHERE id = 'wb-soft-del'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        still_deleted.is_some(),
+        "P2-6: soft-deleted WorkBuddy row must stay deleted"
+    );
 
-    // ── C. Cursor updates BOTH `cursorDiskKV` AND `ItemTable['composer.composerData']` ──
+    // ── C. Cursor updates BOTH `cursorDiskKV` AND real `BLOB` `ItemTable['composer.composerData']` (`P1-8`) ──
     let cur_db = tmp.path().join("cursor/state.vscdb");
     fs::create_dir_all(cur_db.parent().unwrap()).unwrap();
     {
         let c = Connection::open(&cur_db).unwrap();
-        c.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+        c.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);")
             .unwrap();
+        let blob_bytes = json!({"allComposers": [{"composerId": "existing-comp", "name": "Keep Me", "type": "head"}]})
+            .to_string()
+            .into_bytes();
         c.execute(
             "INSERT INTO ItemTable(key, value) VALUES ('composer.composerData', ?1)",
-            [json!({"allComposers": [{"composerId": "existing-comp", "name": "Keep Me", "type": "head"}]}).to_string()],
+            [blob_bytes.as_slice()],
         )
         .unwrap();
     }
@@ -1117,7 +1205,7 @@ fn p1_claude_workbuddy_cursor_and_gemini_contracts() {
     let item_val: Value = serde_json::from_str(
         &cur_conn
             .query_row(
-                "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+                "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'composer.composerData'",
                 [],
                 |r| r.get::<_, String>(0),
             )
@@ -1127,6 +1215,34 @@ fn p1_claude_workbuddy_cursor_and_gemini_contracts() {
     let all_comps = item_val["allComposers"].as_array().unwrap();
     assert!(all_comps.iter().any(|c| c["composerId"] == "existing-comp"));
     assert!(all_comps.iter().any(|c| c["composerId"] == "comp-new-1"));
+
+    // ── C2. P1-9: Claude Desktop `extra_home = home_root` without pre-existing `.claude/` MUST write `.claude/projects/`! ──
+    let cd_home = tmp.path().join("fresh-home-no-dot-claude");
+    let cd_idx = cd_home.join(
+        "Library/Application Support/Claude-3p/claude-code-sessions/org1/usr1/local_p19test.json",
+    );
+    fs::create_dir_all(cd_idx.parent().unwrap()).unwrap();
+    store
+        .project_to_claude_desktop_code(
+            cc_sid,
+            "claude-desktop-3p-code",
+            "p19test",
+            &cd_idx,
+            Some(&cd_home),
+            "/tmp/demo",
+            now_ms,
+        )
+        .unwrap();
+    assert!(
+        cd_home
+            .join(".claude/projects/-tmp-demo/p19test.jsonl")
+            .is_file(),
+        "P1-9: must resolve into <home>/.claude/projects/, NEVER <home>/projects/"
+    );
+    assert!(
+        !cd_home.join("projects").exists(),
+        "P1-9: must NOT create rogue <home>/projects/ directory"
+    );
 
     // ── D. Gemini CLI `.jsonl` writes `title` + `projectPath` ──
     let gem_home = tmp.path().join(".gemini");
@@ -1245,8 +1361,11 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
         .unwrap();
     }
 
-    // 2. Seed dirty Antigravity single-line real-format annotation + duplicate same-URI projects + canonical section
+    // 2. Seed dirty Antigravity single-line real-format annotation + AUTHENTIC object-array
+    //    `projectConversations.conversations` (`P0-4`) + authentic macOS `app_storage.json` (`projectsOrder`)
+    //    + unbound `conversation_summaries.db::group_id` (`P1-1`)!
     let ag_cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let unbound_ag_cid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
     let bad_uuid = "12345678-1234-4123-8123-123456789abc";
     fs::write(
         ag_root.join("annotations").join(format!("{ag_cid}.pbtxt")),
@@ -1257,8 +1376,9 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     fs::write(
         gemini_home.join("config/projects/proj-a.json"),
         json!({
+            "id": "proj-a",
             "projectResources": {"resources": [{"folderUri": folder_uri}]},
-            "projectConversations": {"conversations": [ag_cid]}
+            "projectConversations": {"conversations": [{"conversationId": ag_cid, "extraField": 42}]}
         })
         .to_string(),
     )
@@ -1266,12 +1386,48 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     fs::write(
         gemini_home.join("config/projects/proj-b.json"),
         json!({
+            "id": "proj-b",
             "projectResources": {"resources": [{"folderUri": folder_uri}]},
-            "projectConversations": {"conversations": ["other-conv-2"]}
+            "projectConversations": {"conversations": [{"conversationId": "other-conv-2"}]}
         })
         .to_string(),
     )
     .unwrap();
+    let app_storage_path = home.join("Library/Application Support/Antigravity/app_storage.json");
+    fs::create_dir_all(app_storage_path.parent().unwrap()).unwrap();
+    fs::write(
+        &app_storage_path,
+        json!({
+            "projectsOrder": "[\"proj-b\",\"proj-a\"]"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Seed real `conversation_summaries.db` with an UNBOUND conversation carrying `group_id` matching Codex `thread_sections` (`P1-1`)
+    {
+        let s5 = Connection::open(&state5).unwrap();
+        s5.execute(
+            "INSERT INTO thread_sections(id, name) VALUES ('sec-host-native', 'Destruction Era')",
+            [],
+        )
+        .unwrap();
+        let sdb = Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+        sdb.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                group_id TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        sdb.execute(
+            "INSERT INTO conversation_summaries(conversation_id, title, project_id, group_id)
+             VALUES (?1, 'Host Grouped Unbound', 'proj-b', 'sec-host-native')",
+            [unbound_ag_cid],
+        )
+        .unwrap();
+    }
 
     let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
     store
@@ -1324,11 +1480,20 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     assert_eq!(dry.codex.global_state_projects_synced, 1);
     assert_eq!(dry.codex.dead_section_links_pruned, 1);
     assert_eq!(dry.codex.dead_thread_assignments_pruned, 1);
+    assert_eq!(
+        dry.codex.thread_assignments_backfilled, 2,
+        "P1-2: both live-thr-0 and reassigned live-thr-1 must be aligned in thread-project-assignments"
+    );
     assert_eq!(dry.antigravity.polluted_uuid_tags_stripped, 1);
     assert_eq!(dry.antigravity.duplicate_project_files_merged, 1);
-    assert_eq!(dry.antigravity.conversation_groups_backfilled, 1);
-    // Confirm dry-run did not delete `proj-b.json`
+    assert_eq!(
+        dry.antigravity.conversation_groups_backfilled, 2,
+        "P1-1: both canonical bound ag_cid AND unbound conversation_summaries.db group_id must backfill"
+    );
+    // Confirm dry-run did not delete `proj-b.json` or create backups
     assert!(gemini_home.join("config/projects/proj-b.json").is_file());
+    assert_eq!(dry.codex.backups_created, 0);
+    assert_eq!(dry.antigravity.backups_created, 0);
 
     // Step 2: Apply while GUI is running MUST skip safely!
     let skipped = repair_registries_with_probe(
@@ -1361,10 +1526,19 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     assert!(!applied.dry_run);
     assert_eq!(applied.codex.empty_root_projects_pruned, 1);
     assert_eq!(applied.codex.duplicate_projects_merged, 1);
+    assert!(
+        applied.codex.backups_created >= 1,
+        "P1-4: must backup before Codex repair"
+    );
+    assert!(
+        applied.antigravity.backups_created >= 1,
+        "P1-4: must backup before AG repair"
+    );
     assert_eq!(applied.antigravity.polluted_uuid_tags_stripped, 1);
     assert_eq!(applied.antigravity.duplicate_project_files_merged, 1);
-    assert_eq!(applied.antigravity.conversation_groups_backfilled, 1);
+    assert_eq!(applied.antigravity.conversation_groups_backfilled, 2);
     assert!(!gemini_home.join("config/projects/proj-b.json").exists());
+    // P0-4: Authentic object-array `[{"conversationId": ...}]` preserved with extra fields!
     let winner_json: Value = serde_json::from_str(
         &fs::read_to_string(gemini_home.join("config/projects/proj-a.json")).unwrap(),
     )
@@ -1372,8 +1546,66 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     let convs = winner_json["projectConversations"]["conversations"]
         .as_array()
         .unwrap();
-    assert!(convs.iter().any(|v| v == ag_cid));
-    assert!(convs.iter().any(|v| v == "other-conv-2"));
+    assert_eq!(
+        convs.len(),
+        2,
+        "P0-4: must preserve all merged conversation objects: {convs:?}"
+    );
+    assert!(convs
+        .iter()
+        .any(|v| v["conversationId"] == ag_cid && v["extraField"] == 42));
+    assert!(convs.iter().any(|v| v["conversationId"] == "other-conv-2"));
+    // P0-4: Authentic macOS `app_storage.json::projectsOrder` updated (loser replaced by winner, deduped)
+    let app_st: Value =
+        serde_json::from_str(&fs::read_to_string(&app_storage_path).unwrap()).unwrap();
+    let order: Vec<String> =
+        serde_json::from_str(app_st["projectsOrder"].as_str().unwrap()).unwrap();
+    assert_eq!(order, vec!["proj-a".to_string()]);
+    // P0-2: 1:1 parity between `state_5::project_idempotency_keys.key` and `.codex-global-state.sqlite` `legacy_id`!
+    let s5_key: String = Connection::open(&state5)
+        .unwrap()
+        .query_row(
+            "SELECT key FROM project_idempotency_keys WHERE project_id = 'p-win'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let gs_tpa: Value = serde_json::from_str(
+        &Connection::open(&global_state)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gs_tpa["live-thr-0"]["projectId"].as_str(),
+        Some(s5_key.as_str()),
+        "P0-2/P1-2: state_5 idempotency key and global-state legacy_id must match 1:1"
+    );
+    assert_eq!(
+        gs_tpa["live-thr-1"]["projectId"].as_str(),
+        Some(s5_key.as_str())
+    );
+    // P1-3: sidebar-custom-sections-v3::threadHostIds backfilled for live-thr-1
+    let gs_sec: Value = serde_json::from_str(
+        &Connection::open(&global_state)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE scope='electron-owner-atoms:acct1' AND key='sidebar-custom-sections-v3'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gs_sec["acct1"]["threadHostIds"]["live-thr-1"].as_str(),
+        Some("local")
+    );
 
     // Step 4: Second apply MUST be 100% idempotent (0 changes)!
     let second = repair_registries_with_probe(
@@ -1391,9 +1623,510 @@ fn repair_registries_dry_run_gui_guard_apply_and_idempotency() {
     assert_eq!(second.codex.duplicate_projects_merged, 0);
     assert_eq!(second.codex.idempotency_keys_backfilled, 0);
     assert_eq!(second.codex.global_state_projects_synced, 0);
+    assert_eq!(second.codex.thread_assignments_backfilled, 0);
     assert_eq!(second.codex.dead_section_links_pruned, 0);
     assert_eq!(second.codex.dead_thread_assignments_pruned, 0);
+    assert_eq!(second.codex.section_host_ids_repaired, 0);
     assert_eq!(second.antigravity.polluted_uuid_tags_stripped, 0);
     assert_eq!(second.antigravity.duplicate_project_files_merged, 0);
     assert_eq!(second.antigravity.conversation_groups_backfilled, 0);
+}
+
+#[test]
+fn p0_3_and_p0_6_v1_bypass_vectors_and_readonly_t3_antigravity_discovery() {
+    use nexus_memory_system_core::runtime_guards::{
+        is_experimental_tier_c_write_allowed, is_live_t3_userdata_resource_write_allowed,
+    };
+
+    let Ok(real_home_str) = std::env::var("HOME") else {
+        return;
+    };
+    let real_home = PathBuf::from(&real_home_str);
+
+    // 1. P0-6 bypass vector A: missing deeply nested ancestor under `$HOME/.t3/userdata/`
+    let deep_missing = real_home.join(".t3/userdata/nonexistent-a/nonexistent-b/statev2.sqlite");
+    assert!(
+        reject_live_t3_userdata_write(&deep_missing).is_err(),
+        "P0-6: missing nested ancestor must NOT bypass V1 fence"
+    );
+
+    // 2. P0-6 bypass vector B: `..` traversal into `$HOME/.t3/userdata/`
+    let dotdot = real_home.join(".t3/projects/../userdata/statev2.sqlite");
+    assert!(
+        reject_live_t3_userdata_write(&dotdot).is_err(),
+        "P0-6: .. traversal must NOT bypass V1 fence"
+    );
+
+    // 3. P0-6 bypass vector C: macOS APFS case-insensitive path (`/.T3/UserData/`)
+    #[cfg(target_os = "macos")]
+    {
+        let upper_case = real_home.join(".T3/UserData/statev2.sqlite");
+        assert!(
+            reject_live_t3_userdata_write(&upper_case).is_err(),
+            "P0-6: APFS case variation must NOT bypass V1 fence"
+        );
+    }
+
+    // 4. P0-6 bypass vector D: `/tmp/symlink -> $HOME` must NOT bypass V1 or resource write fence!
+    #[cfg(unix)]
+    {
+        let tmp = tempdir().unwrap();
+        let sym_home = tmp.path().join("sym-home");
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+        let via_sym = sym_home.join(".t3/userdata/nonexistent-dir/statev2.sqlite");
+        assert!(
+            reject_live_t3_userdata_write(&via_sym).is_err(),
+            "P0-6: symlink from /tmp to $HOME must NOT bypass V1 fence"
+        );
+        assert!(
+            !is_live_t3_userdata_resource_write_allowed(&sym_home),
+            "P0-6: /tmp symlink to $HOME must NOT bypass resource write gate"
+        );
+        assert!(
+            !is_experimental_tier_c_write_allowed(&sym_home.join(".codeium/windsurf/x.json")),
+            "P0-6: /tmp symlink to $HOME must NOT bypass Tier-C gate"
+        );
+    }
+
+    // 5. P0-3: Live `$HOME` resource write gate is FALSE by default, YET pure read-only
+    //    `t3_embedded_antigravity_profile_dirs(&real_home)` MUST still return existing
+    //    `antigravity-acp` profiles so read-only discovery/watching/scanning never break!
+    assert!(!is_live_t3_userdata_resource_write_allowed(&real_home));
+    let t3_ag_base = real_home.join(".t3/userdata/providers/antigravity");
+    if t3_ag_base.is_dir() {
+        let has_any_profile_dir = fs::read_dir(&t3_ag_base)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|ent| ent.path().is_dir() && !ent.file_name().to_string_lossy().starts_with('.'));
+        if has_any_profile_dir {
+            let discovered_profiles =
+                nexus_memory_system_core::resources::t3_embedded_antigravity_profile_dirs(
+                    &real_home,
+                );
+            assert!(
+                !discovered_profiles.is_empty(),
+                "P0-3: read-only t3_embedded_antigravity_profile_dirs MUST return live profiles even while writes are gated"
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_5_and_p1_7_claude3p_missing_mode_high_turns_ag_config_groups_and_t3_gui_guard() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let day_ms = 86_400_000i64;
+    // Set `now_ms` 10 days ahead of wall-clock mtime so freshly written orphan fixtures pass the 24h grace window
+    let now_ms = nexus_memory_system_core::time_util::now_epoch_ms() + 10 * day_ms;
+    let old_iso = "2026-05-01T00:00:00Z";
+
+    // Seed Claude Code known session + 3 Claude-3p sidecars (`P0-5`):
+    // 1) Missing `sessionMode` (761/919 real host pattern) -> MUST NOT be orphan!
+    // 2) `sessionMode: "code"` with `completedTurns: 476` -> MUST NOT be orphan!
+    // 3) Explicit `sessionMode: "code"` with `completedTurns: 0` and missing transcript -> orphan!
+    fs::create_dir_all(home.join(".claude/projects/-tmp-demo")).unwrap();
+    fs::write(
+        home.join(".claude/projects/-tmp-demo/known-cc.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    let c3p_dir = home.join("Library/Application Support/Claude-3p/claude-code-sessions/org1/usr1");
+    fs::create_dir_all(&c3p_dir).unwrap();
+    let missing_mode_f = c3p_dir.join("local_missingmode.json");
+    fs::write(
+        &missing_mode_f,
+        json!({
+            "sessionId": "local_missingmode",
+            "cliSessionId": "absent-cc-1",
+            "title": "No Session Mode Field",
+            "lastActivityAt": now_ms
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let high_turns_f = c3p_dir.join("local_highturns.json");
+    fs::write(
+        &high_turns_f,
+        json!({
+            "sessionId": "local_highturns",
+            "cliSessionId": "absent-cc-2",
+            "sessionMode": "code",
+            "completedTurns": 476,
+            "title": "High Value Session",
+            "lastActivityAt": now_ms
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let true_orphan_f = c3p_dir.join("local_emptyorphan.json");
+    fs::write(
+        &true_orphan_f,
+        json!({
+            "sessionId": "local_emptyorphan",
+            "cliSessionId": "absent-cc-3",
+            "sessionMode": "code",
+            "completedTurns": 0,
+            "title": "Empty Orphan",
+            "lastActivityAt": now_ms
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Seed Antigravity old (200d) conversations protected via:
+    // (a) `config.json::conversationGroups.groups` ONLY (NO `.pbtxt` file, real `01a11a27` pattern!)
+    // (b) `annotations/*.pbtxt` with `pinned:true`
+    // (c) `annotations/*.pbtxt` with `starred:true`
+    let gemini_home = home.join(".gemini");
+    let ag_root = gemini_home.join("antigravity");
+    fs::create_dir_all(ag_root.join("annotations")).unwrap();
+    fs::create_dir_all(ag_root.join("conversations")).unwrap();
+    fs::create_dir_all(gemini_home.join("config")).unwrap();
+    let cfg_only_cid = "01a11a27-ff58-7840-9335-6510b5162bad";
+    let pinned_cid = "01a11a28-ff58-7840-9335-6510b5162bad";
+    let starred_cid = "01a11a29-ff58-7840-9335-6510b5162bad";
+    fs::write(
+        gemini_home.join("config/config.json"),
+        json!({
+            "conversationGroups": {
+                "groups": {
+                    "grp-dest": {
+                        "name": "Destruction Era",
+                        "conversationIds": [cfg_only_cid]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        ag_root
+            .join("annotations")
+            .join(format!("{pinned_cid}.pbtxt")),
+        "title:\"Pinned AG\"  pinned:true",
+    )
+    .unwrap();
+    fs::write(
+        ag_root
+            .join("annotations")
+            .join(format!("{starred_cid}.pbtxt")),
+        "title:\"Starred AG\"  starred:true",
+    )
+    .unwrap();
+    {
+        let sdb = Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+        sdb.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                killed INTEGER NOT NULL DEFAULT 0,
+                group_id TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        for (cid, t) in [
+            (cfg_only_cid, "Config Group Only"),
+            (pinned_cid, "Pinned"),
+            (starred_cid, "Starred"),
+        ] {
+            sdb.execute(
+                "INSERT INTO conversation_summaries(conversation_id, workspace_uris, title, last_modified_time)
+                 VALUES (?1, 'file:///tmp/demo', ?2, ?3)",
+                params![cid, t, old_iso],
+            )
+            .unwrap();
+            fs::write(
+                ag_root.join("conversations").join(format!("{cid}.db")),
+                b"stub",
+            )
+            .unwrap();
+        }
+    }
+
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let policy = CrossHarnessGcPolicy {
+        session_cold_max_age_days: 90,
+        max_sessions_per_project: 100,
+        max_archived_sessions_per_harness: 2,
+        archived_max_age_days: 30,
+        cold_session_action: ColdSessionAction::Delete,
+        clean_t3_ephemeral_leaks: true,
+        gc_resources: false,
+        respect_external_resource_manager: true,
+        vacuum_sqlite_stores: false,
+        dry_run: false,
+    };
+
+    let rep =
+        run_cross_harness_gc_with_probe(&mut store, &home, &policy, now_ms, &IdleGuiProbe).unwrap();
+    let cd_rep = rep
+        .harnesses
+        .iter()
+        .find(|h| h.harness_id == "claude-desktop")
+        .unwrap();
+    assert_eq!(
+        cd_rep.orphans_deleted, 1,
+        "P0-5: ONLY explicit empty code-mode orphan may be deleted"
+    );
+    assert!(
+        missing_mode_f.is_file(),
+        "P0-5: missing sessionMode MUST survive"
+    );
+    assert!(
+        high_turns_f.is_file(),
+        "P0-5: completedTurns=476 MUST survive"
+    );
+    assert!(!true_orphan_f.exists());
+
+    let ag_rep = rep
+        .harnesses
+        .iter()
+        .find(|h| h.harness_id == "antigravity")
+        .unwrap();
+    assert_eq!(
+        ag_rep.sessions_deleted, 0,
+        "P1-7: config.json group member (no pbtxt) + pinned + starred MUST all survive cold GC"
+    );
+    assert_eq!(ag_rep.active_kept, 3);
+
+    // P1-7: `clean_t3_ephemeral_leaks` under `AlwaysRunningGuiProbe` MUST NOT delete
+    // `harness_session_bindings` or mark session `settled_excluded`!
+    let t3_db = home.join(".t3/userdata/statev2.sqlite");
+    fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
+    {
+        let c = Connection::open(&t3_db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                archived_at TEXT,
+                deleted_at TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT NOT NULL,
+                provider_thread_id TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO projection_threads(thread_id, archived_at) VALUES ('t3-arch-1', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads(thread_id, provider_thread_id)
+             VALUES ('t3-arch-1', 'cx-ephem-1')",
+            [],
+        )
+        .unwrap();
+    }
+    store
+        .append_next(msg_event(
+            "canon-ephem-1",
+            "ep-1",
+            "user",
+            "hello",
+            "2026-12-12T15:00:00Z",
+        ))
+        .unwrap();
+    store
+        .bind_harness_session(
+            "canon-ephem-1",
+            "codex",
+            "cx-ephem-1",
+            "/tmp/fake-rollout.jsonl",
+            "bidirectional",
+            now_ms,
+        )
+        .unwrap();
+    let gui_rep = run_cross_harness_gc_with_probe(
+        &mut store,
+        &home,
+        &policy,
+        now_ms + day_ms,
+        &AlwaysRunningGuiProbe,
+    )
+    .unwrap();
+    assert!(
+        gui_rep.t3_ephemeral_leaks_cleaned.is_empty(),
+        "P1-7: must skip ephemeral leak cleanup while GUI is running"
+    );
+    assert!(
+        store
+            .get_binding("canon-ephem-1", "codex")
+            .unwrap()
+            .is_some(),
+        "P1-7: harness_session_bindings MUST NOT be deleted while GUI is running"
+    );
+}
+
+#[test]
+fn p1_6_antigravity_three_way_group_id_alignment_and_group_migration() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let gemini_home = home.join(".gemini");
+    let ag_root = gemini_home.join("antigravity");
+    let repo = tmp.path().join("repo-p16");
+    fs::create_dir_all(ag_root.join("annotations")).unwrap();
+    fs::create_dir_all(gemini_home.join("config")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = 1_796_000_800_000i64;
+    let conv_id = deterministic_uuid_v4("ag-p16-conv");
+    let native_group_id = "01a11a37-a2b7-7c22-aab1-fbb7c78b23c2";
+
+    // Pre-seed authentic `config.json` with existing `"Destruction Era"` UUID
+    fs::write(
+        gemini_home.join("config/config.json"),
+        json!({
+            "conversationGroups": {
+                "groups": {
+                    native_group_id: {
+                        "name": "Destruction Era",
+                        "conversationIds": [],
+                        "sortOrder": 0
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Seed authentic `conversation_summaries.db`
+    {
+        let sdb = Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+        sdb.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                battle_id TEXT NOT NULL DEFAULT '',
+                winning_conversation_id TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT false,
+                killed NUMERIC NOT NULL DEFAULT false,
+                last_user_input_time DATETIME NOT NULL DEFAULT '',
+                last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+                app_data_dir TEXT NOT NULL DEFAULT '',
+                raw_summary BLOB,
+                group_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED,
+                chunk_last_step UNINDEXED, last_modified_time UNINDEXED, step_count UNINDEXED,
+                last_step_created_at UNINDEXED, archived UNINDEXED, user_step_byte_offsets UNINDEXED,
+                agent_step_byte_offsets UNINDEXED, title, workspace, project, user_body, agent_body
+            );",
+        )
+        .unwrap();
+    }
+
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let sid = "canon-p16";
+    store
+        .append_next(msg_event(
+            sid,
+            "p16-1",
+            "user",
+            "hi",
+            "2026-12-12T16:00:00Z",
+        ))
+        .unwrap();
+    store
+        .append_next(msg_event(
+            sid,
+            "p16-2",
+            "assistant",
+            "ok",
+            "2026-12-12T16:00:05Z",
+        ))
+        .unwrap();
+    // Canonical uses a DIFFERENT section_id `"canon-sec-different"` with matching name `"Destruction Era"`
+    store
+        .upsert_section_membership(
+            "canon-sec-different",
+            "Destruction Era",
+            "codex",
+            sid,
+            None,
+            now_ms,
+        )
+        .unwrap();
+    let brain_dir = ag_root.join("brain").join(&conv_id);
+    store
+        .project_to_antigravity(sid, &conv_id, &brain_dir, &repo_str, now_ms)
+        .unwrap();
+
+    // Verify 3-way group_id convergence onto `native_group_id`!
+    let db_gid: String = Connection::open(ag_root.join("conversation_summaries.db"))
+        .unwrap()
+        .query_row(
+            "SELECT group_id FROM conversation_summaries WHERE conversation_id = ?1",
+            [&conv_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        db_gid, native_group_id,
+        "P1-6: DB group_id must match config.json native UUID"
+    );
+    let ann_raw =
+        fs::read_to_string(ag_root.join("annotations").join(format!("{conv_id}.pbtxt"))).unwrap();
+    assert!(ann_raw.contains(&format!("conversation_group_id:\"{native_group_id}\"")));
+
+    // Now move the conversation to a NEW group `"Next Era"` -> MUST remove from `"Destruction Era"`
+    // in `config.json` AND strip stale `tags:"section:Destruction Era"` in `.pbtxt`!
+    let c_conn = Connection::open(tmp.path().join("canonical.sqlite")).unwrap();
+    c_conn
+        .execute("DELETE FROM section_memberships", [])
+        .unwrap();
+    store
+        .upsert_section_membership("sec-next-era", "Next Era", "codex", sid, None, now_ms + 50)
+        .unwrap();
+    store
+        .append_next(msg_event(
+            sid,
+            "p16-3",
+            "user",
+            "moved section",
+            "2026-12-12T16:01:00Z",
+        ))
+        .unwrap();
+    store
+        .project_to_antigravity(sid, &conv_id, &brain_dir, &repo_str, now_ms + 100)
+        .unwrap();
+
+    let groups_after = read_antigravity_conversation_groups(&gemini_home);
+    assert!(
+        !groups_after[native_group_id].1.contains(&conv_id),
+        "P1-6: moved conversation MUST be removed from old group in config.json"
+    );
+    assert!(
+        groups_after["sec-next-era"].1.contains(&conv_id),
+        "P1-6: moved conversation MUST appear in new group in config.json"
+    );
+    let ann_after =
+        fs::read_to_string(ag_root.join("annotations").join(format!("{conv_id}.pbtxt"))).unwrap();
+    assert!(
+        !ann_after.contains("section:Destruction Era"),
+        "P1-6: stale old section tag MUST be removed on group switch: {ann_after}"
+    );
+    assert!(ann_after.contains("section:Next Era"));
 }

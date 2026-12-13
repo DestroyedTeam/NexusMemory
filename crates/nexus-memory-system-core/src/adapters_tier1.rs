@@ -4478,28 +4478,41 @@ impl EventStore {
                     now_ms,
                     preserve_max_idx_opt,
                 )?;
+            // P1-6: resolve & upsert `config.json::conversationGroups.groups` FIRST so the exact
+            // matched/created native group UUID (`eff_group_id`) is written identically into
+            // `config.json`, `annotations/<cid>.pbtxt`, AND `conversation_summaries.db::group_id`!
+            let eff_group_id: Option<String> =
+                if let (Some(ref gh), Some((sec_id, sec_name))) = (&gemini_home_opt, first_sec) {
+                    if !sec_id.trim().is_empty()
+                        && !sec_name.trim().is_empty()
+                        && !crate::adapters::is_valid_uuid(sec_name.trim())
+                    {
+                        crate::antigravity_native::upsert_antigravity_conversation_group_member(
+                            gh,
+                            sec_id,
+                            sec_name,
+                            native_conv_id,
+                        )?
+                        .or_else(|| Some(sec_id.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    first_sec
+                        .filter(|(_, name)| {
+                            !name.trim().is_empty() && !crate::adapters::is_valid_uuid(name.trim())
+                        })
+                        .map(|(id, _)| id.clone())
+                };
             crate::antigravity_native::write_antigravity_annotation_with_meta(
                 ag_root,
                 native_conv_id,
                 &effective_title,
                 (!ag_proj_id.is_empty()).then_some(ag_proj_id.as_str()),
-                first_sec.map(|(id, _)| id.as_str()),
+                eff_group_id.as_deref(),
                 first_sec.map(|(_, name)| name.as_str()),
                 now_ms,
             )?;
-            if let (Some(ref gh), Some((sec_id, sec_name))) = (&gemini_home_opt, first_sec) {
-                if !sec_id.trim().is_empty()
-                    && !sec_name.trim().is_empty()
-                    && !crate::adapters::is_valid_uuid(sec_name.trim())
-                {
-                    crate::antigravity_native::upsert_antigravity_conversation_group_member(
-                        gh,
-                        sec_id,
-                        sec_name,
-                        native_conv_id,
-                    )?;
-                }
-            }
 
             if let Some(ref db_path) = ag_summaries_db {
                 let raw_summary = crate::antigravity_native::encode_raw_summary_blob(
@@ -4517,7 +4530,7 @@ impl EventStore {
                     .as_ref()
                     .and_then(|m| m.parent_session_id.as_deref())
                     .unwrap_or("");
-                let group_id_str = first_sec.map(|(id, _)| id.as_str()).unwrap_or("");
+                let group_id_str = eff_group_id.as_deref().unwrap_or("");
                 crate::antigravity_native::upsert_antigravity_summary_and_fts_with_preserve(
                     db_path,
                     native_conv_id,
@@ -6035,17 +6048,21 @@ impl EventStore {
             .and_then(|e| e.to_str())
             == Some("json")
         {
-            // `target_path` is `local_<sid>.json` index; `extra_home` may be `.claude`, `projects`, or `home_root`
+            // `target_path` is `local_<sid>.json` index; `extra_home` may be `.claude`, `projects`,
+            // `Claude`/`Claude-3p` app support dir, or `home_root` (`P1-9`: NEVER fall into `<home>/projects/`!)
             let cc_projects = extra_home
-                .map(|h| {
-                    if h.file_name().and_then(|n| n.to_str()) == Some("projects") {
-                        h.to_path_buf()
-                    } else if h.file_name().and_then(|n| n.to_str()) == Some(".claude") {
-                        h.join("projects")
-                    } else if h.join(".claude").is_dir() {
-                        h.join(".claude").join("projects")
+                .and_then(|h| {
+                    let fname = h.file_name().and_then(|n| n.to_str());
+                    if fname == Some("projects") {
+                        Some(h.to_path_buf())
+                    } else if fname == Some(".claude") {
+                        Some(h.join("projects"))
+                    } else if matches!(fname, Some("Claude") | Some("Claude-3p"))
+                        || h.join("claude-code-sessions").is_dir()
+                    {
+                        None
                     } else {
-                        h.join("projects")
+                        Some(h.join(".claude").join("projects"))
                     }
                 })
                 .or_else(|| infer_claude_projects_dir_from_3p_index(target_path))
@@ -6478,7 +6495,8 @@ pub fn upsert_opencode_v2_db_session(
         }
     }
 
-    // Keep OpenCode v2 `project_directory` table synchronized when present
+    // Keep OpenCode v2 `project_directory` table synchronized when present (`P2-5`: skip `global`,
+    // and match real host column values `type = NULL`, `strategy = NULL | 'git_worktree'`)
     let has_proj_dir: bool = tx
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_directory'",
@@ -6487,11 +6505,17 @@ pub fn upsert_opencode_v2_db_session(
         )
         .optional()?
         .unwrap_or(false);
-    if has_proj_dir && !dir_val.trim().is_empty() {
+    if has_proj_dir && project_id != "global" && !dir_val.trim().is_empty() {
+        let strategy_opt: Option<&str> =
+            if dir_val.contains("worktree") || dir_val.contains("/.t3/worktrees/") {
+                Some("git_worktree")
+            } else {
+                None
+            };
         tx.execute(
             "INSERT OR IGNORE INTO project_directory(project_id, directory, type, strategy, time_created)
-             VALUES (?1, ?2, 'primary', 'worktree', ?3)",
-            params![project_id, dir_val, now_ms],
+             VALUES (?1, ?2, NULL, ?3, ?4)",
+            params![project_id, dir_val, strategy_opt, now_ms],
         )?;
     }
 

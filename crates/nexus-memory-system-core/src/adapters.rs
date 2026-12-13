@@ -1439,16 +1439,22 @@ impl EventStore {
             })
             .and_then(|inc| {
                 let delta = self.list_session_since(session_id, inc.last_seq).ok()?;
-                let first_role = delta.iter().find_map(|e| {
+                let first_raw_role = delta.iter().find_map(|e| {
                     if e.event_type != "message.appended" {
                         return None;
                     }
-                    match e.payload.get("role").and_then(Value::as_str)? {
-                        "user" | "tool_result" => Some("user"),
-                        "assistant" | "thinking" | "tool_call" => Some("assistant"),
-                        _ => None,
-                    }
+                    e.payload.get("role").and_then(Value::as_str)
                 });
+                // P2-4: if delta begins with an orphan `tool_result` while `inc.last_role == "assistant"`,
+                // full render injects a synthetic `assistant` tool_use before it -> fall back to full render!
+                if first_raw_role == Some("tool_result") && inc.last_role == "assistant" {
+                    return None;
+                }
+                let first_role = match first_raw_role {
+                    Some("user" | "tool_result") => Some("user"),
+                    Some("assistant" | "thinking" | "tool_call") => Some("assistant"),
+                    _ => None,
+                };
                 match first_role {
                     Some(r) if r != inc.last_role.as_str() => Some((inc, delta)),
                     None => Some((inc, delta)),
@@ -4112,15 +4118,17 @@ fn upsert_codex_state_5_thread_with_section(
                     idemp_by_proj.entry(pid).or_insert(key);
                 }
             }
-            let mut matched_candidates: Vec<(bool, i64, String, String, String)> = Vec::new();
+            // P2-3: sort by (!has_idempotency_key, root_position, project_position) so primary roots
+            // (`r.position == 0`) always beat secondary roots attached to another project!
+            let mut matched_candidates: Vec<(bool, i64, i64, String, String, String)> = Vec::new();
             {
                 let sql = if has_proj {
-                    "SELECT r.project_id, r.path, COALESCE(p.name, ''), COALESCE(p.position, 999999)
+                    "SELECT r.project_id, r.path, COALESCE(p.name, ''), COALESCE(r.position, 0), COALESCE(p.position, 999999)
                      FROM project_roots r
                      LEFT JOIN projects p ON p.id = r.project_id
-                     ORDER BY COALESCE(p.position, 999999) ASC, r.position ASC"
+                     ORDER BY COALESCE(r.position, 0) ASC, COALESCE(p.position, 999999) ASC"
                 } else {
-                    "SELECT project_id, path, '', 0 FROM project_roots ORDER BY position ASC"
+                    "SELECT project_id, path, '', COALESCE(position, 0), 0 FROM project_roots ORDER BY position ASC"
                 };
                 let mut stmt = tx.prepare(sql)?;
                 let rows = stmt.query_map([], |r| {
@@ -4129,32 +4137,34 @@ fn upsert_codex_state_5_thread_with_section(
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })?;
-                for (pid, ppath, pname, pos) in rows.flatten() {
+                for (pid, ppath, pname, rpos, ppos) in rows.flatten() {
                     if ppath.trim().is_empty() {
                         continue;
                     }
                     if ppath == cwd || normalize_workspace_alias_path(&ppath) == canon_target {
                         let has_key = idemp_by_proj.contains_key(&pid);
-                        matched_candidates.push((!has_key, pos, pid, pname, ppath));
+                        matched_candidates.push((!has_key, rpos, ppos, pid, pname, ppath));
                     }
                 }
             }
-            matched_candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut found = matched_candidates.into_iter().next().map(|(_, _, pid, pname, ppath)| {
-                let legacy_id = idemp_by_proj.get(&pid).cloned().unwrap_or_else(|| {
-                    format!(
-                        "local-{}",
-                        &sha256_hex(format!("codex-local-proj:{canon_target}").as_bytes())[..32]
-                    )
-                });
+            matched_candidates
+                .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut found = if let Some((_, _, _, pid, pname, ppath)) =
+                matched_candidates.into_iter().next()
+            {
+                let legacy_id = idemp_by_proj
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| codex_legacy_project_id(&canon_target));
                 if has_idemp && !idemp_by_proj.contains_key(&pid) {
-                    let _ = tx.execute(
+                    tx.execute(
                         "INSERT OR IGNORE INTO project_idempotency_keys(key, project_id, created_at_ms)
                          VALUES (?1, ?2, ?3)",
                         params![&legacy_id, &pid, created_at_ms],
-                    );
+                    )?;
                 }
                 let eff_name = if pname.trim().is_empty() {
                     Path::new(&canon_target)
@@ -4166,8 +4176,10 @@ fn upsert_codex_state_5_thread_with_section(
                     pname
                 };
                 synced_project_meta = Some((pid.clone(), legacy_id, eff_name, ppath));
-                pid
-            });
+                Some(pid)
+            } else {
+                None
+            };
             if found.is_none()
                 && has_proj
                 && !canon_target.is_empty()
@@ -4176,10 +4188,7 @@ fn upsert_codex_state_5_thread_with_section(
             {
                 let pid =
                     deterministic_uuid_v7(&format!("codex-proj:{canon_target}"), created_at_ms);
-                let legacy_id = format!(
-                    "local-{}",
-                    &sha256_hex(format!("codex-local-proj:{canon_target}").as_bytes())[..32]
-                );
+                let legacy_id = codex_legacy_project_id(&canon_target);
                 let pname = Path::new(&canon_target)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -4236,16 +4245,26 @@ fn upsert_codex_state_5_thread_with_section(
             && !sec_name.trim().is_empty()
             && !is_valid_uuid(sec_name.trim())
         {
+            // P2-2: reuse existing native `thread_sections.id` by case-insensitive name match
+            // so canonical UUIDs never duplicate an existing native section or clobber `hostSectionIds.local`!
+            let eff_sec_id: String = tx
+                .query_row(
+                    "SELECT id FROM thread_sections WHERE lower(name) = lower(?1) LIMIT 1",
+                    [sec_name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| sec_id.to_string());
             tx.execute(
                 "INSERT INTO thread_sections(id, name) VALUES (?1, ?2)
                      ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-                params![sec_id, sec_name],
+                params![&eff_sec_id, sec_name],
             )?;
             let next_sec_pos: Option<i64> = if cols.contains("section_position") {
                 let cur: i64 = tx
                         .query_row(
                             "SELECT COALESCE(MAX(section_position), 0) FROM threads WHERE thread_section_id = ?1",
-                            [sec_id],
+                            [&eff_sec_id],
                             |r| r.get(0),
                         )
                         .unwrap_or(0);
@@ -4253,7 +4272,7 @@ fn upsert_codex_state_5_thread_with_section(
             } else {
                 None
             };
-            (Some(sec_id.to_string()), next_sec_pos)
+            (Some(eff_sec_id), next_sec_pos)
         } else {
             (None, None)
         }
@@ -4668,7 +4687,7 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                 }
             }
 
-            // `thread-project-assignments`
+            // `thread-project-assignments` + P2-1 (`projectless-thread-ids` removal & `thread-project-membership-host-ids`)
             if !thread_id.trim().is_empty() {
                 let mut tpa = read_json(&tx, "global", "thread-project-assignments")
                     .filter(Value::is_object)
@@ -4693,6 +4712,30 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                 if tpa_changed {
                     write_json(&tx, "global", "thread-project-assignments", &tpa)?;
                     changed = true;
+                }
+
+                // Remove `thread_id` from `global::projectless-thread-ids` if present
+                if let Some(mut plist) = read_json(&tx, "global", "projectless-thread-ids") {
+                    if let Some(arr) = plist.as_array_mut() {
+                        let before = arr.len();
+                        arr.retain(|v| v.as_str() != Some(thread_id));
+                        if arr.len() != before {
+                            write_json(&tx, "global", "projectless-thread-ids", &plist)?;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Ensure `global::thread-project-membership-host-ids[thread_id] = "local"`
+                let mut tmh = read_json(&tx, "global", "thread-project-membership-host-ids")
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = tmh.as_object_mut() {
+                    if obj.get(thread_id).and_then(Value::as_str) != Some("local") {
+                        obj.insert(thread_id.to_string(), Value::String("local".into()));
+                        write_json(&tx, "global", "thread-project-membership-host-ids", &tmh)?;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -4726,8 +4769,14 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                     continue;
                 };
                 let acct_count = accounts.len();
+                let any_acct_has_sections = accounts.values().any(|v| {
+                    v.get("sections")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                });
                 let mut scope_changed = false;
-                for (_acct_id, acct_val) in accounts.iter_mut() {
+                for (acct_idx, (_acct_id, acct_val)) in accounts.iter_mut().enumerate() {
                     let Some(acct_obj) = acct_val.as_object_mut() else {
                         continue;
                     };
@@ -4751,7 +4800,13 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                         .and_then(Value::as_array)
                         .map(|a| !a.is_empty())
                         .unwrap_or(false);
-                    if !has_existing_sec && !has_any_sections && acct_count > 1 {
+                    // P2-3: if another account already owns sections, skip empty accounts; if ALL
+                    // accounts are empty, target only the first account instead of skipping all!
+                    if acct_count > 1
+                        && !has_existing_sec
+                        && !has_any_sections
+                        && (any_acct_has_sections || acct_idx > 0)
+                    {
                         continue;
                     }
                     let sections_arr = acct_obj
@@ -4782,7 +4837,12 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                                 let hmap =
                                     sobj.entry("hostSectionIds").or_insert_with(|| json!({}));
                                 if let Some(hm) = hmap.as_object_mut() {
-                                    if hm.get("local").and_then(Value::as_str) != Some(sec_id) {
+                                    // Preserve an existing authentic native `hostSectionIds.local` when matched by name!
+                                    let existing_local = hm
+                                        .get("local")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty());
+                                    if existing_local.is_none() {
                                         hm.insert(
                                             "local".into(),
                                             Value::String(sec_id.to_string()),
@@ -4808,21 +4868,38 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                         sec_vec.push(json!({
                             "id": ui_id,
                             "name": sec_name,
+                            "appearance": Value::Null,
                             "hostSectionIds": { "local": sec_id },
                             "itemKeys": [item_key]
                         }));
                         target_ui_id = Some(ui_id);
                         scope_changed = true;
                     }
+                    // P0-1: Real ChatGPT/Codex `sectionOrder` MUST use `"custom:{ui_id}"` prefix!
                     if let Some(ui_id) = target_ui_id {
+                        let order_key = format!("custom:{ui_id}");
                         let order = acct_obj
                             .entry("sectionOrder")
                             .or_insert_with(|| Value::Array(Vec::new()));
                         if let Some(ord_arr) = order.as_array_mut() {
-                            if !ord_arr.iter().any(|x| x.as_str() == Some(&ui_id)) {
-                                ord_arr.push(Value::String(ui_id));
+                            let before = ord_arr.len();
+                            // Clean up any legacy bare `ui_id` lacking the `"custom:"` prefix
+                            ord_arr.retain(|x| x.as_str() != Some(&ui_id));
+                            if ord_arr.len() != before {
                                 scope_changed = true;
                             }
+                            if !ord_arr.iter().any(|x| x.as_str() == Some(&order_key)) {
+                                ord_arr.push(Value::String(order_key));
+                                scope_changed = true;
+                            }
+                        }
+                    }
+                    // P1-3: Keep `threadHostIds[thread_id] = "local"` synchronized for every section thread!
+                    let thids = acct_obj.entry("threadHostIds").or_insert_with(|| json!({}));
+                    if let Some(th_obj) = thids.as_object_mut() {
+                        if th_obj.get(thread_id).and_then(Value::as_str) != Some("local") {
+                            th_obj.insert(thread_id.to_string(), Value::String("local".into()));
+                            scope_changed = true;
                         }
                     }
                 }
@@ -4899,10 +4976,19 @@ pub(crate) fn upsert_codex_state_5_section_membership(
         }
         Err(e) => return Err(StoreError::Sql(e)),
     };
+    // P2-2: reuse existing native `thread_sections.id` by case-insensitive name match
+    let eff_sec_id: String = tx
+        .query_row(
+            "SELECT id FROM thread_sections WHERE lower(name) = lower(?1) LIMIT 1",
+            [sec_name],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| sec_id.to_string());
     tx.execute(
         "INSERT INTO thread_sections(id, name) VALUES (?1, ?2)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-        params![sec_id, sec_name],
+        params![&eff_sec_id, sec_name],
     )?;
     let thread_exists: bool = tx
         .query_row("SELECT 1 FROM threads WHERE id = ?1", [thread_id], |_| {
@@ -4917,7 +5003,7 @@ pub(crate) fn upsert_codex_state_5_section_membership(
     let next_pos: i64 = if cols.contains("section_position") {
         tx.query_row(
             "SELECT COALESCE(MAX(section_position), 0) + 1000000 FROM threads WHERE thread_section_id = ?1",
-            [sec_id],
+            [&eff_sec_id],
             |r| r.get(0),
         )
         .unwrap_or(1_000_000)
@@ -4931,13 +5017,13 @@ pub(crate) fn upsert_codex_state_5_section_membership(
                  section_position = COALESCE(section_position, ?2),
                  section_entered_at_ms = COALESCE(section_entered_at_ms, ?3)
              WHERE id = ?4 AND (COALESCE(thread_section_id, '') = '' OR thread_section_id = ?1)",
-            params![sec_id, next_pos, now_ms, thread_id],
+            params![&eff_sec_id, next_pos, now_ms, thread_id],
         )?;
     } else {
         tx.execute(
             "UPDATE threads SET thread_section_id = ?1
              WHERE id = ?2 AND COALESCE(thread_section_id, '') = ''",
-            params![sec_id, thread_id],
+            params![&eff_sec_id, thread_id],
         )?;
     }
     tx.commit()?;
@@ -4946,9 +5032,20 @@ pub(crate) fn upsert_codex_state_5_section_membership(
         codex_home,
         thread_id,
         None,
-        Some((sec_id, sec_name)),
+        Some((&eff_sec_id, sec_name)),
     )?;
     Ok(true)
+}
+
+/// Single shared Codex legacy project ID generator (`P0-2`) used identically across
+/// `state_5.sqlite::project_idempotency_keys.key` and `.codex-global-state.sqlite`
+/// (`local-projects`, `app-server-project-id-by-legacy-project-id-by-host`, `project-order`,
+/// `unified-sidebar-project-order-v1`, `thread-project-assignments`).
+pub fn codex_legacy_project_id(canon_root: &str) -> String {
+    format!(
+        "local-{}",
+        &sha256_hex(format!("codex-local-proj:{canon_root}").as_bytes())[..32]
+    )
 }
 
 #[derive(Debug, Clone)]

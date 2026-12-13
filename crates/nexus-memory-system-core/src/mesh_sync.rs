@@ -3461,10 +3461,17 @@ impl EventStore {
             })
             .unwrap_or_default();
         if !sec_links.is_empty() {
+            use crate::runtime_guards::{GuiProcessProbe, OsGuiProcessProbe};
+            let gui_probe = OsGuiProcessProbe;
             let ag_root = gemini_home.join("antigravity");
             let ag_sum_db = ag_root.join("conversation_summaries.db");
             let cx_home = home_root.join(".codex");
             let cx_state5 = cx_home.join("state_5.sqlite");
+            let ag_gui_busy = ag_sum_db.is_file()
+                && gui_probe.is_gui_running_for_target("antigravity", &ag_sum_db);
+            let cx_gui_busy =
+                cx_state5.is_file() && gui_probe.is_gui_running_for_target("codex", &cx_state5);
+
             for (canon_sid, sec_id, sec_name) in sec_links {
                 if sec_name.trim().is_empty() || crate::adapters::is_valid_uuid(sec_name.trim()) {
                     continue;
@@ -3475,70 +3482,90 @@ impl EventStore {
                     .flatten()
                     .map(|b| b.native_session_id)
                     .unwrap_or_else(|| canon_sid.clone());
-                if ag_sum_db.is_file() {
+                if ag_sum_db.is_file() && !ag_gui_busy {
                     if let Ok(rw) = Connection::open_with_flags(
                         &ag_sum_db,
                         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     ) {
                         let _ = rw.busy_timeout(std::time::Duration::from_millis(300));
-                        let updated = rw
-                            .execute(
-                                "UPDATE conversation_summaries SET group_id = ?1
-                                 WHERE conversation_id = ?2 AND COALESCE(group_id, '') = ''",
-                                params![&sec_id, &ag_native_id],
+                        let row_exists = rw
+                            .query_row(
+                                "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
+                                [&ag_native_id],
+                                |_| Ok(true),
                             )
-                            .unwrap_or(0);
-                        let row_exists = updated > 0
-                            || rw
-                                .query_row(
-                                    "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
-                                    [&ag_native_id],
-                                    |_| Ok(true),
-                                )
-                                .optional()
-                                .ok()
-                                .flatten()
-                                .unwrap_or(false);
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
                         if row_exists {
-                            let _ = crate::antigravity_native::upsert_antigravity_conversation_group_member(
+                            // P1-6: resolve/upsert `config.json` FIRST so the exact native group UUID
+                            // (`eff_gid`) is written across config.json, conversation_summaries.db, and pbtxt!
+                            match crate::antigravity_native::upsert_antigravity_conversation_group_member(
                                 &gemini_home,
                                 &sec_id,
                                 &sec_name,
                                 &ag_native_id,
-                            );
-                            let ann_path = ag_root
-                                .join("annotations")
-                                .join(format!("{ag_native_id}.pbtxt"));
-                            let has_tag = ann_path.is_file()
-                                && crate::antigravity_native::parse_antigravity_annotation_pbtxt(
-                                    &ann_path,
-                                )
-                                .map(|a| a.tags.iter().any(|t| t == &format!("section:{sec_name}")))
-                                .unwrap_or(false);
-                            if !has_tag {
-                                let title = self
-                                    .session_title(&canon_sid)
-                                    .ok()
-                                    .flatten()
-                                    .or_else(|| {
-                                        rw.query_row(
-                                            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
-                                            [&ag_native_id],
-                                            |r| r.get::<_, String>(0),
+                            ) {
+                                Ok(resolved_opt) => {
+                                    let eff_gid = resolved_opt.unwrap_or_else(|| sec_id.clone());
+                                    if let Err(err) = rw.execute(
+                                        "UPDATE conversation_summaries SET group_id = ?1
+                                         WHERE conversation_id = ?2 AND COALESCE(group_id, '') != ?1",
+                                        params![&eff_gid, &ag_native_id],
+                                    ) {
+                                        eprintln!(
+                                            "[nms] warning: failed updating Antigravity conversation_summaries.group_id for {ag_native_id}: {err}"
+                                        );
+                                    }
+                                    let ann_path = ag_root
+                                        .join("annotations")
+                                        .join(format!("{ag_native_id}.pbtxt"));
+                                    let needs_ann_update = !ann_path.is_file()
+                                        || crate::antigravity_native::parse_antigravity_annotation_pbtxt(
+                                            &ann_path,
                                         )
-                                        .ok()
-                                    })
-                                    .unwrap_or_else(|| ag_native_id.clone());
-                                let _ =
-                                    crate::antigravity_native::write_antigravity_annotation_with_meta(
-                                        &ag_root,
-                                        &ag_native_id,
-                                        &title,
-                                        None,
-                                        Some(&sec_id),
-                                        Some(&sec_name),
-                                        now_ms,
+                                        .map(|a| {
+                                            a.conversation_group_id.as_deref() != Some(eff_gid.as_str())
+                                                || !a.tags.iter().any(|t| t == &format!("section:{sec_name}"))
+                                        })
+                                        .unwrap_or(true);
+                                    if needs_ann_update {
+                                        let title = self
+                                            .session_title(&canon_sid)
+                                            .ok()
+                                            .flatten()
+                                            .or_else(|| {
+                                                rw.query_row(
+                                                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                                                    [&ag_native_id],
+                                                    |r| r.get::<_, String>(0),
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or_else(|| ag_native_id.clone());
+                                        if let Err(err) =
+                                            crate::antigravity_native::write_antigravity_annotation_with_meta(
+                                                &ag_root,
+                                                &ag_native_id,
+                                                &title,
+                                                None,
+                                                Some(&eff_gid),
+                                                Some(&sec_name),
+                                                now_ms,
+                                            )
+                                        {
+                                            eprintln!(
+                                                "[nms] warning: failed updating Antigravity annotation for {ag_native_id}: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[nms] warning: failed updating Antigravity config.json group for {ag_native_id}: {err}"
                                     );
+                                }
                             }
                         }
                     }
@@ -3549,15 +3576,19 @@ impl EventStore {
                     .flatten()
                     .map(|b| b.native_session_id)
                     .unwrap_or_else(|| canon_sid.clone());
-                if cx_state5.is_file() {
-                    let _ = crate::adapters::upsert_codex_state_5_section_membership(
+                if cx_state5.is_file() && !cx_gui_busy {
+                    if let Err(err) = crate::adapters::upsert_codex_state_5_section_membership(
                         &cx_state5,
                         &cx_home,
                         &cx_native_id,
                         &sec_id,
                         &sec_name,
                         now_ms,
-                    );
+                    ) {
+                        eprintln!(
+                            "[nms] warning: failed syncing Codex section membership for {cx_native_id}: {err}"
+                        );
+                    }
                 }
             }
         }
@@ -3878,6 +3909,15 @@ impl EventStore {
                                             },
                                         )?;
                                     }
+                                    // P1-5a: derive monotonic fencing_token from replayed `other_events`
+                                    // instead of hardcoding `"1"` (prevents FencedOut loops whenever
+                                    // `other_events` already advanced fencing_token > 1)!
+                                    let max_replayed_tok: u64 = other_events
+                                        .iter()
+                                        .filter_map(|e| e.fencing_token.parse::<u64>().ok())
+                                        .max()
+                                        .unwrap_or(1);
+                                    let repair_fencing_tok = max_replayed_tok.to_string();
                                     // Pair any remaining unmatched tool_call in other_events
                                     for missing_cid in replayed_tc.difference(&replayed_tr) {
                                         let mut rp = std::collections::BTreeMap::new();
@@ -3907,7 +3947,7 @@ impl EventStore {
                                                 event_id: format!("repair-tr-{sid}-{missing_cid}"),
                                                 session_id: sid.clone(),
                                                 actor_id: "ingest:codex".into(),
-                                                fencing_token: "1".into(),
+                                                fencing_token: repair_fencing_tok.clone(),
                                                 event_type: "message.appended".into(),
                                                 recorded_at: crate::time_util::epoch_ms_to_rfc3339(
                                                     now_ms,
@@ -3950,36 +3990,91 @@ impl EventStore {
                                     false
                                 }
                             };
-                            if cleared
-                                && self
-                                    .ingest_antigravity_conv_db(
-                                        &sid,
-                                        &src_b.harness_id,
-                                        &src_b.native_session_id,
-                                        &src_path,
-                                        None,
-                                        now_ms,
-                                        probe,
-                                    )
-                                    .is_ok()
-                            {
-                                if let Some(pm) = prev_meta {
-                                    if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
-                                        let _ = self.assign_session_project(
-                                            &sid,
-                                            &pid,
-                                            pm.workspace_cwd.as_deref(),
-                                            now_ms,
-                                        );
+                            if cleared {
+                                match self.ingest_antigravity_conv_db(
+                                    &sid,
+                                    &src_b.harness_id,
+                                    &src_b.native_session_id,
+                                    &src_path,
+                                    None,
+                                    now_ms,
+                                    probe,
+                                ) {
+                                    Ok(_) => {
+                                        if let Some(pm) = prev_meta {
+                                            if let Some(pid) =
+                                                pm.project_id.filter(|s| !s.is_empty())
+                                            {
+                                                let _ = self.assign_session_project(
+                                                    &sid,
+                                                    &pid,
+                                                    pm.workspace_cwd.as_deref(),
+                                                    now_ms,
+                                                );
+                                            }
+                                            if !pm.title.trim().is_empty() {
+                                                let _ = self.conn.execute(
+                                                    "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
+                                                    params![&pm.title, &sid],
+                                                );
+                                            }
+                                        }
+                                        rebuilt_source_harness = Some(src_b.harness_id);
                                     }
-                                    if !pm.title.trim().is_empty() {
-                                        let _ = self.conn.execute(
-                                            "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
-                                            params![&pm.title, &sid],
-                                        );
+                                    Err(_) => {
+                                        // P1-5b: NEVER leave canonical session emptied when ingest fails!
+                                        // Atomically restore the pre-rebuild `events` snapshot and mark
+                                        // `had_rebuild_failure = true` so `EPOCH_KEY` is NOT marked done.
+                                        had_rebuild_failure = true;
+                                        if let Ok(restore_tx) = self.conn.transaction_with_behavior(
+                                            rusqlite::TransactionBehavior::Immediate,
+                                        ) {
+                                            let _ = restore_tx.execute(
+                                                "DELETE FROM session_events WHERE session_id = ?1",
+                                                [&sid],
+                                            );
+                                            let _ = restore_tx.execute(
+                                                "DELETE FROM session_events_fts WHERE session_id = ?1",
+                                                [&sid],
+                                            );
+                                            let mut restored_ok = true;
+                                            for orig_ev in &events {
+                                                if Self::append_in_tx(
+                                                    &restore_tx,
+                                                    crate::EventDraft {
+                                                        event_id: orig_ev.event_id.clone(),
+                                                        session_id: sid.clone(),
+                                                        actor_id: orig_ev.actor_id.clone(),
+                                                        fencing_token: orig_ev
+                                                            .fencing_token
+                                                            .clone(),
+                                                        event_type: orig_ev.event_type.clone(),
+                                                        recorded_at: orig_ev.recorded_at.clone(),
+                                                        payload: orig_ev.payload.clone(),
+                                                    },
+                                                )
+                                                .is_err()
+                                                {
+                                                    restored_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if restored_ok {
+                                                let _ = restore_tx.execute(
+                                                    "UPDATE harness_session_bindings
+                                                     SET ingest_byte_offset = ?1
+                                                     WHERE session_id = ?2 AND harness_id = ?3",
+                                                    params![
+                                                        src_b.ingest_byte_offset as i64,
+                                                        &sid,
+                                                        &src_b.harness_id
+                                                    ],
+                                                );
+                                                let _ = restore_tx.commit();
+                                            }
+                                        }
                                     }
                                 }
-                                rebuilt_source_harness = Some(src_b.harness_id);
                             }
                         }
                     }

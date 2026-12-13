@@ -530,9 +530,29 @@ fn inventory_claude_code_sessions(home_root: &Path) -> Vec<NativeSessionEntry> {
 fn inventory_claude_desktop_sessions(
     home_root: &Path,
     known_claude_code_ids: &HashSet<String>,
+    canonical_bound_claude_ids: &HashSet<String>,
 ) -> (Vec<NativeSessionEntry>, Vec<(String, PathBuf, u64)>) {
     let mut entries = Vec::new();
     let mut orphans = Vec::new();
+    // Also collect any extra Claude Code session IDs under `CLAUDE_CONFIG_DIR/projects` when set
+    let mut all_known_cc_ids: HashSet<String> = known_claude_code_ids.clone();
+    if let Ok(cfg_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let proj_dir = PathBuf::from(cfg_dir).join("projects");
+        if let Ok(projects) = fs::read_dir(&proj_dir) {
+            for proj in projects.flatten() {
+                if let Ok(files) = fs::read_dir(proj.path()) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("jsonl") && p.is_file() {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                all_known_cc_ids.insert(stem.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let roots = [
         home_root
             .join("Library")
@@ -625,18 +645,32 @@ fn inventory_claude_desktop_sessions(
                         .and_then(Value::as_i64)
                         .filter(|&v| v > 0)
                         .unwrap_or_else(|| file_mtime_ms(&p));
-                    let session_mode = doc
+                    // P0-5: NEVER default a missing `sessionMode` to `"code"` (761/919 real host
+                    // Claude-3p sidecars omit `sessionMode`!). Only classify as an orphan when:
+                    // 1) `sessionMode`/`mode` is EXPLICITLY `"code"`,
+                    // 2) no local `<dir>/audit.jsonl` exists,
+                    // 3) `completedTurns == 0` (never delete high-turn/valuable sidecars whose
+                    //    transcript may reside in another `CLAUDE_CONFIG_DIR` or external archive),
+                    // 4) `cliSessionId` is absent from ALL discovered Claude projects AND canonical bindings.
+                    let explicit_session_mode = doc
                         .get("sessionMode")
                         .or_else(|| doc.get("mode"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("code");
+                        .and_then(Value::as_str);
                     let has_local_audit = p.with_extension("").join("audit.jsonl").is_file();
-                    let is_code_mode =
-                        session_mode.eq_ignore_ascii_case("code") && !has_local_audit;
-                    if is_code_mode
+                    let completed_turns = doc
+                        .get("completedTurns")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let is_explicit_empty_code = explicit_session_mode
+                        .map(|m| m.eq_ignore_ascii_case("code"))
+                        .unwrap_or(false)
+                        && !has_local_audit
+                        && completed_turns == 0;
+                    if is_explicit_empty_code
                         && !cli_sid.is_empty()
-                        && !known_claude_code_ids.is_empty()
-                        && !known_claude_code_ids.contains(&cli_sid)
+                        && !all_known_cc_ids.is_empty()
+                        && !all_known_cc_ids.contains(&cli_sid)
+                        && !canonical_bound_claude_ids.contains(&cli_sid)
                     {
                         orphans.push((sid, p, bytes));
                     } else {
@@ -1281,7 +1315,19 @@ pub fn run_cross_harness_gc_with_probe(
     let (ag_entries, ag_orphans) = inventory_antigravity_sessions(home_root);
     let cc_entries = inventory_claude_code_sessions(home_root);
     let cc_ids: HashSet<String> = cc_entries.iter().map(|e| e.session_id.clone()).collect();
-    let (cd_entries, cd_orphans) = inventory_claude_desktop_sessions(home_root, &cc_ids);
+    let mut canonical_bound_claude_ids: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT native_session_id FROM harness_session_bindings
+         WHERE harness_id IN ('claude-code', 'claude-desktop', 'claude-desktop-3p-code')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for nid in rows.flatten() {
+                canonical_bound_claude_ids.insert(nid);
+            }
+        }
+    }
+    let (cd_entries, cd_orphans) =
+        inventory_claude_desktop_sessions(home_root, &cc_ids, &canonical_bound_claude_ids);
     let gemini_entries = inventory_gemini_cli_sessions(home_root);
 
     // 2. Build read-only T3 lineage + protected active session set (NEVER pruned!)
@@ -1351,11 +1397,37 @@ pub fn run_cross_harness_gc_with_probe(
             }
         }
     }
-    // Protect Antigravity pinned / starred / grouped conversations (`annotations/*.pbtxt`)
-    let ag_ann_dir = home_root
-        .join(".gemini")
+    // Protect Antigravity pinned / starred / grouped conversations (`annotations/*.pbtxt`,
+    // `~/.gemini/config/config.json::conversationGroups.groups`, and `conversation_summaries.db::group_id`) (`P1-7`)
+    let gemini_home = home_root.join(".gemini");
+    for (_gid, (_gname, members)) in
+        crate::antigravity_native::read_antigravity_conversation_groups(&gemini_home)
+    {
+        for cid in members {
+            protected_ids.insert(cid);
+        }
+    }
+    let ag_sum_db = gemini_home
         .join("antigravity")
-        .join("annotations");
+        .join("conversation_summaries.db");
+    if ag_sum_db.is_file() {
+        if let Ok(ro) = Connection::open_with_flags(
+            &ag_sum_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+            if let Ok(mut stmt) = ro.prepare(
+                "SELECT conversation_id FROM conversation_summaries WHERE COALESCE(group_id, '') != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for cid in rows.flatten() {
+                        protected_ids.insert(cid);
+                    }
+                }
+            }
+        }
+    }
+    let ag_ann_dir = gemini_home.join("antigravity").join("annotations");
     if ag_ann_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&ag_ann_dir) {
             for ent in entries.flatten() {
@@ -1388,6 +1460,27 @@ pub fn run_cross_harness_gc_with_probe(
         }
     }
 
+    // P1-7: Map ALL protected native session IDs back to their canonical `session_id` so
+    // `clean_t3_ephemeral_leaks` NEVER detaches or purges a canonical session whose native binding is protected!
+    if let Ok(mut stmt) = store
+        .conn
+        .prepare("SELECT session_id, native_session_id FROM harness_session_bindings")
+    {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            let mut extra_canon = Vec::new();
+            for (csid, nid) in rows.flatten() {
+                if protected_ids.contains(&nid) {
+                    extra_canon.push(csid);
+                }
+            }
+            for csid in extra_canon {
+                protected_ids.insert(csid);
+            }
+        }
+    }
+
     // 3. Step A — Clean leaked T3 settled / archived / deleted / subagent / scheduled-ephemeral sessions
     if policy.clean_t3_ephemeral_leaks {
         let all_bindings = store.list_bindings()?;
@@ -1404,6 +1497,32 @@ pub fn run_cross_harness_gc_with_probe(
             let Some(bindings) = by_session.get(&canon_sid) else {
                 continue;
             };
+            // P1-7: skip entire session if ANY bound native session is pinned/sectioned/protected
+            // OR if ANY target desktop GUI is currently running (never detach/mark `settled_excluded`
+            // just because a GUI app is open!).
+            if bindings
+                .iter()
+                .any(|b| protected_ids.contains(&b.native_session_id))
+            {
+                continue;
+            }
+            let any_gui_active = bindings.iter().any(|b| {
+                if matches!(
+                    b.harness_id.as_str(),
+                    "antigravity-acp" | "t3code" | "t3-code"
+                ) {
+                    return false;
+                }
+                let raw_loc = b
+                    .native_locator
+                    .split('#')
+                    .next()
+                    .unwrap_or(&b.native_locator);
+                gui_probe.is_gui_running_for_target(&b.harness_id, Path::new(raw_loc))
+            });
+            if any_gui_active {
+                continue;
+            }
             let Some(reason) =
                 find_excluded_t3_reason_for_canonical(&canon_sid, bindings, &lineage)
             else {
@@ -1421,11 +1540,6 @@ pub fn run_cross_harness_gc_with_probe(
                 ) {
                     continue;
                 }
-                // P0-3 safety: NEVER delete a native session while its GUI app is running,
-                // OR when it is protected (pinned/sectioned/active), OR solely because
-                // `preserve:*` is absent on a native-origin (`projected_sequence == 0`) binding!
-                let gui_active = gui_probe.is_gui_running(&b.harness_id);
-                let is_protected = protected_ids.contains(&b.native_session_id);
                 let is_nexus_projected_mirror =
                     b.projected_sequence > 0 && b.sync_mode != "read_only_source";
                 let had_native = has_preexisting_native_history(
@@ -1434,7 +1548,7 @@ pub fn run_cross_harness_gc_with_probe(
                     &b.native_session_id,
                     &b.native_locator,
                 );
-                if gui_active || is_protected || had_native || !is_nexus_projected_mirror {
+                if had_native || !is_nexus_projected_mirror {
                     any_preexisting = true;
                 } else if let Ok(out) = apply_native_session_lifecycle(
                     store,

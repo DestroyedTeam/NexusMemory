@@ -23,7 +23,9 @@ use nexus_memory_system_core::onboarding::{
     execute_lossless_detach, execute_zero_downtime_onboard, list_pristine_snapshots, DetachOptions,
     OnboardOptions,
 };
-use nexus_memory_system_core::registry_repair::{repair_registries, RegistryRepairOptions};
+use nexus_memory_system_core::registry_repair::{
+    repair_registries_from_db_path, RegistryRepairOptions,
+};
 use nexus_memory_system_core::runtime_guards::OsGuiProcessProbe;
 use nexus_memory_system_core::scheduler::ScheduleDefinition;
 use nexus_memory_system_core::service_dashboard::{
@@ -1720,12 +1722,7 @@ fn main() -> ExitCode {
             }
         }
         let db_path = db_path_override.unwrap_or_else(default_db_path);
-        let store_opt = if db_path.is_file() {
-            EventStore::open(&db_path).ok()
-        } else {
-            None
-        };
-        match repair_registries(&home_root, store_opt.as_ref(), &opts, now_epoch_ms()) {
+        match repair_registries_from_db_path(&home_root, Some(&db_path), &opts, now_epoch_ms()) {
             Ok(report) => {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 return ExitCode::SUCCESS;

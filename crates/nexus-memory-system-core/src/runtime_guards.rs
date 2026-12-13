@@ -108,38 +108,124 @@ pub fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Resolve the host user's live home directory across Unix (`HOME`) and Windows (`USERPROFILE`).
+fn resolve_live_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Hardened path normalizer for security fences (`V1` / `V7`):
+/// 1. Converts relative paths to absolute via `std::env::current_dir()`.
+/// 2. Lexically eliminates `.` and `..` components without requiring the full path to exist.
+/// 3. Walks upward to the nearest existing ancestor, calls `fs::canonicalize` to resolve all
+///    symlinks (including `/tmp` -> `/private/tmp` or `/tmp/link` -> `$HOME`), and re-appends the
+///    non-existent tail cleanly.
+pub(crate) fn canonicalize_for_security_fence(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Lexical collapse of `.` and `..`
+    let mut collapsed = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !collapsed.pop() {
+                    collapsed.push(comp.as_os_str());
+                }
+            }
+            other => collapsed.push(other.as_os_str()),
+        }
+    }
+
+    // Walk up to nearest existing ancestor and canonicalize symlinks
+    let mut cur = collapsed.clone();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(fname) = cur.file_name() else {
+            return collapsed;
+        };
+        tail.push(fname.to_os_string());
+        if !cur.pop() {
+            return collapsed;
+        }
+    }
+    let mut resolved = fs::canonicalize(&cur).unwrap_or(cur);
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// Component-wise path prefix check that folds case on case-insensitive filesystems
+/// (macOS APFS/HFS+ and Windows NTFS) so `/.T3/UserData/` can NEVER bypass `/.t3/userdata/`.
+fn path_has_prefix_fence(target_norm: &Path, root_norm: &Path) -> bool {
+    let t_comps: Vec<String> = target_norm
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                s.to_lowercase()
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                s.into_owned()
+            }
+        })
+        .collect();
+    let r_comps: Vec<String> = root_norm
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                s.to_lowercase()
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                s.into_owned()
+            }
+        })
+        .collect();
+    if r_comps.is_empty() || t_comps.len() < r_comps.len() {
+        return false;
+    }
+    t_comps[..r_comps.len()] == r_comps[..]
+}
+
 /// Hard red-line write fence (`V1`): unconditionally refuse ANY write targeting the host user's
 /// live `~/.t3/userdata/` directory (especially `statev2.sqlite` and embedded `antigravity-acp`
 /// conversation DBs). Isolated temporary test sandboxes (outside the real `$HOME/.t3/userdata`)
 /// remain allowed for E2E regression tests.
+/// Fail-closed when `HOME`/`USERPROFILE` is unset and target touches any `.t3/userdata` segment.
 pub fn reject_live_t3_userdata_write(target: &Path) -> Result<(), StoreError> {
-    let home_opt = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    let Some(home) = home_opt else {
+    let target_norm = canonicalize_for_security_fence(target);
+    let Some(home) = resolve_live_user_home() else {
+        // Fail-closed when HOME/USERPROFILE is unset: reject any `.t3/userdata` target.
+        let lowered = target_norm
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        if lowered.contains("/.t3/userdata/") || lowered.ends_with("/.t3/userdata") {
+            return Err(StoreError::Conflict(format!(
+                "V1 hard fence: HOME unset; refusing write to T3 Code userdata path '{}'",
+                target.display()
+            )));
+        }
         return Ok(());
     };
-    let live_t3_userdata = home.join(".t3").join("userdata");
-    let live_canon = fs::canonicalize(&live_t3_userdata).unwrap_or(live_t3_userdata.clone());
-
-    let target_canon = if target.exists() {
-        fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
-    } else if let Some(parent) = target.parent() {
-        if parent.exists() {
-            let p_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            if let Some(fname) = target.file_name() {
-                p_canon.join(fname)
-            } else {
-                p_canon
-            }
-        } else {
-            target.to_path_buf()
-        }
-    } else {
-        target.to_path_buf()
-    };
-
-    if target_canon.starts_with(&live_canon) || target.starts_with(&live_t3_userdata) {
+    let live_t3_userdata = canonicalize_for_security_fence(&home.join(".t3").join("userdata"));
+    if path_has_prefix_fence(&target_norm, &live_t3_userdata) {
         return Err(StoreError::Conflict(format!(
             "V1 hard fence: refusing write to live T3 Code userdata path '{}'",
             target.display()
@@ -151,29 +237,26 @@ pub fn reject_live_t3_userdata_write(target: &Path) -> Result<(), StoreError> {
 /// Gate resource writes (skills/rules/MCP) into live `~/.t3/userdata/providers/antigravity/*/config`
 /// behind explicit opt-in (`NMS_ALLOW_T3_AG_RESOURCE_SYNC=1`) so host `~/.t3/userdata/` stays
 /// strictly read-only by default while isolated temp test sandboxes continue working.
+/// Always canonicalizes `home_root` FIRST (so `/tmp/symlink -> $HOME` cannot bypass!).
 pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
-    let is_temp = {
-        let s = home_root.to_string_lossy();
-        s.starts_with("/tmp/")
-            || s.starts_with("/private/tmp/")
-            || s.starts_with("/var/folders/")
-            || s.starts_with("/private/var/folders/")
-            || home_root.starts_with(std::env::temp_dir())
-    };
-    if is_temp {
+    let opted_in = std::env::var("NMS_ALLOW_T3_AG_RESOURCE_SYNC")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    if opted_in {
         return true;
     }
-    let home_opt = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(live_home) = home_opt {
-        let live_canon = fs::canonicalize(&live_home).unwrap_or(live_home);
-        let root_canon = fs::canonicalize(home_root).unwrap_or_else(|_| home_root.to_path_buf());
-        if root_canon == live_canon {
-            return std::env::var("NMS_ALLOW_T3_AG_RESOURCE_SYNC")
-                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-                .unwrap_or(false);
-        }
+    let Some(live_home) = resolve_live_user_home() else {
+        return false;
+    };
+    let live_home_norm = canonicalize_for_security_fence(&live_home);
+    let live_t3_norm = canonicalize_for_security_fence(&live_home.join(".t3").join("userdata"));
+    let root_norm = canonicalize_for_security_fence(home_root);
+    let root_t3_norm = canonicalize_for_security_fence(&home_root.join(".t3").join("userdata"));
+    if path_has_prefix_fence(&root_norm, &live_home_norm)
+        || path_has_prefix_fence(&root_norm, &live_t3_norm)
+        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm)
+    {
+        return false;
     }
     true
 }
@@ -182,7 +265,7 @@ pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
 /// `amp`, `zed`, `goose`) are permitted for `target_or_home`.
 /// On the live host `$HOME`, these degrade to read-only by default unless
 /// `NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1` is explicitly set; isolated temp sandboxes
-/// (unit/E2E tests) remain testable.
+/// (unit/E2E tests) remain testable. Fail-closed when `HOME`/`USERPROFILE` is unset.
 pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
     if std::env::var("NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES")
         .ok()
@@ -191,33 +274,12 @@ pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
     {
         return true;
     }
-    if let Ok(real_home) = std::env::var("HOME") {
-        let rh = PathBuf::from(&real_home);
-        let norm_home = fs::canonicalize(&rh).unwrap_or(rh);
-        let norm_target = fs::canonicalize(target_or_home).unwrap_or_else(|_| {
-            // Walk up to nearest existing ancestor to resolve symlinks on macOS (`/var` -> `/private/var`)
-            let mut cur = target_or_home.to_path_buf();
-            let mut tail = Vec::new();
-            while !cur.exists() {
-                let Some(fname) = cur.file_name() else {
-                    return target_or_home.to_path_buf();
-                };
-                tail.push(fname.to_os_string());
-                if !cur.pop() {
-                    return target_or_home.to_path_buf();
-                }
-            }
-            let mut base = fs::canonicalize(&cur).unwrap_or(cur);
-            for part in tail.into_iter().rev() {
-                base.push(part);
-            }
-            base
-        });
-        if norm_target == norm_home || norm_target.starts_with(&norm_home) {
-            return false;
-        }
-    }
-    true
+    let Some(live_home) = resolve_live_user_home() else {
+        return false;
+    };
+    let norm_home = canonicalize_for_security_fence(&live_home);
+    let norm_target = canonicalize_for_security_fence(target_or_home);
+    !path_has_prefix_fence(&norm_target, &norm_home)
 }
 
 impl GuiProcessProbe for OsGuiProcessProbe {

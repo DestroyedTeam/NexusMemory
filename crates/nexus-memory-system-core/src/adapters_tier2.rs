@@ -930,9 +930,10 @@ impl EventStore {
                 )?;
             }
             // Keep Cursor sidebar composer index (`ItemTable['composer.composerData']`) in sync!
+            // P1-8: Real Cursor `ItemTable.value` is stored as `BLOB` -> ALWAYS `CAST(value AS TEXT)`!
             let mut index_root: Value = tx
                 .query_row(
-                    "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+                    "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'composer.composerData'",
                     [],
                     |r| r.get::<_, String>(0),
                 )

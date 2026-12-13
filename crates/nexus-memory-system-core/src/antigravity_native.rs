@@ -2391,6 +2391,11 @@ pub fn write_antigravity_annotation_with_meta(
         upsert_single(&mut entries, "conversation_group_id", format!("\"{es}\""));
     }
     // Strip any previously polluted UUID pseudo-tags (`tags:"section:<uuid>"`, ER-009)
+    // AND when a new valid `section_name` is supplied, strip stale old `tags:"section:<OldName>"`
+    // so moving a conversation between sections never leaves duplicate section tags (`P1-6`).
+    let new_sec_name_opt = section_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_valid_uuid(s));
     entries.retain(|(k, v)| {
         if k != "tags" {
             return true;
@@ -2401,15 +2406,19 @@ pub fn write_antigravity_annotation_with_meta(
             .map(unescape_pbtxt_str)
             .unwrap_or_else(|| v.clone());
         if let Some(sec_val) = unquoted.strip_prefix("section:") {
-            !is_valid_uuid(sec_val.trim())
+            let trimmed = sec_val.trim();
+            if is_valid_uuid(trimmed) {
+                return false;
+            }
+            if let Some(target_sname) = new_sec_name_opt {
+                return trimmed.eq_ignore_ascii_case(target_sname);
+            }
+            true
         } else {
             true
         }
     });
-    if let Some(sname) = section_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_valid_uuid(s))
-    {
+    if let Some(sname) = new_sec_name_opt {
         let sec_tag_val = format!("\"section:{}\"", escape_pbtxt_str(sname));
         let already = entries
             .iter()
@@ -2474,15 +2483,38 @@ pub fn read_antigravity_conversation_groups(
     out
 }
 
+/// Platform candidate paths for Antigravity's real `app_storage.json` (`projectsOrder`).
+pub fn antigravity_app_storage_candidates(home_root: &Path) -> Vec<PathBuf> {
+    vec![
+        home_root
+            .join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("app_storage.json"),
+        home_root
+            .join(".config")
+            .join("Antigravity")
+            .join("app_storage.json"),
+        home_root
+            .join("AppData")
+            .join("Roaming")
+            .join("Antigravity")
+            .join("app_storage.json"),
+    ]
+}
+
 /// Atomically read-modify-write `~/.gemini/config/config.json::conversationGroups.groups`
 /// so Antigravity 2.39+ sidebar groups stay 100% consistent with `conversation_summaries.db::group_id`
 /// and `annotations/<uuid>.pbtxt` (preserving all sibling keys like `plugins`, `sidecars`, `userSettings`).
+/// Returns `Ok(Some(resolved_group_key))` — the actual matched or created group UUID in `config.json`
+/// — so callers write the exact same `group_id` into `conversation_summaries.db` and `annotations/*.pbtxt`
+/// (`P1-6`). Also removes `conv_id` from any other group when reassigned.
 pub fn upsert_antigravity_conversation_group_member(
     gemini_home: &Path,
     group_id: &str,
     group_name: &str,
     conv_id: &str,
-) -> Result<bool, StoreError> {
+) -> Result<Option<String>, StoreError> {
     let gid_trim = group_id.trim();
     let gname_trim = group_name.trim();
     let cid_trim = conv_id.trim();
@@ -2491,7 +2523,7 @@ pub fn upsert_antigravity_conversation_group_member(
         || is_valid_uuid(gname_trim)
         || cid_trim.is_empty()
     {
-        return Ok(false);
+        return Ok(None);
     }
     let cfg_path = gemini_home.join("config").join("config.json");
     let mut root = if cfg_path.is_file() {
@@ -2506,17 +2538,17 @@ pub fn upsert_antigravity_conversation_group_member(
         json!({})
     };
     let Some(root_obj) = root.as_object_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
     let cg = root_obj
         .entry("conversationGroups")
         .or_insert_with(|| json!({"groups": {}}));
     let Some(cg_obj) = cg.as_object_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
     let groups = cg_obj.entry("groups").or_insert_with(|| json!({}));
     let Some(groups_obj) = groups.as_object_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
 
     // Match by exact group_id first, else case-insensitive name to avoid duplicate sidebar groups
@@ -2542,7 +2574,24 @@ pub fn upsert_antigravity_conversation_group_member(
         .unwrap_or(0);
 
     let mut changed = false;
-    let entry = groups_obj.entry(target_key).or_insert_with(|| {
+    // P1-6: remove `cid_trim` from any OTHER group so moving a conversation leaves zero stale copies
+    for (other_key, other_val) in groups_obj.iter_mut() {
+        if other_key == &target_key {
+            continue;
+        }
+        if let Some(arr) = other_val
+            .get_mut("conversationIds")
+            .and_then(Value::as_array_mut)
+        {
+            let before = arr.len();
+            arr.retain(|v| v.as_str() != Some(cid_trim));
+            if arr.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    let entry = groups_obj.entry(target_key.clone()).or_insert_with(|| {
         changed = true;
         json!({
             "conversationIds": [],
@@ -2578,7 +2627,7 @@ pub fn upsert_antigravity_conversation_group_member(
         bytes.push(b'\n');
         atomic_write_private(&cfg_path, &bytes)?;
     }
-    Ok(changed)
+    Ok(Some(target_key))
 }
 
 /// Write Antigravity `annotations/<uuid>.pbtxt` (preserving any existing annotation fields).
