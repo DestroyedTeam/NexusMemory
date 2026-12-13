@@ -12,9 +12,11 @@ constraints, primary keys, and foreign keys) extracted from live macOS installat
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 
@@ -407,6 +409,17 @@ CREATE TABLE sessions (
 """
 
 
+@contextmanager
+def _open_db(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open SQLite connection, commit on normal exit, and ALWAYS close (required on Windows)."""
+    conn = sqlite3.connect(path)
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _rich_graph(
     ws: Path,
     *,
@@ -507,10 +520,10 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
 
     # Seed REAL 64-migration state_5.sqlite, .codex-global-state.sqlite, and thread_history_1.sqlite
     s5 = codex_home / "state_5.sqlite"
-    with sqlite3.connect(s5) as c:
+    with _open_db(s5) as c:
         c.executescript(REAL_CODEX_STATE5_DDL)
     gs = codex_home / ".codex-global-state.sqlite"
-    with sqlite3.connect(gs) as c:
+    with _open_db(gs) as c:
         c.executescript(REAL_CODEX_GLOBAL_STATE_DDL)
         c.execute(
             "INSERT INTO settings(scope, key, value) VALUES (?, ?, ?)",
@@ -536,7 +549,7 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
             ),
         )
     th = codex_home / "thread_history_1.sqlite"
-    with sqlite3.connect(th) as c:
+    with _open_db(th) as c:
         c.executescript(REAL_CODEX_HISTORY1_DDL)
 
     bdir = tmp_path / "bundle-codex"
@@ -545,7 +558,7 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
     assert tx["post_write_verification"]["ok"] is True
 
     # Verify state_5.sqlite NOT NULL columns & section positioning
-    with sqlite3.connect(s5) as c:
+    with _open_db(s5) as c:
         proj_rows = c.execute("SELECT id, name, metadata, position, created_at_ms, updated_at_ms FROM projects").fetchall()
         assert len(proj_rows) == 1
         pid, pname, pmeta, ppos, c_ms, u_ms = proj_rows[0]
@@ -564,7 +577,7 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
         assert t_pid == pid and t_sec == "sec-destruction-era" and t_spos == 0 and t_senter > 0
 
     # Verify dual-layer .codex-global-state.sqlite synchronization
-    with sqlite3.connect(gs) as c:
+    with _open_db(gs) as c:
         kv = {(r[0], r[1]): json.loads(r[2]) for r in c.execute("SELECT scope, key, value FROM settings")}
         assert legacy_id in kv[("global", "local-projects")]
         assert legacy_id in kv[("global", "project-order")]
@@ -585,7 +598,7 @@ def test_p0_1_codex_real_64_migration_ddl_dual_layer_and_structured_thread_items
         assert kv[("global", "thread-project-membership-host-ids")][tid] == "local"
 
     # Verify structured thread_items (paired commandExecution + mcpToolCall + reasoning; zero orphan output)
-    with sqlite3.connect(th) as c:
+    with _open_db(th) as c:
         items = [(r[0], json.loads(r[1])) for r in c.execute("SELECT item_type, item_json FROM thread_items ORDER BY rollout_ordinal")]
         types = [t for t, _ in items]
         assert "commandExecution" in types
@@ -731,7 +744,7 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
     ws.mkdir()
 
     # Seed REAL conversation_summaries.db
-    with sqlite3.connect(ag_root / "conversation_summaries.db") as c:
+    with _open_db(ag_root / "conversation_summaries.db") as c:
         c.executescript(REAL_ANTIGRAVITY_SUMMARIES_DDL)
 
     # Seed existing agyhub_summaries_proto.pb with an existing entry + unknown top-level field 99
@@ -829,7 +842,7 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
     # Pre-group_id legacy conversation_summaries.db schema must not crash
     legacy_root = tmp_path / "legacy-ag"
     legacy_root.mkdir()
-    with sqlite3.connect(legacy_root / "conversation_summaries.db") as c:
+    with _open_db(legacy_root / "conversation_summaries.db") as c:
         c.execute(
             """CREATE TABLE conversation_summaries (
                 conversation_id text PRIMARY KEY, title text NOT NULL, preview text NOT NULL,
@@ -870,7 +883,7 @@ def test_p0_4_live_bridge_real_rust_canonical_ddl_not_null_and_empty_text_tools(
     ws = tmp_path / "bridge-ws"
     ws.mkdir()
     db = tmp_path / "canonical.sqlite"
-    with sqlite3.connect(db) as c:
+    with _open_db(db) as c:
         c.executescript(REAL_RUST_CANONICAL_DDL)
 
     g_readable = ConversationGraph(
@@ -923,7 +936,7 @@ def test_p0_4_live_bridge_real_rust_canonical_ddl_not_null_and_empty_text_tools(
     res = import_graphs_to_canonical_sqlite(db, [g_readable, g_uuid_only], redact_secrets=False)
     assert res["sessions_imported"] == 2
 
-    with sqlite3.connect(db) as c:
+    with _open_db(db) as c:
         sg_rows = c.execute("SELECT section_id, name, source_origin, updated_at_ms FROM section_groups").fetchall()
         assert len(sg_rows) == 1
         assert sg_rows[0][0] == "sec-de" and sg_rows[0][1] == "Destruction Era"
@@ -941,7 +954,7 @@ def test_p0_4_opencode_real_64_migration_ddl_session_part_parent_id_and_v2_tool_
     ws = tmp_path / "oc-repo"
     ws.mkdir()
     oc_db = tmp_path / "opencode.db"
-    with sqlite3.connect(oc_db) as c:
+    with _open_db(oc_db) as c:
         c.executescript(REAL_OPENCODE_64M_DDL)
 
     graph = _rich_graph(ws, source_id="oc-child-1", parent_session_id="oc-parent-0")
@@ -954,7 +967,7 @@ def test_p0_4_opencode_real_64_migration_ddl_session_part_parent_id_and_v2_tool_
     metas = merge_opencode_sessions_batch(oc_db, [payload])
     sid = metas[0]["session_id"]
 
-    with sqlite3.connect(oc_db) as c:
+    with _open_db(oc_db) as c:
         # Confirm real schema has NO id column on session_part, and session_part rows were written!
         sp_cols = [r[1] for r in c.execute("PRAGMA table_info(session_part)")]
         assert "id" not in sp_cols
@@ -1013,7 +1026,7 @@ def test_p0_4_t3_live_hard_fence_active_run_guard_and_message_tool_separation(tm
     tx = apply_bundle(bdir, target_root=sandbox_t3, apply=True)
     assert tx["post_write_verification"]["ok"] is True
     db = sandbox_t3 / "userdata" / "statev2.sqlite"
-    with sqlite3.connect(db) as c:
+    with _open_db(db) as c:
         msg_rows = c.execute("SELECT role, payload_json FROM orchestration_v2_projection_messages").fetchall()
         assert all(r[0] in {"user", "assistant"} for r in msg_rows)
         assert not any("git status -s" in str(r[1]) for r in msg_rows)
@@ -1078,12 +1091,12 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     cur_root = tmp_path / "cursor-root"
     vscdb = cur_root / "User" / "globalStorage" / "state.vscdb"
     vscdb.parent.mkdir(parents=True)
-    with sqlite3.connect(vscdb) as c:
+    with _open_db(vscdb) as c:
         c.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
         c.execute("INSERT INTO ItemTable (key, value) VALUES ('composer.composerData', ?)", (b'{"allComposers": []}',))
     tx1 = apply_bundle(b_cur, target_root=cur_root, apply=True)
     assert tx1["post_write_verification"]["ok"] is True
-    with sqlite3.connect(vscdb) as c:
+    with _open_db(vscdb) as c:
         item_row = c.execute("SELECT value FROM ItemTable WHERE key = 'composer.composerData'").fetchone()
         assert item_row is not None
         cdoc = json.loads(item_row[0])
@@ -1098,7 +1111,7 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     # Rename MUST keep original composer AND add a second renamed composer!
     tx2 = apply_bundle(b_cur, target_root=cur_root, apply=True, on_collision="rename")
     assert tx2["post_write_verification"]["ok"] is True
-    with sqlite3.connect(vscdb) as c:
+    with _open_db(vscdb) as c:
         ckeys = [r[0] for r in c.execute("SELECT key FROM cursorDiskKV WHERE key LIKE 'composerData:%'")]
         assert len(ckeys) == 2
         cdoc2 = json.loads(c.execute("SELECT value FROM ItemTable WHERE key = 'composer.composerData'").fetchone()[0])
@@ -1108,7 +1121,7 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     wb_root = tmp_path / "wb-root"
     wb_root.mkdir()
     wb_db = wb_root / "workbuddy.db"
-    with sqlite3.connect(wb_db) as c:
+    with _open_db(wb_db) as c:
         c.executescript(REAL_WORKBUDDY_42COL_DDL)
         c.execute(
             "INSERT INTO sessions(id, workspace_path, cwd, title, status, created_at, updated_at, model, group_id, group_title, space_id) "
@@ -1120,7 +1133,7 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
         [{"id": "wb-existing", "cwd": str(ws), "title": "Overwrite Attempt", "model": "auto"}],
         on_collision="skip",
     )
-    with sqlite3.connect(wb_db) as c:
+    with _open_db(wb_db) as c:
         row = c.execute("SELECT title, model, group_id, space_id, created_at FROM sessions WHERE id = 'wb-existing'").fetchone()
         assert row == ("Native Title", "claude-opus-5-5", "grp-orig", "space-9", 1700000000000)
 
