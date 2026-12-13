@@ -1748,11 +1748,20 @@ class NexusV1EndToEndTests(unittest.TestCase):
                 ms = matrix_id_map.get(s_id, s_id)
                 mt = matrix_id_map.get(t_id, t_id)
                 pair_eval = evaluate_pair(ms, mt)
-                self.assertIn(
-                    pair_eval["overall_mode"],
-                    {"native_projection_plus_lossless_sidecar", "lossless_native_dag_plus_sidecar"},
-                    f"Unexpected mode for {s_id} -> {t_id}: {pair_eval}",
-                )
+                if t_id == "t3code":
+                    self.assertEqual(
+                        pair_eval["overall_mode"],
+                        "portable_archive_and_handoff_only",
+                        f"Expected V1 live read-only mode for {s_id} -> t3code: {pair_eval}",
+                    )
+                    self.assertEqual(pair_eval["target_tier"], "read_only")
+                    self.assertTrue(pair_eval.get("warnings"))
+                else:
+                    self.assertIn(
+                        pair_eval["overall_mode"],
+                        {"native_projection_plus_lossless_sidecar", "lossless_native_dag_plus_sidecar"},
+                        f"Unexpected mode for {s_id} -> {t_id}: {pair_eval}",
+                    )
 
         with tempfile.TemporaryDirectory() as td:
             tp = Path(td)

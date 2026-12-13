@@ -40,6 +40,7 @@ from .lifecycle import (
 )
 from .matrix import build_matrix_data, evaluate_pair, render_matrix_markdown
 from .resources import scan_resources, stage_resources_to_bundle
+from .security import safe_expanduser
 from .transaction import apply_bundle, rollback_transaction, verify_bundle, verify_transaction
 from .viewer import serve_bundle
 from .write_gate import load_gate_config
@@ -111,6 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--include-resources", action="store_true", help="shorthand enabling --include-skills, --include-mcp & --include-instructions")
     p_app.add_argument("--config", type=Path, default=None)
     p_app.add_argument("--allow-cloud-sync-path", type=Path, default=None)
+    p_app.add_argument(
+        "--experimental",
+        action="store_true",
+        help="explicitly opt in to writing Tier-C experimental targets into a live user home directory",
+    )
     p_app.add_argument(
         "--cleanup-backup-after-verify",
         action="store_true",
@@ -201,7 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload: dict[str, object] = {"summary": res.summary_counts(), "resources": res.to_dict()}
             if args.stage_out:
                 payload["staged"] = stage_resources_to_bundle(
-                    res, bundle_resources_dir=args.stage_out.expanduser(), target_harness=args.target
+                    res, bundle_resources_dir=safe_expanduser(args.stage_out), target_harness=args.target
                 )
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
@@ -211,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "verify":
-            target_p = args.target.expanduser()
+            target_p = safe_expanduser(args.target)
             if (target_p / "transaction.json").is_file() or target_p.name == "transaction.json":
                 result = verify_transaction(target_p)
             else:
@@ -266,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_instructions=bool(args.include_instructions or args.include_resources),
                 gate_config=gate_cfg,
                 allow_cloud_sync_path=args.allow_cloud_sync_path,
+                allow_experimental=args.experimental,
                 cleanup_backup_after_verify=args.cleanup_backup_after_verify,
                 auto_prune_keep=args.keep_backups if args.keep_backups > 0 else None,
             )
@@ -293,7 +300,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.limit:
                 conversations = conversations[: args.limit]
             result = {
-                "source": str(args.source.expanduser()),
+                "source": str(safe_expanduser(args.source)),
                 "conversation_count": len(conversations),
                 "conversations": [
                     {
@@ -360,7 +367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gate_config=gate_cfg,
                     allow_cloud_sync_path=args.allow_cloud_sync_path,
                 )
-                result = {**result, "written_to": str(args.out.expanduser().resolve())}
+                result = {**result, "written_to": str(safe_expanduser(args.out).resolve())}
             else:
                 result = {
                     **preview(
@@ -374,7 +381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         model_provider=args.model_provider,
                     ),
                     "preview_only": True,
-                    "proposed_output": str(args.out.expanduser().resolve()),
+                    "proposed_output": str(safe_expanduser(args.out).resolve()),
                 }
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

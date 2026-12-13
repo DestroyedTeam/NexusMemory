@@ -11,6 +11,7 @@ with observed real `Claude-3p` (`7.37095.0`) files on macOS:
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import uuid
@@ -20,13 +21,14 @@ from typing import Any
 
 from .claude_code import (
     TESTED_CLAUDE_CODE_VERSION,
-    _coalesce_alternating_turns,
+    _native_rich_turns_with_losses,
+    _stop_reason,
     build_native_sessions,
     encode_jsonl,
     parse_claude_code_session,
     project_directory_name,
 )
-from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
+from .model import ConversationGraph, LossItem, MessageNode, UsageSummary, content_text, extract_links
 from .security import sanitize_single_segment
 
 DEFAULT_3P_DEVICE_ID = "ant-did-nexus-staged"
@@ -94,6 +96,9 @@ def parse_local_agent_session(
         except (json.JSONDecodeError, OSError):
             pass
     sidecar = _sanitize_sidecar(raw_sidecar)
+    provenance = sidecar.get("nexusProvenance")
+    if not isinstance(provenance, dict):
+        provenance = {}
     if not sdir.is_dir() and resolved_sidecar.is_file():
         short_prefix = resolved_sidecar.stem.removeprefix("local_").split("-", 1)[0]
         alt_dir = resolved_sidecar.parent / short_prefix
@@ -288,6 +293,8 @@ def parse_local_agent_session(
         active_node_id=nodes[-1].node_id if nodes else None,
         metadata={
             "desktop_lane": lane,
+            "section_id": provenance.get("section_id"),
+            "section_name": provenance.get("section_name"),
             "model": sidecar.get("model"),
             "is_archived": bool(sidecar.get("isArchived", False)),
             "process_name": sidecar.get("processName"),
@@ -338,6 +345,84 @@ def _infer_claude_projects_dir(app_root: Path, claude_dir: str | Path | None) ->
     return None
 
 
+_RESERVED_CLAUDE_DESKTOP_SCOPE_DIRS = frozenset(
+    {
+        "plugin-cache",
+        "plugin_cache",
+        "skills-plugin",
+        "skills_plugin",
+        "plugins",
+        "plugin",
+        "skills",
+        "skill",
+        "cache",
+        "caches",
+        "logs",
+        "log",
+        "tmp",
+        "temp",
+        "backups",
+        "backup",
+        "extensions",
+        "extension",
+        "mcp",
+        "storage",
+        "blob_storage",
+        "gpu_cache",
+        "code_cache",
+        "session_storage",
+        "local_storage",
+        "shared",
+        "system",
+        "internal",
+    }
+)
+
+_STRICT_CLAUDE_SCOPE_ID_RE = re.compile(
+    r"^(?:"
+    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    r"|[0-9a-f]{8,64}"
+    r"|[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}-(?:org|user|dev|device|acct|account)"
+    r"|(?:ant-did|org|user|acct|account|device|usr)[-_][a-z0-9][a-z0-9_-]{2,}"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_reserved_claude_desktop_scope_name(name: str) -> bool:
+    if not name or name.startswith(".") or name.startswith("_"):
+        return True
+    low = name.strip().lower()
+    norm = low.replace("-", "_")
+    if low in _RESERVED_CLAUDE_DESKTOP_SCOPE_DIRS or norm in _RESERVED_CLAUDE_DESKTOP_SCOPE_DIRS:
+        return True
+    if "plugin" in low or "cache" in low:
+        return True
+    return False
+
+
+def _scope_dir_has_session_artifacts(scope_dir: Path) -> bool:
+    try:
+        for child in scope_dir.iterdir():
+            cname = child.name
+            if (cname.startswith("local_") or cname.startswith("cli_")) and (
+                child.suffix.lower() == ".json" or child.is_dir()
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_verified_claude_desktop_scope(org_dir: Path, user_dir: Path) -> bool:
+    if _scope_dir_has_session_artifacts(user_dir):
+        return True
+    return bool(
+        _STRICT_CLAUDE_SCOPE_ID_RE.match(org_dir.name)
+        and _STRICT_CLAUDE_SCOPE_ID_RE.match(user_dir.name)
+    )
+
+
 def discover_claude_desktop_scope_dirs(
     target_root: str | Path,
     *,
@@ -345,7 +430,8 @@ def discover_claude_desktop_scope_dirs(
 ) -> list[Path]:
     """Discover real `<org>/<user>` directories under `Claude` / `Claude-3p` (`claude-code-sessions` or `local-agent-mode-sessions`).
 
-    Skips hidden folders and synthetic `ant-did-nexus-staged`/`org-nexus-staged` placeholders.
+    Strictly excludes internal Claude Desktop directories (`plugin-cache`, `skills-plugin`, caches, logs, etc.)
+    and synthetic `ant-did-nexus-staged`/`org-nexus-staged` placeholders, preferring verified UUID/hex/session scopes.
     """
     root = Path(target_root).expanduser()
     app_roots: list[Path] = []
@@ -357,18 +443,40 @@ def discover_claude_desktop_scope_dirs(
                 cand = base / name
                 if (cand / subdir).is_dir():
                     app_roots.append(cand)
+    staged_placeholders = {DEFAULT_3P_DEVICE_ID, DEFAULT_3P_ORG_ID}
     out: list[Path] = []
     for app_root in app_roots:
         sub = app_root / subdir
         if not sub.is_dir():
             continue
-        for org_dir in sorted(sub.iterdir()):
-            if not org_dir.is_dir() or org_dir.name.startswith(".") or org_dir.name == DEFAULT_3P_DEVICE_ID:
+        candidates: list[Path] = []
+        verified: list[Path] = []
+        try:
+            org_entries = sorted(sub.iterdir())
+        except OSError:
+            continue
+        for org_dir in org_entries:
+            if (
+                not org_dir.is_dir()
+                or org_dir.name in staged_placeholders
+                or _is_reserved_claude_desktop_scope_name(org_dir.name)
+            ):
                 continue
-            for user_dir in sorted(org_dir.iterdir()):
-                if not user_dir.is_dir() or user_dir.name.startswith(".") or user_dir.name == DEFAULT_3P_ORG_ID:
+            try:
+                user_entries = sorted(org_dir.iterdir())
+            except OSError:
+                continue
+            for user_dir in user_entries:
+                if (
+                    not user_dir.is_dir()
+                    or user_dir.name in staged_placeholders
+                    or _is_reserved_claude_desktop_scope_name(user_dir.name)
+                ):
                     continue
-                out.append(user_dir)
+                candidates.append(user_dir)
+                if _is_verified_claude_desktop_scope(org_dir, user_dir):
+                    verified.append(user_dir)
+        out.extend(verified if verified else candidates)
     return out
 
 
@@ -389,6 +497,9 @@ def parse_claude_desktop_3p_root(
         seen_sidecars: set[Path] = set()
         for sidecar in sorted(lam_root.rglob("local_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             if not sidecar.is_file() or sidecar in seen_sidecars:
+                continue
+            rel_lam = sidecar.relative_to(lam_root).parts[:-1]
+            if any(_is_reserved_claude_desktop_scope_name(seg) for seg in rel_lam[:2]):
                 continue
             seen_sidecars.add(sidecar)
             sdir = sidecar.with_suffix("")
@@ -414,6 +525,9 @@ def parse_claude_desktop_3p_root(
         cli_by_local_sid: dict[str, str] = {}
         for idx_file in ccs_root.rglob("local_*.json"):
             if not idx_file.is_file():
+                continue
+            rel_ccs = idx_file.relative_to(ccs_root).parts[:-1]
+            if any(_is_reserved_claude_desktop_scope_name(seg) for seg in rel_ccs[:2]):
                 continue
             if (has_real_scope and DEFAULT_3P_DEVICE_ID in idx_file.parts) or "mesh-" in idx_file.stem:
                 continue
@@ -575,7 +689,12 @@ def build_desktop_3p_local_agent_sessions(
     safe_org = sanitize_single_segment(org_id, fallback=DEFAULT_3P_ORG_ID)
 
     for branch_index, path in enumerate(paths, 1):
-        turns, merged_count, _ = _coalesce_alternating_turns(path)
+        turns, _, omitted = _native_rich_turns_with_losses(path)
+        losses.extend(omitted)
+        merged_count = sum(max(0, len(t["source_node_ids"]) - 1) for t in turns)
+        if merged_count:
+            losses.append({"feature": "consecutive_same_role_coalescing", "count": merged_count,
+                           "disposition": "preserved_in_portable_sidecar"})
         sid = str(uuid.uuid4())
         cli_sid = str(uuid.uuid4())
         title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
@@ -600,10 +719,9 @@ def build_desktop_3p_local_agent_sessions(
         initial_msg = ""
         for turn in turns:
             ts = turn["timestamp"] if isinstance(turn["timestamp"], str) and turn["timestamp"] else now_iso
-            joined = "\n\n".join(turn["texts"])
+            content_payload = turn["blocks"]
             if not initial_msg and turn["role"] == "user":
-                initial_msg = joined[:240]
-            content_payload: Any = joined if turn["role"] == "user" else [{"type": "text", "text": joined}]
+                initial_msg = content_text(content_payload)[:240]
             rec: dict[str, Any] = {
                 "type": turn["role"],
                 "session_id": f"local_{sid}",
@@ -611,6 +729,8 @@ def build_desktop_3p_local_agent_sessions(
                 "_audit_timestamp": ts,
                 "message": {"role": turn["role"], "content": content_payload},
             }
+            if turn["role"] == "assistant":
+                rec["message"]["stop_reason"] = _stop_reason(content_payload)
             if turn["usage"]:
                 rec["message"]["usage"] = turn["usage"]
             audit_records.append(rec)
@@ -652,7 +772,8 @@ def build_desktop_3p_local_agent_sessions(
                 "source_format": graph.source_format,
                 "source_id": graph.source_id,
                 "project_name": graph.metadata.get("project_name"),
-                "section_name": graph.metadata.get("section_name"),
+                "section_name": graph.metadata.get("section_name") or graph.metadata.get("group_title"),
+                "section_id": graph.metadata.get("section_id") or graph.metadata.get("group_id"),
                 "lane": lane,
                 "merged_consecutive_turns": merged_count,
             },
@@ -688,7 +809,7 @@ def build_desktop_3p_local_agent_sessions(
             "disposition": "staged_without_private_hmac_key; validate inside Claude Desktop 3P UI",
         }
     )
-    if graph.metadata.get("section_name"):
+    if any(graph.metadata.get(k) for k in ("section_name", "section_id", "group_id", "group_title")):
         losses.append(
             {
                 "feature": "sidebar_section_group",
@@ -745,7 +866,8 @@ def build_desktop_3p_code_sessions(
                 "source_format": graph.source_format,
                 "source_id": graph.source_id,
                 "project_name": graph.metadata.get("project_name"),
-                "section_name": graph.metadata.get("section_name"),
+                "section_name": graph.metadata.get("section_name") or graph.metadata.get("group_title"),
+                "section_id": graph.metadata.get("section_id") or graph.metadata.get("group_id"),
                 "lane": "claude-desktop-3p-code",
             },
         }
@@ -760,6 +882,17 @@ def build_desktop_3p_code_sessions(
             }
         )
 
+    losses = [item for item in losses if item.get("feature") != "sidebar_section_group"]
+    if any(str(graph.metadata.get(k) or "").strip() for k in ("section_name", "section_id", "group_title", "group_id")):
+        sec_loss = LossItem(
+            feature="sidebar_section_group",
+            disposition="archived_sidecar_only",
+            source_id=graph.source_id,
+            target_capability="claude-desktop-3p-code:native_sections=False",
+            reason="Claude Desktop 3P Code does not support native sidebar section groups; section membership preserved in portable.json hierarchy and sidecar nexusProvenance.",
+        ).to_dict()
+        sec_loss["count"] = 1
+        losses.append(sec_loss)
     losses.append(
         {
             "feature": "desktop_3p_code_index_join",

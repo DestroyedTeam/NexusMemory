@@ -163,8 +163,8 @@ def sanitize_single_segment(name: str, *, fallback: str = "unnamed", max_len: in
 
 def ensure_within_root(target: str | Path, root: str | Path, *, allow_root: bool = False) -> Path:
     """Verify `target` resolves strictly inside `root` without traversal or symlink escape."""
-    root_resolved = Path(root).expanduser().resolve()
-    target_path = Path(target).expanduser()
+    root_resolved = safe_expanduser(root).resolve()
+    target_path = safe_expanduser(target)
     # Reject raw null bytes or unnormalized '..' escapes before and after resolution
     if "\x00" in str(target_path):
         raise ValueError("path contains NUL byte")
@@ -335,3 +335,250 @@ def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600, compact: boo
         except OSError:
             pass
         raise
+
+
+TIER_C_EXPERIMENTAL_LANES: frozenset[str] = frozenset({"warp-oz", "windsurf", "trae", "kiro", "amp"})
+
+
+def _normalize_guard_path(path: Path) -> str:
+    norm = os.path.normpath(str(path))
+    if os.name != "nt" and norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm.lower()
+
+
+def _is_filesystem_root(path: Path) -> bool:
+    try:
+        abs_norm = os.path.normpath(os.path.abspath(str(path)))
+        if os.name != "nt" and abs_norm.startswith("//"):
+            abs_norm = "/" + abs_norm.lstrip("/")
+        p_abs = Path(abs_norm)
+        if p_abs.parent == p_abs:
+            return True
+        p_res = p_abs.resolve()
+        return p_res.parent == p_res
+    except Exception:
+        return False
+
+
+def _path_is_within_guard(candidate: Path, protected_root: Path) -> bool:
+    cand_n = _normalize_guard_path(candidate)
+    root_n = _normalize_guard_path(protected_root)
+    if cand_n == root_n:
+        return True
+    prefix = root_n if root_n.endswith(os.sep) else root_n + os.sep
+    return cand_n.startswith(prefix)
+
+
+def get_real_user_home_dirs() -> list[Path]:
+    """Return all real/configured home directories (including OS passwd DB) without failing when HOME is unset/empty."""
+    homes: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path | None) -> None:
+        if p is None:
+            return
+        raw_s = str(p).strip()
+        if not raw_s:
+            return
+        abs_p = Path(os.path.abspath(raw_s))
+        if not _is_filesystem_root(abs_p):
+            key = _normalize_guard_path(abs_p)
+            if key not in seen:
+                seen.add(key)
+                homes.append(abs_p)
+        try:
+            res = abs_p.resolve()
+            if not _is_filesystem_root(res):
+                key_r = _normalize_guard_path(res)
+                if key_r not in seen:
+                    seen.add(key_r)
+                    homes.append(res)
+        except OSError:
+            pass
+
+    home_env_blank = os.name != "nt" and ("HOME" in os.environ) and not os.environ.get("HOME", "").strip()
+    if not home_env_blank:
+        try:
+            _add(Path.home())
+        except RuntimeError:
+            pass
+    for env_key in ("HOME", "USERPROFILE"):
+        ev = os.environ.get(env_key)
+        if ev and ev.strip():
+            _add(Path(ev.strip()))
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            _add(Path(pw_dir))
+    except Exception:
+        pass
+    return homes
+
+
+def _get_os_passwd_homes() -> list[Path]:
+    """Return immutable OS account home paths (POSIX passwd DB / Windows USERPROFILE) resistant to HOME spoofing."""
+    out: list[Path] = []
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            p = Path(os.path.abspath(pw_dir))
+            if not _is_filesystem_root(p):
+                out.append(p)
+                try:
+                    rp = p.resolve()
+                    if not _is_filesystem_root(rp):
+                        out.append(rp)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    if os.name == "nt":
+        up = os.environ.get("USERPROFILE")
+        if up and up.strip():
+            p = Path(os.path.abspath(up.strip()))
+            if not _is_filesystem_root(p):
+                out.append(p)
+                try:
+                    rp = p.resolve()
+                    if not _is_filesystem_root(rp):
+                        out.append(rp)
+                except OSError:
+                    pass
+    return out
+
+
+def safe_expanduser(path: str | Path) -> Path:
+    """Expand `~` safely even when `HOME` is unset, empty, or resolves to a filesystem root."""
+    raw = str(path)
+    if raw == "~" or raw.startswith("~/") or raw.startswith("~\\"):
+        suffix = raw[1:].lstrip("/\\")
+        home_env_blank = os.name != "nt" and ("HOME" in os.environ) and not os.environ.get("HOME", "").strip()
+        if not home_env_blank:
+            try:
+                expanded_home = Path("~").expanduser()
+                if not _is_filesystem_root(expanded_home):
+                    base_norm = os.path.normpath(os.path.abspath(str(expanded_home)))
+                    if os.name != "nt" and base_norm.startswith("//"):
+                        base_norm = "/" + base_norm.lstrip("/")
+                    base = Path(base_norm)
+                    return base / suffix if suffix else base
+            except RuntimeError:
+                pass
+        homes = get_real_user_home_dirs()
+        if homes:
+            return homes[0] / suffix if suffix else homes[0]
+        return Path(raw)
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        return Path(raw)
+
+
+def sqlite_readonly_uri(path: str | Path) -> str:
+    """Build a properly percent-encoded SQLite `file:...?mode=ro` URI safe for `#`, `?`, `%`, and Windows paths."""
+    return f"{safe_expanduser(path).resolve().as_uri()}?mode=ro"
+
+
+def assert_not_live_t3_userdata_path(path: str | Path) -> None:
+    """Unconditional V1 read-only hard fence refusing ANY write inside live `~/.t3/userdata/`."""
+    raw_target = safe_expanduser(path)
+    unresolved_target = Path(os.path.abspath(str(raw_target)))
+    resolved_target = raw_target.resolve()
+
+    for home_root in get_real_user_home_dirs():
+        unresolved_live_t3 = Path(os.path.abspath(str(home_root / ".t3" / "userdata")))
+        resolved_live_t3 = (home_root / ".t3" / "userdata").resolve()
+        for target_cand, live_cand in (
+            (resolved_target, resolved_live_t3),
+            (unresolved_target, unresolved_live_t3),
+        ):
+            if _path_is_within_guard(target_cand, live_cand):
+                raise PermissionError(
+                    f"V1 hard fence: refusing write to live T3 Code userdata ({target_cand}); "
+                    "~/.t3/userdata/ is strictly read-only. Use an isolated temporary sandbox directory."
+                )
+
+
+def _valid_os_temp_roots() -> list[Path]:
+    """Return canonical OS temp roots, excluding any poisoned TMPDIR equal to or above an OS user home."""
+    os_homes = _get_os_passwd_homes()
+    raw_temps: list[Path] = [Path(tempfile.gettempdir())]
+    for extra in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders"):
+        ep = Path(extra)
+        if ep.exists():
+            raw_temps.append(ep)
+    valid: list[Path] = []
+    seen: set[str] = set()
+    for tp in raw_temps:
+        for cand in (Path(os.path.abspath(str(tp))),):
+            try:
+                res = cand.resolve()
+            except OSError:
+                res = cand
+            for item in (cand, res):
+                # Reject filesystem roots or poisoned TMPDIR pointing at/above an OS user home directory
+                if _is_filesystem_root(item) or any(_path_is_within_guard(h, item) for h in os_homes):
+                    continue
+                k = _normalize_guard_path(item)
+                if k not in seen:
+                    seen.add(k)
+                    valid.append(item)
+    return valid
+
+
+def is_strict_temp_sandbox_path(path: str | Path) -> bool:
+    """Return True ONLY when `path` is strictly inside an OS temp root and NOT inside a deeper home dir."""
+    raw = safe_expanduser(path)
+    unresolved = Path(os.path.abspath(str(raw)))
+    resolved = raw.resolve()
+    home_dirs = get_real_user_home_dirs()
+    temp_roots = _valid_os_temp_roots()
+
+    for cand in (unresolved, resolved):
+        deepest_temp = max(
+            (len(_normalize_guard_path(tr)) for tr in temp_roots if _path_is_within_guard(cand, tr)),
+            default=-1,
+        )
+        if deepest_temp < 0:
+            return False
+        deepest_home = max(
+            (len(_normalize_guard_path(hr)) for hr in home_dirs if _path_is_within_guard(cand, hr)),
+            default=-1,
+        )
+        if deepest_home >= deepest_temp:
+            return False
+    return True
+
+
+def assert_tier_c_live_guard(lane: str, target_root: str | Path, *, allow_experimental: bool = False) -> None:
+    """Block unverified Tier-C writes to any real/configured user home directory unless `--experimental` is passed."""
+    if lane not in TIER_C_EXPERIMENTAL_LANES or allow_experimental:
+        return
+    raw = safe_expanduser(target_root)
+    unresolved = Path(os.path.abspath(str(raw)))
+    resolved = raw.resolve()
+    home_dirs = get_real_user_home_dirs()
+    temp_roots = _valid_os_temp_roots()
+
+    for cand in (unresolved, resolved):
+        deepest_home = max(
+            (len(_normalize_guard_path(hr)) for hr in home_dirs if _path_is_within_guard(cand, hr)),
+            default=-1,
+        )
+        if deepest_home < 0:
+            continue
+        deepest_temp = max(
+            (len(_normalize_guard_path(tr)) for tr in temp_roots if _path_is_within_guard(cand, tr)),
+            default=-1,
+        )
+        if deepest_temp <= deepest_home:
+            raise PermissionError(
+                f"V7 Tier-C experimental guard: refusing live-home write for experimental Tier-C target '{lane}' "
+                f"at {resolved}. Re-run with `--experimental` (or target an isolated temp sandbox) to proceed."
+            )
+
