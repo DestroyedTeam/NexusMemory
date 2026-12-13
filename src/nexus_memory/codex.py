@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
-from .security import atomic_write_bytes, is_ephemeral_scratch_path, is_synthetic_mesh_id
+from .security import atomic_write_bytes, is_ephemeral_scratch_path, is_synthetic_mesh_id, sqlite_readonly_uri
 
 CODEX_TARGET_CLI_VERSION = "0.173.0"
 
@@ -379,7 +379,7 @@ def _parse_thread_from_history_sqlite(
     if not dbh.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{dbh}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_readonly_uri(dbh), uri=True)
         rows = conn.execute(
             "SELECT item_id, item_type, item_json, created_at_ms FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC",
             (thread_id,),
@@ -410,7 +410,7 @@ def _parse_thread_from_history_sqlite(
             text = content_text(value)
         elif itype in {"commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "web_search_call"}:
             role, ev = "tool_call", "tool_use"
-            text = content_text(obj.get("command", obj.get("name", obj.get("text", itype))))
+            text = content_text(obj.get("command", obj.get("name", obj.get("query", obj.get("text", itype)))))
         elif itype in {"fileChange", "file_change"}:
             role, ev = "tool_result", "tool_result"
             text = content_text(obj.get("output", obj.get("content", obj.get("text", ""))))
@@ -883,18 +883,22 @@ def build_codex_rollouts(
         pending = set()
         paired = set()
         for index, node in enumerate(path):
-            result = node.role in {"tool_result", "tool"}
+            result = node.role in {"tool_result", "tool"} or (
+                node.role == "user"
+                and isinstance(node.content, list)
+                and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in node.content)
+            )
             if isinstance(node.content, list) and (result or node.role == "assistant"):
                 kind = "tool_result" if result else "tool_use"
                 blocks = [b for b in node.content if isinstance(b, dict) and b.get("type") == kind]
-                if result and not blocks:
+                if result and not blocks and node.role in {"tool_result", "tool"}:
                     blocks = [{}]
             elif result or node.role == "tool_call":
                 blocks = [node.content if isinstance(node.content, dict) else {}]
             else:
                 continue
             for block in blocks:
-                cid = str(block.get("call_id") or block.get("tool_use_id" if result else "id") or "")
+                cid = str(block.get("call_id") or block.get("tool_use_id" if result else "id") or node.parent_tool_use_id or "")
                 if cid and not result:
                     pending.add(cid)
                 elif result and cid in pending:
@@ -914,10 +918,16 @@ def build_codex_rollouts(
             "thread_source": "user",
             "model_provider": model_provider,
         }
-        for key in ("project_id", "project_name", "section_id", "section_name", "parent_session_id"):
+        for key in ("project_id", "project_name", "parent_session_id", "creator_account_id"):
             value = graph.metadata.get(key)
             if value:
                 meta_payload[key] = value
+        sec_name_val = _readable_section_name(graph.metadata.get("section_name") or graph.metadata.get("group_title"))
+        sec_id_val = str(graph.metadata.get("section_id") or graph.metadata.get("group_id") or "").strip()
+        if sec_name_val:
+            meta_payload["section_name"] = sec_name_val
+            if sec_id_val:
+                meta_payload["section_id"] = sec_id_val
         records: list[dict[str, Any]] = [
             {
                 "timestamp": now_iso,
@@ -1068,7 +1078,23 @@ def build_codex_rollouts(
             ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
             last_ts = ts
             ts_ms = _parse_epoch_ms(ts)
-            if node.role == "user" and node.text.strip():
+            is_user_tool_list = (
+                node.role == "user"
+                and isinstance(node.content, list)
+                and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in node.content)
+            )
+            if is_user_tool_list:
+                for event in tool_events.get(index, []):
+                    emit_tool(*event)
+                user_text = "\n\n".join(
+                    str(b.get("text") or "").strip()
+                    for b in node.content
+                    if isinstance(b, dict) and b.get("type") in {"text", "input_text"} and str(b.get("text") or "").strip()
+                )
+            else:
+                user_text = node.text if node.role == "user" else ""
+
+            if node.role == "user" and user_text.strip():
                 _close_turn(ts)
                 turn_id = _open_turn(ts)
                 u_item_id = str(uuid.uuid4())
@@ -1079,7 +1105,7 @@ def build_codex_rollouts(
                         "payload": {
                             "type": "message",
                             "role": "user",
-                            "content": [{"type": "input_text", "text": node.text}],
+                            "content": [{"type": "input_text", "text": user_text}],
                         },
                     }
                 )
@@ -1089,7 +1115,7 @@ def build_codex_rollouts(
                         "type": "event_msg",
                         "payload": {
                             "type": "user_message",
-                            "message": node.text,
+                            "message": user_text,
                             "images": [],
                             "local_images": [],
                             "text_elements": [],
@@ -1107,14 +1133,15 @@ def build_codex_rollouts(
                             "item": {
                                 "type": "UserMessage",
                                 "id": u_item_id,
-                                "content": [{"type": "text", "text": node.text, "text_elements": []}],
+                                "content": [{"type": "text", "text": user_text, "text_elements": []}],
                             },
                             "started_at_ms": ts_ms,
                             "completed_at_ms": ts_ms,
                         },
                     }
                 )
-                source_node_ids.append(node.node_id)
+                if not source_node_ids or source_node_ids[-1] != node.node_id:
+                    source_node_ids.append(node.node_id)
             elif node.role == "thinking":
                 if active_turn_id is None:
                     _open_turn(ts)
@@ -1129,7 +1156,34 @@ def build_codex_rollouts(
                 })
                 source_node_ids.append(node.node_id)
             elif node.role == "assistant":
-                if node.text.strip():
+                if isinstance(node.content, list):
+                    for b in node.content:
+                        if isinstance(b, dict) and b.get("type") == "thinking":
+                            th_txt = str(b.get("thinking") or b.get("text") or "").strip()
+                            if th_txt:
+                                if active_turn_id is None:
+                                    _open_turn(ts)
+                                _append_rec({
+                                    "timestamp": ts,
+                                    "type": "response_item",
+                                    "payload": {
+                                        "type": "reasoning",
+                                        "id": f"rs_{uuid.uuid4().hex}",
+                                        "summary": [{"type": "summary_text", "text": th_txt}],
+                                        "content": [{"type": "reasoning_text", "text": th_txt}],
+                                    },
+                                })
+                                if not source_node_ids or source_node_ids[-1] != node.node_id:
+                                    source_node_ids.append(node.node_id)
+                    asst_text = "\n\n".join(
+                        str(b.get("text") or "").strip()
+                        for b in node.content
+                        if (isinstance(b, str) and b.strip())
+                        or (isinstance(b, dict) and b.get("type") in {"text", "output_text"} and str(b.get("text") or "").strip())
+                    )
+                else:
+                    asst_text = node.text
+                if asst_text.strip():
                     if active_turn_id is None:
                         _open_turn(ts)
                     assert active_turn_id is not None
@@ -1141,7 +1195,7 @@ def build_codex_rollouts(
                             "type": "event_msg",
                             "payload": {
                                 "type": "agent_message",
-                                "message": node.text,
+                                "message": asst_text,
                                 "phase": phase,
                             },
                         }
@@ -1157,7 +1211,7 @@ def build_codex_rollouts(
                                 "item": {
                                     "type": "AgentMessage",
                                     "id": a_item_id,
-                                    "content": [{"type": "Text", "text": node.text}],
+                                    "content": [{"type": "Text", "text": asst_text}],
                                     "phase": phase,
                                 },
                                 "started_at_ms": ts_ms,
@@ -1174,15 +1228,17 @@ def build_codex_rollouts(
                                 "status": "completed",
                                 "id": a_item_id,
                                 "role": "assistant",
-                                "content": [{"type": "output_text", "text": node.text, "annotations": [], "logprobs": []}],
+                                "content": [{"type": "output_text", "text": asst_text, "annotations": [], "logprobs": []}],
                                 "phase": phase,
                             },
                         }
                     )
-                    last_agent_message = node.text
-                    source_node_ids.append(node.node_id)
-            for event in tool_events.get(index, []):
-                emit_tool(*event)
+                    last_agent_message = asst_text
+                    if not source_node_ids or source_node_ids[-1] != node.node_id:
+                        source_node_ids.append(node.node_id)
+            if not is_user_tool_list:
+                for event in tool_events.get(index, []):
+                    emit_tool(*event)
 
         _close_turn(last_ts)
 
@@ -1219,13 +1275,6 @@ def build_codex_rollouts(
             {
                 "feature": "binary_attachments",
                 "disposition": "archived_in_bundle_assets_with_sha256; codex rollout carries text/references only",
-            }
-        )
-    if graph.metadata.get("section_name"):
-        losses.append(
-            {
-                "feature": "sidebar_section_group",
-                "disposition": "archived_in_portable_hierarchy; codex rollout JSONL has no native section field (sections live in state_5.sqlite)",
             }
         )
     return sessions, losses
@@ -1329,8 +1378,16 @@ def _insert_codex_row(
     )
 
 
+_UUID_SECTION_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
 def _readable_section_name(value: Any) -> str:
     name = str(value or "").strip()
+    if not name or _UUID_SECTION_RE.match(name):
+        return ""
     try:
         uuid.UUID(name)
     except ValueError:
@@ -1338,23 +1395,41 @@ def _readable_section_name(value: Any) -> str:
     return ""
 
 
+def _deterministic_codex_section_id(section_name: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"nexus-codex-section:{section_name.strip().lower()}"))
+
+
 class _CodexGlobalState:
     """Batch changes to the attached settings database inside the state_5 transaction."""
 
-    def __init__(self, conn: sqlite3.Connection, home: Path):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        home: Path,
+        *,
+        default_account_id: str | None = None,
+    ):
         self.host = f"local:{home.resolve()}"
-        self.values = {}
-        self.original = {}
-        self.roots = {}
+        self.default_account_id = (default_account_id or "").strip() or None
+        self.active_account_id: str | None = None
+        self.values: dict[tuple[str, str], Any] = {}
+        self.original: dict[tuple[str, str], str] = {}
+        self.roots: dict[str, str] = {}
         for scope, key, raw in conn.execute("""
             SELECT scope, key, value FROM desktop.settings
             WHERE (scope='global' AND key IN ('local-projects','project-order','thread-project-assignments',
                    'app-server-project-id-by-legacy-project-id-by-host',
-                   'projectless-thread-ids','thread-project-membership-host-ids'))
+                   'projectless-thread-ids','thread-project-membership-host-ids',
+                   'active-account-id','activeAccountId','current-account-id'))
                OR (scope GLOB 'electron-owner-atoms:*' AND key IN
-                   ('unified-sidebar-project-order-v1','sidebar-custom-sections-v3'))
+                   ('unified-sidebar-project-order-v1','sidebar-custom-sections-v3',
+                    'active-account-id','activeAccountId','current-account-id'))
         """):
             value = json.loads(raw)
+            if key in {"active-account-id", "activeAccountId", "current-account-id"}:
+                if isinstance(value, str) and value.strip() and not self.active_account_id:
+                    self.active_account_id = value.strip()
+                continue
             self.values[scope, key] = value
             self.original[scope, key] = json.dumps(value, ensure_ascii=False)
         for key, project in self.values.get(("global", "local-projects"), {}).items():
@@ -1393,42 +1468,151 @@ class _CodexGlobalState:
             if key == "unified-sidebar-project-order-v1" and item not in value:
                 value.append(item)
 
-    def section(self, tid: str, sid: str, name: str) -> None:
-        for (_, key), accounts in self.values.items():
-            if key != "sidebar-custom-sections-v3":
+    def _select_account_dict(
+        self,
+        accounts: dict[str, Any],
+        sid: str,
+        norm_name: str,
+        creator_account_id: str | None = None,
+        *,
+        create_if_missing: bool = True,
+    ) -> dict[str, Any] | None:
+        acct_hint = (creator_account_id or "").strip()
+        if acct_hint:
+            existing_acct = accounts.get(acct_hint)
+            if isinstance(existing_acct, dict):
+                return existing_acct
+            if not create_if_missing:
+                return None
+            accounts[acct_hint] = {}
+            return accounts[acct_hint]
+
+        active_hint = (self.active_account_id or self.default_account_id or "").strip()
+        if active_hint and isinstance(accounts.get(active_hint), dict):
+            return accounts[active_hint]
+
+        # Prefer an account that already owns a matching section
+        for acct in accounts.values():
+            if not isinstance(acct, dict):
                 continue
-            if not accounts:
-                accounts["local"] = {}
-            for account in accounts.values():
-                if not isinstance(account, dict):
+            for sec in acct.get("sections") or []:
+                if not isinstance(sec, dict):
                     continue
-                sections = account.setdefault("sections", [])
-                section = next(
-                    (
-                        sec
-                        for sec in sections
-                        if (sec.get("hostSectionIds") or {}).get("local") == sid
+                if (
+                    (sec.get("hostSectionIds") or {}).get("local") == sid
+                    or (sid and sec.get("id") == sid)
+                    or (norm_name and str(sec.get("name") or "").strip().lower() == norm_name)
+                ):
+                    return acct
+
+        # Otherwise prefer the single/first account that already owns custom sections
+        for acct in accounts.values():
+            if isinstance(acct, dict) and acct.get("sections"):
+                return acct
+
+        # Otherwise use the first existing account dict (never fanning out across all accounts)
+        for acct in accounts.values():
+            if isinstance(acct, dict):
+                return acct
+
+        if not create_if_missing:
+            return None
+        fallback_key = active_hint or "local"
+        accounts[fallback_key] = {}
+        return accounts[fallback_key]
+
+    def resolve_local_section_id(
+        self,
+        sid: str,
+        name: str,
+        creator_account_id: str | None = None,
+    ) -> str:
+        clean_name = _readable_section_name(name)
+        norm_name = clean_name.lower()
+        if not norm_name and not sid:
+            return ""
+        for (_, key), accounts in self.values.items():
+            if key != "sidebar-custom-sections-v3" or not isinstance(accounts, dict):
+                continue
+            account = self._select_account_dict(
+                accounts,
+                sid,
+                norm_name,
+                creator_account_id,
+                create_if_missing=False,
+            )
+            if not isinstance(account, dict):
+                continue
+            for sec in account.get("sections") or []:
+                if not isinstance(sec, dict):
+                    continue
+                if (
+                    (sid and (sec.get("hostSectionIds") or {}).get("local") == sid)
+                    or (sid and sec.get("id") == sid)
+                    or (norm_name and str(sec.get("name") or "").strip().lower() == norm_name)
+                ):
+                    local_id = str((sec.get("hostSectionIds") or {}).get("local") or "").strip()
+                    if local_id:
+                        return local_id
+        return ""
+
+    def section(
+        self,
+        tid: str,
+        sid: str,
+        name: str,
+        creator_account_id: str | None = None,
+    ) -> None:
+        clean_name = _readable_section_name(name)
+        if not sid or not clean_name:
+            return
+        norm_name = clean_name.lower()
+        for (_, key), accounts in self.values.items():
+            if key != "sidebar-custom-sections-v3" or not isinstance(accounts, dict):
+                continue
+            account = self._select_account_dict(
+                accounts,
+                sid,
+                norm_name,
+                creator_account_id,
+                create_if_missing=True,
+            )
+            if not isinstance(account, dict):
+                continue
+            sections = account.setdefault("sections", [])
+            section = next(
+                (
+                    sec
+                    for sec in sections
+                    if isinstance(sec, dict)
+                    and (
+                        (sec.get("hostSectionIds") or {}).get("local") == sid
                         or sec.get("id") == sid
-                        or (name and sec.get("name") == name)
-                    ),
-                    None,
-                )
-                if section is None:
-                    section = {"id": sid, "name": name, "appearance": None, "hostSectionIds": {"local": sid}}
-                    sections.append(section)
-                if name and not _readable_section_name(section.get("name")):
-                    section["name"] = name
-                section["hostSectionIds"] = {**(section.get("hostSectionIds") or {}), "local": sid}
-                items = section.get("itemKeys") or []
-                section["itemKeys"] = list(dict.fromkeys([*items, f"codex:thread:local:{tid}"]))
-                order = account.setdefault("sectionOrder", [])
-                order_key = f"custom:{section['id']}"
-                if section["id"] in order:
-                    order = [order_key if x == section["id"] else x for x in order]
-                    account["sectionOrder"] = list(dict.fromkeys(order))
-                elif order_key not in order:
-                    order.append(order_key)
-                account.setdefault("threadHostIds", {})[tid] = "local"
+                        or str(sec.get("name") or "").strip().lower() == norm_name
+                    )
+                ),
+                None,
+            )
+            if section is None:
+                section = {"id": sid, "name": clean_name, "appearance": None, "hostSectionIds": {"local": sid}}
+                sections.append(section)
+            else:
+                if not _readable_section_name(section.get("name")):
+                    section["name"] = clean_name
+                host_ids = dict(section.get("hostSectionIds") or {})
+                if not str(host_ids.get("local") or "").strip():
+                    host_ids["local"] = sid
+                section["hostSectionIds"] = host_ids
+            items = section.get("itemKeys") or []
+            section["itemKeys"] = list(dict.fromkeys([*items, f"codex:thread:local:{tid}"]))
+            order = account.setdefault("sectionOrder", [])
+            order_key = f"custom:{section['id']}"
+            if section["id"] in order:
+                order = [order_key if x == section["id"] else x for x in order]
+                account["sectionOrder"] = list(dict.fromkeys(order))
+            elif order_key not in order:
+                order.append(order_key)
+            account.setdefault("threadHostIds", {})[tid] = "local"
 
     def flush(self, conn: sqlite3.Connection) -> bool:
         changed = False
@@ -1477,12 +1661,12 @@ def merge_codex_state5_and_history_batch(
         # Enrich session_meta with target account/provider profile when present and normalize ordinals
         if objs[0].get("type") == "session_meta" and isinstance(objs[0].get("payload"), dict):
             sm = objs[0]["payload"]
-            if profile["creator_user_id"] or profile["creator_account_id"]:
-                sm["account_scoped"] = True
-            if profile["creator_user_id"]:
+            if profile["creator_user_id"] and not sm.get("creator_user_id"):
                 sm["creator_user_id"] = profile["creator_user_id"]
-            if profile["creator_account_id"]:
+            if profile["creator_account_id"] and not sm.get("creator_account_id"):
                 sm["creator_account_id"] = profile["creator_account_id"]
+            if sm.get("creator_user_id") or sm.get("creator_account_id"):
+                sm["account_scoped"] = True
             sm["model_provider"] = profile["model_provider"]
             sm["cli_version"] = CODEX_TARGET_CLI_VERSION
             sm.setdefault("thread_source", "user")
@@ -1509,8 +1693,25 @@ def merge_codex_state5_and_history_batch(
         title = str((sm0 or {}).get("title") or tid)
         first_user = ""
         turns: list[dict[str, Any]] = []
+        seen_turn_ids: set[str] = set()
         cur_turn: dict[str, Any] | None = None
-        outputs = {}
+        cur_item_ids: set[str] = set()
+
+        def _alloc_turn_id(raw_tid: Any) -> str:
+            cand = str(raw_tid or uuid.uuid4())
+            if cand in seen_turn_ids:
+                cand = f"{cand}-{len(seen_turn_ids)}"
+            seen_turn_ids.add(cand)
+            return cand
+
+        def _alloc_item_id(raw_iid: Any) -> str:
+            cand = str(raw_iid or uuid.uuid4())
+            if cand in cur_item_ids:
+                cand = f"{cand}-{len(cur_item_ids)}"
+            cur_item_ids.add(cand)
+            return cand
+
+        outputs: dict[Any, list[dict[str, Any]]] = {}
         for record in objs:
             payload = record.get("payload")
             if record.get("type") == "response_item" and isinstance(payload, dict) and payload.get("call_id"):
@@ -1520,26 +1721,75 @@ def merge_codex_state5_and_history_batch(
             if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
                 p = obj["payload"]
                 pt = str(p.get("type") or "")
-                if pt in {"reasoning", "function_call", "custom_tool_call", "web_search_call"}:
+                if pt in {"reasoning", "function_call", "custom_tool_call", "web_search_call", "webSearch"}:
                     if pt == "reasoning":
-                        item = {"type": "reasoning", "id": p.get("id") or f"rs_{uuid.uuid4().hex}",
-                                "summary": _reasoning_strings(p.get("summary")),
-                                "content": _reasoning_strings(p.get("content"))}
-                    elif pt == "web_search_call":
-                        item = {**p, "type": "dynamicToolCall", "id": p.get("id") or str(uuid.uuid4())}
+                        item = {
+                            "type": "reasoning",
+                            "id": p.get("id") or f"rs_{uuid.uuid4().hex}",
+                            "summary": _reasoning_strings(p.get("summary")),
+                            "content": _reasoning_strings(p.get("content")),
+                        }
+                    elif pt in {"web_search_call", "webSearch"}:
+                        raw_act = p.get("action")
+                        ws_query = str(
+                            p.get("query")
+                            if isinstance(p.get("query"), str) and p.get("query")
+                            else (
+                                raw_act.get("query")
+                                if isinstance(raw_act, dict) and isinstance(raw_act.get("query"), str)
+                                else ""
+                            )
+                        )
+                        if isinstance(raw_act, dict):
+                            ws_action: dict[str, Any] | None = dict(raw_act)
+                            if "type" not in ws_action:
+                                ws_action["type"] = "search"
+                            if ws_action.get("type") == "search" and "query" not in ws_action:
+                                ws_action["query"] = ws_query
+                        else:
+                            ws_action = {"type": "search", "query": ws_query} if ws_query else None
+                        item = {
+                            "type": "webSearch",
+                            "id": str(p.get("id") or p.get("call_id") or uuid.uuid4()),
+                            "query": ws_query,
+                            "action": ws_action,
+                        }
                     else:
                         matches = outputs.get(p.get("call_id"))
                         if not matches:
                             continue
                         item = _tool_history_item(p, matches.pop(0), cwd)
                     if cur_turn is None:
-                        turn_id = str(uuid.uuid4())
-                        cur_turn = {"turn_id": turn_id, "rollout_ordinal": idx, "rollout_byte_offset": byte_offsets[idx][0], "rollout_end_ordinal": idx, "rollout_end_byte_offset": byte_offsets[idx][1], "started_at": int(now_ms / 1000), "completed_at": int(now_ms / 1000), "duration_ms": 0, "first_user_item_id": "", "final_agent_item_id": None, "items": []}
-                    cur_turn["items"].append({
-                        "item_id": item["id"], "rollout_ordinal": idx, "created_at_ms": now_ms,
-                        "started_at_ms": now_ms, "completed_at_ms": now_ms, "item_type": item["type"],
-                        "item_json": json.dumps(item, ensure_ascii=False),
-                    })
+                        turn_id = _alloc_turn_id(None)
+                        cur_item_ids = set()
+                        cur_turn = {
+                            "turn_id": turn_id,
+                            "rollout_ordinal": idx,
+                            "rollout_byte_offset": byte_offsets[idx][0],
+                            "rollout_end_ordinal": idx,
+                            "rollout_end_byte_offset": byte_offsets[idx][1],
+                            "started_at": int(now_ms / 1000),
+                            "completed_at": int(now_ms / 1000),
+                            "duration_ms": 0,
+                            "first_user_item_id": "",
+                            "final_agent_item_id": None,
+                            "items": [],
+                        }
+                    uniq_iid = _alloc_item_id(item.get("id"))
+                    item["id"] = uniq_iid
+                    cur_turn["rollout_end_ordinal"] = idx
+                    cur_turn["rollout_end_byte_offset"] = byte_offsets[idx][1]
+                    cur_turn["items"].append(
+                        {
+                            "item_id": uniq_iid,
+                            "rollout_ordinal": idx,
+                            "created_at_ms": now_ms,
+                            "started_at_ms": now_ms,
+                            "completed_at_ms": now_ms,
+                            "item_type": item["type"],
+                            "item_json": json.dumps(item, ensure_ascii=False),
+                        }
+                    )
                 continue
             if obj.get("type") != "event_msg" or not isinstance(obj.get("payload"), dict):
                 continue
@@ -1547,7 +1797,10 @@ def merge_codex_state5_and_history_batch(
             pt = p.get("type")
             start_b, end_b = byte_offsets[idx]
             if pt == "task_started":
-                turn_id = str(p.get("turn_id") or uuid.uuid4())
+                if cur_turn is not None and cur_turn["items"]:
+                    turns.append(cur_turn)
+                turn_id = _alloc_turn_id(p.get("turn_id"))
+                cur_item_ids = set()
                 started_at = int(p.get("started_at") or (now_ms // 1000))
                 cur_turn = {
                     "turn_id": turn_id,
@@ -1562,12 +1815,30 @@ def merge_codex_state5_and_history_batch(
                     "final_agent_item_id": None,
                     "items": [],
                 }
-            elif pt == "item_completed" and cur_turn is not None and isinstance(p.get("item"), dict):
+            elif pt == "item_completed" and isinstance(p.get("item"), dict):
+                if cur_turn is None:
+                    turn_id = _alloc_turn_id(p.get("turn_id"))
+                    cur_item_ids = set()
+                    cur_turn = {
+                        "turn_id": turn_id,
+                        "rollout_ordinal": idx,
+                        "rollout_byte_offset": start_b,
+                        "rollout_end_ordinal": idx,
+                        "rollout_end_byte_offset": end_b,
+                        "started_at": int(now_ms // 1000),
+                        "completed_at": int(now_ms // 1000),
+                        "duration_ms": 0,
+                        "first_user_item_id": "",
+                        "final_agent_item_id": None,
+                        "items": [],
+                    }
                 it = p["item"]
                 itype = it.get("type")
-                it_id = str(it.get("id") or uuid.uuid4())
+                it_id = _alloc_item_id(it.get("id"))
                 s_ms = int(p.get("started_at_ms") or now_ms)
                 c_ms = int(p.get("completed_at_ms") or s_ms)
+                cur_turn["rollout_end_ordinal"] = idx
+                cur_turn["rollout_end_byte_offset"] = end_b
                 if itype == "UserMessage":
                     text_val = "".join(str(c.get("text") or "") for c in (it.get("content") or []) if isinstance(c, dict))
                     if not first_user and text_val:
@@ -1615,7 +1886,8 @@ def merge_codex_state5_and_history_batch(
                 cur_turn["duration_ms"] = int(p.get("duration_ms") or 0)
                 turns.append(cur_turn)
                 cur_turn = None
-        if cur_turn is not None:
+                cur_item_ids = set()
+        if cur_turn is not None and (cur_turn["items"] or not turns):
             turns.append(cur_turn)
 
         parsed_entries.append({
@@ -1652,7 +1924,11 @@ def merge_codex_state5_and_history_batch(
                 if attached and {"scope", "key", "value"} <= {
                     r[1] for r in conn.execute("PRAGMA desktop.table_info(settings)")
                 }:
-                    settings = _CodexGlobalState(conn, home)
+                    settings = _CodexGlobalState(
+                        conn,
+                        home,
+                        default_account_id=profile.get("creator_account_id"),
+                    )
                 roots = {}
                 paths = {}
                 if "project_roots" in schema:
@@ -1671,11 +1947,33 @@ def merge_codex_state5_and_history_batch(
                     sm = ent["meta"]
                     tid = ent["thread_id"]
                     existing = {}
-                    fields = [k for k in ("project_id", "thread_section_id") if k in cols]
+                    fields = [
+                        k
+                        for k in ("project_id", "thread_section_id", "creator_account_id", "creator_user_id")
+                        if k in cols
+                    ]
                     if fields:
                         row = conn.execute(f"SELECT {','.join(fields)} FROM threads WHERE id=?", (tid,)).fetchone()
                         if row:
                             existing = dict(zip(fields, row))
+                    eff_acct_id = (
+                        str(
+                            existing.get("creator_account_id")
+                            or sm.get("creator_account_id")
+                            or profile.get("creator_account_id")
+                            or ""
+                        ).strip()
+                        or None
+                    )
+                    eff_user_id = (
+                        str(
+                            existing.get("creator_user_id")
+                            or sm.get("creator_user_id")
+                            or profile.get("creator_user_id")
+                            or ""
+                        ).strip()
+                        or None
+                    )
                     source_pid = str(sm.get("project_id") or "").strip()
                     root = _normalize_codex_project_path(ent["cwd"])
                     if not root and source_pid:
@@ -1746,17 +2044,43 @@ def merge_codex_state5_and_history_batch(
                             settings.project(
                                 tid, matched_pid, legacy, names.get(matched_pid) or pname, root, now_ms
                             )
-                    incoming = str(sm.get("section_id") or "").strip()
-                    section_id = existing.get("thread_section_id") or incoming
-                    section_name = _readable_section_name(sm.get("section_name")) if section_id == incoming else ""
-                    if section_id and "thread_sections" in schema:
-                        if section_name:
+                    existing_sec_id = str(existing.get("thread_section_id") or "").strip()
+                    incoming_sec_id = str(sm.get("section_id") or sm.get("group_id") or "").strip()
+                    incoming_sec_name = _readable_section_name(sm.get("section_name") or sm.get("group_title"))
+                    section_id = ""
+                    section_name = ""
+
+                    if existing_sec_id and "thread_sections" in schema:
+                        row = conn.execute(
+                            "SELECT name FROM thread_sections WHERE id=?",
+                            (existing_sec_id,),
+                        ).fetchone()
+                        existing_sec_name = _readable_section_name(row[0]) if row else ""
+                        if existing_sec_name or incoming_sec_name:
+                            section_id = existing_sec_id
+                            section_name = existing_sec_name or incoming_sec_name
+
+                    if not section_id and incoming_sec_name:
+                        section_name = incoming_sec_name
+                        if "thread_sections" in schema:
                             by_name = conn.execute(
-                                "SELECT id FROM thread_sections WHERE lower(name) = lower(?)",
+                                "SELECT id, name FROM thread_sections WHERE lower(trim(name)) = lower(?)",
                                 (section_name,),
                             ).fetchone()
-                            if by_name and by_name[0] and not existing.get("thread_section_id"):
+                            if by_name and by_name[0]:
                                 section_id = str(by_name[0])
+                                section_name = _readable_section_name(by_name[1]) or section_name
+                        if not section_id and settings:
+                            section_id = settings.resolve_local_section_id(
+                                incoming_sec_id,
+                                section_name,
+                                eff_acct_id,
+                            )
+                        if not section_id:
+                            section_id = incoming_sec_id or _deterministic_codex_section_id(section_name)
+
+                    if section_id and section_name:
+                        if "thread_sections" in schema:
                             _insert_codex_row(
                                 conn,
                                 "thread_sections",
@@ -1765,13 +2089,11 @@ def merge_codex_state5_and_history_batch(
                                 "ON CONFLICT(id) DO UPDATE SET name = CASE WHEN excluded.name != '' AND excluded.name != excluded.id "
                                 "THEN excluded.name ELSE thread_sections.name END",
                             )
-                        else:
-                            row = conn.execute(
-                                "SELECT name FROM thread_sections WHERE id=?", (section_id,)
-                            ).fetchone()
-                            section_name = _readable_section_name(row[0]) if row else ""
-                    if section_id and settings:
-                        settings.section(tid, section_id, section_name)
+                        if settings:
+                            settings.section(tid, section_id, section_name, creator_account_id=eff_acct_id)
+                    else:
+                        section_id = ""
+                        section_name = ""
                     sec = now_ms // 1000
                     col_vals: dict[str, Any] = {
                         "id": ent["thread_id"],
@@ -1800,18 +2122,19 @@ def merge_codex_state5_and_history_batch(
                     }
                     if matched_pid:
                         col_vals["project_id"] = matched_pid
-                    if section_id:
-                        col_vals["thread_section_id"] = section_id
-                        col_vals["section_entered_at_ms"] = now_ms
-                        if {"thread_section_id", "section_position"} <= cols:
-                            col_vals["section_position"] = conn.execute(
-                                "SELECT COALESCE(MAX(section_position), -1)+1 FROM threads WHERE thread_section_id=?",
-                                (section_id,),
-                            ).fetchone()[0]
-                    if profile["creator_user_id"]:
-                        col_vals["creator_user_id"] = profile["creator_user_id"]
-                    if profile["creator_account_id"]:
-                        col_vals["creator_account_id"] = profile["creator_account_id"]
+                    if section_id and section_name and ("thread_sections" in schema or "thread_section_id" in cols):
+                        if "thread_sections" in schema:
+                            col_vals["thread_section_id"] = section_id
+                            col_vals["section_entered_at_ms"] = now_ms
+                            if {"thread_section_id", "section_position"} <= cols:
+                                col_vals["section_position"] = conn.execute(
+                                    "SELECT COALESCE(MAX(section_position), -1)+1 FROM threads WHERE thread_section_id=?",
+                                    (section_id,),
+                                ).fetchone()[0]
+                    if eff_user_id:
+                        col_vals["creator_user_id"] = eff_user_id
+                    if eff_acct_id:
+                        col_vals["creator_account_id"] = eff_acct_id
                     refresh = {
                         "rollout_path",
                         "updated_at",

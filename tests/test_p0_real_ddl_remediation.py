@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Iterator
 
@@ -364,6 +366,7 @@ CREATE TABLE workspaces (
 );
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
     workspace_path TEXT NOT NULL,
     cwd TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -1099,7 +1102,8 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     with _open_db(vscdb) as c:
         item_row = c.execute("SELECT value FROM ItemTable WHERE key = 'composer.composerData'").fetchone()
         assert item_row is not None
-        cdoc = json.loads(item_row[0])
+        assert isinstance(item_row[0], bytes), f"Expected BLOB bytes in ItemTable, got {type(item_row[0])}"
+        cdoc = json.loads(item_row[0].decode("utf-8"))
         assert len(cdoc["allComposers"]) == 1
 
     # Dry-run refuse pre-flight MUST detect collision in state.vscdb BEFORE writing!
@@ -1124,18 +1128,19 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     with _open_db(wb_db) as c:
         c.executescript(REAL_WORKBUDDY_42COL_DDL)
         c.execute(
-            "INSERT INTO sessions(id, workspace_path, cwd, title, status, created_at, updated_at, model, group_id, group_title, space_id) "
-            "VALUES ('wb-existing', ?, ?, 'Native Title', 'completed', 1700000000000, 1700000000000, 'claude-opus-5-5', 'grp-orig', 'Orig Group', 'space-9')",
+            "INSERT INTO sessions(id, user_id, workspace_path, cwd, title, status, created_at, updated_at, model, group_id, group_title, space_id) "
+            "VALUES ('wb-existing', 'uid-native', ?, ?, 'Native Title', 'completed', 1700000000000, 1700000000000, 'claude-opus-5-5', 'grp-orig', 'Orig Group', 'space-9')",
             (str(ws), str(ws)),
         )
+    # Real ON CONFLICT(id) DO UPDATE execution via on_collision='overwrite' preserves native columns while updating timestamp!
     merge_workbuddy_sessions_batch(
         wb_db,
-        [{"id": "wb-existing", "cwd": str(ws), "title": "Overwrite Attempt", "model": "auto"}],
-        on_collision="skip",
+        [{"id": "wb-existing", "cwd": str(ws), "title": "Overwrite Attempt", "model": "auto", "updatedAt": 1700000555000}],
+        on_collision="overwrite",
     )
     with _open_db(wb_db) as c:
-        row = c.execute("SELECT title, model, group_id, space_id, created_at FROM sessions WHERE id = 'wb-existing'").fetchone()
-        assert row == ("Native Title", "claude-opus-5-5", "grp-orig", "space-9", 1700000000000)
+        row = c.execute("SELECT title, model, group_id, space_id, created_at, updated_at, user_id FROM sessions WHERE id = 'wb-existing'").fetchone()
+        assert row == ("Native Title", "claude-opus-5-5", "grp-orig", "space-9", 1700000000000, 1700000555000, "uid-native")
 
     b_wb = tmp_path / "bundle-wb"
     write_bundle([graph], target="workbuddy", cwd=ws, out=b_wb)
@@ -1170,3 +1175,677 @@ def test_p1_honest_loss_items_matrix_cursor_workbuddy_pi_and_db_collision_prefli
     tx_pi = apply_bundle(b_pi, target_root=pi_agent_root, apply=True)
     assert tx_pi["post_write_verification"]["ok"] is True
     assert not (pi_agent_root / "agent").exists(), "Double agent/agent/ path bug regressed!"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PR #26 Round 1 Chief Auditor Regression Suite (4 P0 + 7 P1 + 4 P2)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_pr26_r1_p0_v1_v7_and_claude3p_fences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P0-1 (unconditional V1 fence across ALL lanes), P0-2 (V7 Tier-C bypass hardening), P0-3 (3P plugin-cache/skills-plugin exclusion), and P1-6 (matrix.py t3code)."""
+    from nexus_memory.antigravity_native import write_antigravity_native_conversation
+    from nexus_memory.claude_desktop_3p import discover_claude_desktop_scope_dirs
+    from nexus_memory.harnesses_extended import merge_kiro_sessions_batch
+    from nexus_memory.matrix import HARNESS_BY_ID
+    from nexus_memory.security import assert_not_live_t3_userdata_path, assert_tier_c_live_guard, get_real_user_home_dirs
+
+    ws = tmp_path / "ws-r1"
+    ws.mkdir()
+    graph = _rich_graph(ws, source_id="r1-fence-test")
+
+    real_homes = get_real_user_home_dirs()
+    assert real_homes, "Expected at least one real user home"
+    real_home = real_homes[-1]  # OS passwd home on POSIX / user home on Windows
+    live_ag_acp = real_home / ".t3" / "userdata" / "providers" / "antigravity" / "abc123" / "antigravity-acp"
+
+    # P0-1: antigravity bundle targeting live ~/.t3/userdata/providers/antigravity/... MUST be refused in BOTH dry-run & apply
+    b_ag = tmp_path / "bundle-ag-v1"
+    write_bundle([graph], target="antigravity", cwd=ws, out=b_ag)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        apply_bundle(b_ag, target_root=live_ag_acp, apply=False)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        apply_bundle(b_ag, target_root=live_ag_acp, apply=True)
+
+    # P0-1: --claude-dir, --tx-dir, write_bundle(out=...), and write_antigravity_native_conversation inside live ~/.t3/userdata/ MUST ALL be refused
+    b_cc = tmp_path / "bundle-cc-v1"
+    write_bundle([graph], target="claude-code", cwd=ws, out=b_cc)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        apply_bundle(b_cc, target_root=tmp_path / "cc-ok", claude_dir=live_ag_acp, apply=False)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        apply_bundle(b_cc, target_root=tmp_path / "cc-ok", tx_dir=live_ag_acp / "tx", apply=False)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        write_bundle([graph], target="claude-code", cwd=ws, out=live_ag_acp / "bundle")
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        write_antigravity_native_conversation(
+            live_ag_acp, conv_id="c-v1", title="Blocked", workspace=str(ws), turns=[], now_ms=1700000000000
+        )
+
+    # P0-1 + P0-2: Even when HOME="" (Path.home() may raise RuntimeError) or HOME="/tmp/fake", OS passwd home is STILL protected!
+    if os.name != "nt":
+        monkeypatch.setenv("HOME", "")
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            assert_not_live_t3_userdata_path(live_ag_acp)
+        with pytest.raises(PermissionError, match="Tier-C"):
+            assert_tier_c_live_guard("windsurf", real_home / ".codeium" / "windsurf", allow_experimental=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+        with pytest.raises(PermissionError, match="Tier-C"):
+            assert_tier_c_live_guard("windsurf", real_home / ".codeium" / "windsurf", allow_experimental=False)
+
+    # P0-2: ~/pytest-project/.warp and ~/nexus-sandbox-work/.warp MUST NOT be falsely exempted!
+    with pytest.raises(PermissionError, match="Tier-C"):
+        assert_tier_c_live_guard("warp-oz", real_home / "pytest-project" / ".warp", allow_experimental=False)
+    with pytest.raises(PermissionError, match="Tier-C"):
+        assert_tier_c_live_guard("warp-oz", real_home / "nexus-sandbox-work" / ".warp", allow_experimental=False)
+
+    # P0-2: dry-run apply_bundle(apply=False) & merge_kiro_sessions_batch enforce Tier-C live-home guard
+    b_ws = tmp_path / "bundle-ws-v7"
+    write_bundle([graph], target="windsurf", cwd=ws, out=b_ws)
+    with pytest.raises(PermissionError, match="Tier-C"):
+        apply_bundle(b_ws, target_root=real_home / ".codeium" / "windsurf", apply=False, allow_experimental=False)
+    with pytest.raises(PermissionError, match="Tier-C"):
+        merge_kiro_sessions_batch(real_home / ".kiro" / "data.sqlite3", [], allow_experimental=False)
+
+    # P0-3: Claude Desktop 3P scope discovery MUST exclude plugin-cache/* and skills-plugin/*
+    c3p_root = tmp_path / "Claude-3p"
+    lam = c3p_root / "local-agent-mode-sessions"
+    (lam / "plugin-cache" / "3420b44c").mkdir(parents=True)
+    (lam / "skills-plugin" / "383695e3-e1c9-46a9-abb4-aa4c4c944314").mkdir(parents=True)
+    (lam / "skills-plugin" / "00000000-0000-4000-8000-000000000001").mkdir(parents=True)
+    real_scope = lam / "03977648-0f7b-45e1-a178-41ac0088a722" / "383695e3-e1c9-46a9-abb4-aa4c4c944314"
+    real_scope.mkdir(parents=True)
+    discovered = discover_claude_desktop_scope_dirs(c3p_root, subdir="local-agent-mode-sessions")
+    assert discovered == [real_scope], f"Unexpected scope dirs: {discovered}"
+
+    # P1-6: matrix.py t3code descriptor is consistent with V1 live read-only policy
+    t3_desc = HARNESS_BY_ID["t3code"]
+    assert t3_desc.tier == "read_only"
+    assert t3_desc.write_supported is False
+    assert t3_desc.native_sections is False
+    assert "read-only" in t3_desc.notes.lower()
+
+
+def test_pr26_r1_p0_claude_list_blocks_four_targets_and_opencode(tmp_path: Path) -> None:
+    """Verify P0-4 (Claude list-content blocks across Antigravity, T3 Code, live_bridge, Pi), P1-4 (FTS/lineage/project isolation), P1-5, P2-2, and P2-4."""
+    from nexus_memory.claude_code import build_native_sessions, parse_claude_code_session
+    from nexus_memory.claude_desktop_3p import build_desktop_3p_code_sessions
+    from nexus_memory.ecosystem import (
+        build_antigravity_sessions,
+        build_opencode_sessions,
+        build_pi_session,
+        parse_antigravity_transcript,
+        parse_pi_session,
+    )
+    from nexus_memory.harnesses_extended import build_t3code_sessions, merge_t3code_threads_batch
+    from nexus_memory.live_bridge import export_canonical_sqlite_to_graphs, import_graphs_to_canonical_sqlite
+
+    ws = tmp_path / "ws-claude-rich"
+    ws.mkdir()
+
+    # Build a real 6-event Claude Code JSONL containing:
+    # 1. user text
+    # 2. assistant [thinking, tool_use] (no text!)
+    # 3. user [tool_result] (pure tool result)
+    # 4. assistant [tool_use] (tool_use-only turn!)
+    # 5. user [tool_result, text] (mixed tool_result + user text, with >4000 char tool output!)
+    # 6. assistant [text]
+    long_output = "OUT_" + ("x" * 4500)
+    cc_file = tmp_path / "claude-rich-src.jsonl"
+    cc_records = [
+        {
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": None,
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:00Z",
+            "message": {"role": "user", "content": "Inspect repo status"},
+        },
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:01Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "PRIVATE_CHAIN_OF_THOUGHT_SECRET"},
+                    {"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "git status"}},
+                ],
+                "stop_reason": "tool_use",
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a1",
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:02Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "On branch main"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "parentUuid": "u2",
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:03Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_02", "name": "Read", "input": {"path": "README.md"}}],
+                "stop_reason": "tool_use",
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u3",
+            "parentUuid": "a2",
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:04Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_02", "content": long_output},
+                    {"type": "text", "text": "Now summarize it"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a3",
+            "parentUuid": "u3",
+            "sessionId": "cc-rich-001",
+            "cwd": str(ws),
+            "timestamp": "2026-12-13T10:00:05Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "All checks look clean."}]},
+        },
+    ]
+    cc_file.write_bytes(encode_jsonl(cc_records))
+    g_cc = parse_claude_code_session(cc_file)
+    g_cc = ConversationGraph(
+        source_format=g_cc.source_format,
+        source_id=g_cc.source_id,
+        title="Rich Claude List Blocks",
+        workspace=str(ws),
+        nodes=g_cc.nodes,
+        root_ids=g_cc.root_ids,
+        active_node_id=g_cc.active_node_id,
+        metadata={
+            **g_cc.metadata,
+            "section_name": "SecNameOnly",
+            "parent_session_id": "parent-sess-99",
+            "root_session_id": "root-sess-01",
+            "relation_kind": "subagent",
+        },
+        raw_source=g_cc.raw_source,
+    )
+
+    # 1. Antigravity: NO private thinking leaked to PLANNER_RESPONSE, NO tool_result as <USER_REQUEST>, tool_use-only kept, honest LossItem emitted!
+    ag_sessions, ag_losses = build_antigravity_sessions(g_cc, cwd=ws)
+    ag_recs = ag_sessions[0]["records"]
+    planner_texts = [r["content"] for r in ag_recs if r.get("type") == "PLANNER_RESPONSE"]
+    user_texts = [r["content"] for r in ag_recs if r.get("type") == "USER_INPUT"]
+    tool_calls = [r for r in ag_recs if r.get("type") == "TOOL_CALL"]
+    tool_results = [r for r in ag_recs if r.get("type") == "TOOL_RESULT"]
+    thinkings = [r for r in ag_recs if r.get("type") == "THINKING"]
+    assert not any("PRIVATE_CHAIN_OF_THOUGHT_SECRET" in t for t in planner_texts)
+    assert any("PRIVATE_CHAIN_OF_THOUGHT_SECRET" in r["content"] for r in thinkings)
+    assert not any("On branch main" in t for t in user_texts), "tool_result leaked as fake <USER_REQUEST>!"
+    assert {r["call_id"] for r in tool_calls} == {"toolu_01", "toolu_02"}
+    assert {r["call_id"] for r in tool_results} == {"toolu_01", "toolu_02"}
+    assert any(l.get("feature") == "tool_calls_and_results" for l in ag_losses)
+    ag_tfile = tmp_path / "ag-rt" / "brain" / "c1" / ".system_generated" / "logs" / "transcript.jsonl"
+    ag_tfile.parent.mkdir(parents=True)
+    ag_tfile.write_bytes(encode_jsonl(ag_recs))
+    ag_rt = parse_antigravity_transcript(ag_tfile.parents[2])
+    assert any(n.role == "tool_call" for n in ag_rt.nodes)
+    assert any(n.role == "tool_result" for n in ag_rt.nodes)
+    assert not any(n.role == "user" and "On branch main" in n.text for n in ag_rt.nodes)
+
+    # 2. T3 Code: preserves real callId/toolName/input/arguments/output, includes pullRequests:[], refuses 'pending' run
+    t3_sessions, _ = build_t3code_sessions(g_cc, cwd=ws)
+    t3_db = tmp_path / "t3-r1" / "userdata" / "statev2.sqlite"
+    merge_t3code_threads_batch(t3_db, [t3_sessions[0]["payload"]])
+    with _open_db(t3_db) as c:
+        tp = json.loads(c.execute("SELECT payload_json FROM orchestration_v2_projection_threads").fetchone()[0])
+        assert tp["pullRequests"] == []
+        items = [json.loads(r[0]) for r in c.execute("SELECT payload_json FROM orchestration_v2_projection_turn_items ORDER BY ordinal")]
+        cmd_items = [it for it in items if it["type"] in {"command_execution", "dynamic_tool"} and it.get("callId") in {"toolu_01", "toolu_02"}]
+        assert len(cmd_items) >= 4
+        assert any(it.get("toolName") == "Bash" and it.get("input", {}).get("command") == "git status" for it in cmd_items)
+        assert any(it.get("toolName") == "Read" and it.get("callId") == "toolu_02" for it in cmd_items)
+        # Active-run guard MUST also block 'pending' status!
+        tid = tp["id"]
+        c.execute(
+            "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, payload_json) "
+            "VALUES ('run-pend', ?, 1, 'claudeAgent', 'pending', '2026-12-13T10:00:10Z', '{}')",
+            (tid,),
+        )
+    with pytest.raises(RuntimeError, match="active run"):
+        merge_t3code_threads_batch(t3_db, [t3_sessions[0]["payload"]], on_collision="skip")
+
+    # 3. LiveBridge: preserves Claude list tool_use, populates session_events_fts (MATCH), lineage, section_name-only, and isolates /a/app vs /b/app
+    canon_db = tmp_path / "canonical.sqlite"
+    with _open_db(canon_db) as c:
+        c.executescript(REAL_RUST_CANONICAL_DDL)
+        c.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts "
+            "USING fts5(session_id UNINDEXED, event_id UNINDEXED, role UNINDEXED, content_text)"
+        )
+    ws_a = tmp_path / "a" / "app"
+    ws_b = tmp_path / "b" / "app"
+    ws_a.mkdir(parents=True)
+    ws_b.mkdir(parents=True)
+    g_a = _rich_graph(ws_a, source_id="same-base-a")
+    g_b = _rich_graph(ws_b, source_id="same-base-b")
+    import_graphs_to_canonical_sqlite(canon_db, [g_cc, g_a, g_b])
+    with _open_db(canon_db) as c:
+        ev_rows = c.execute("SELECT event_json FROM session_events WHERE session_id = 'cc-rich-001'").fetchall()
+        payloads_txt = json.dumps([r[0] for r in ev_rows])
+        assert "toolu_01" in payloads_txt and "toolu_02" in payloads_txt, "Empty-text Claude tool_use dropped in live_bridge!"
+        fts_hits = c.execute("SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH 'Inspect'").fetchall()
+        assert any(r[0] == "cc-rich-001" for r in fts_hits), "session_events_fts not populated!"
+        srow = c.execute("SELECT parent_session_id, root_session_id, relation_kind FROM sessions WHERE session_id = 'cc-rich-001'").fetchone()
+        assert srow == ("parent-sess-99", "root-sess-01", "subagent")
+        sec_rows = c.execute("SELECT name FROM section_groups").fetchall()
+        assert any(r[0] == "SecNameOnly" for r in sec_rows)
+        proj_roots = {r[0] for r in c.execute("SELECT canonical_root_path FROM projects").fetchall()}
+        assert str(ws_a.resolve()) in proj_roots and str(ws_b.resolve()) in proj_roots
+    exported = export_canonical_sqlite_to_graphs(canon_db)
+    exp_cc = next(g for g in exported if g.source_id == "cc-rich-001")
+    assert exp_cc.metadata.get("parent_session_id") == "parent-sess-99"
+    assert exp_cc.metadata.get("root_session_id") == "root-sess-01"
+
+    # 4. Pi: preserves exact id/name/arguments and matching toolCallId across round-trip!
+    pi_sessions, _ = build_pi_session(g_cc, cwd=ws)
+    pi_recs = pi_sessions[0]["records"]
+    pi_calls = [
+        blk
+        for r in pi_recs
+        if r.get("type") == "message" and r["message"]["role"] == "assistant"
+        for blk in (r["message"].get("content") or [])
+        if isinstance(blk, dict) and blk.get("type") == "toolCall"
+    ]
+    pi_results = [r["message"] for r in pi_recs if r.get("type") == "message" and r["message"]["role"] == "toolResult"]
+    assert {c["id"] for c in pi_calls} == {"toolu_01", "toolu_02"}
+    assert {c["name"] for c in pi_calls} == {"Bash", "Read"}
+    assert {r["toolCallId"] for r in pi_results} == {"toolu_01", "toolu_02"}
+    pi_file = tmp_path / "pi-r1.jsonl"
+    pi_file.write_bytes(encode_jsonl(pi_recs))
+    pi_rt = parse_pi_session(pi_file)
+    assert any(
+        n.role == "tool_call" and isinstance(n.content, dict) and n.content.get("call_id") == "toolu_01" and n.content.get("name") == "Bash"
+        for n in pi_rt.nodes
+    )
+    assert any(
+        n.role == "tool_result" and isinstance(n.content, dict) and n.content.get("call_id") == "toolu_01"
+        for n in pi_rt.nodes
+    )
+
+    # 5. OpenCode (P2-4): mixed user(tool_result + text) keeps BOTH tool output AND user text, and emits tool_output_truncation LossItem!
+    oc_sessions, oc_losses = build_opencode_sessions(g_cc, cwd=ws)
+    oc_msgs = oc_sessions[0]["payload"]["messages"]
+    assert any(
+        p.get("type") == "tool" and p.get("callID") == "toolu_02" and "OUT_" in str((p.get("state") or {}).get("output") or "")
+        for m in oc_msgs
+        for p in (m.get("content") if isinstance(m.get("content"), list) else [])
+    )
+    assert any(
+        m.get("type") == "user" and "Now summarize it" in str(m.get("text") or "")
+        for m in oc_msgs
+    )
+    assert any(l.get("feature") == "tool_output_truncation" for l in oc_losses)
+
+    # 6. P1-5 (Claude _node_blocks explicit None/"" fallback) + P2-2 (Claude & 3P-Code sidebar_section_group LossItem)
+    none_nodes = (
+        MessageNode("n1", None, ("n2",), "user", "hi", "2026-12-13T10:00:00Z", "hi", {}),
+        MessageNode(
+            "n2",
+            "n1",
+            ("n3",),
+            "tool_call",
+            "",
+            "2026-12-13T10:00:01Z",
+            {"id": "", "call_id": "call_fb_1", "name": "Bash", "input": None, "arguments": {"command": "echo hi"}},
+            {},
+            event_type="tool_use",
+        ),
+        MessageNode(
+            "n3",
+            "n2",
+            ("n4",),
+            "tool_result",
+            "",
+            "2026-12-13T10:00:02Z",
+            {"tool_use_id": "", "call_id": "call_fb_1", "content": None, "output": "hi"},
+            {},
+            event_type="tool_result",
+            parent_tool_use_id="call_fb_1",
+        ),
+        MessageNode("n4", "n3", (), "assistant", "done", "2026-12-13T10:00:03Z", "done", {}),
+    )
+    g_none = ConversationGraph(
+        source_format="seed",
+        source_id="none-fb",
+        title="None Fallback",
+        workspace=str(ws),
+        nodes=none_nodes,
+        root_ids=("n1",),
+        active_node_id="n4",
+        metadata={"section_name": "LostSection"},
+        raw_source={},
+    )
+    cc_out, cc_losses = build_native_sessions(g_none, cwd=ws)
+    cc_blocks = [
+        blk
+        for rec in cc_out[0]["records"]
+        if isinstance(rec.get("message", {}).get("content"), list)
+        for blk in rec["message"]["content"]
+    ]
+    assert any(b.get("type") == "tool_use" and b.get("id") == "call_fb_1" and b.get("input") == {"command": "echo hi"} for b in cc_blocks)
+    assert any(b.get("type") == "tool_result" and b.get("tool_use_id") == "call_fb_1" and b.get("content") == "hi" for b in cc_blocks)
+    assert any(l.get("feature") == "sidebar_section_group" for l in cc_losses)
+    _, c3p_losses = build_desktop_3p_code_sessions(g_none, cwd=ws)
+    assert any(l.get("feature") == "sidebar_section_group" for l in c3p_losses)
+
+
+def test_pr26_r1_p1_codex_antigravity_tx_atomic_and_renames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P1-1 (Codex 7-acct isolation, webSearch, section_name-only, task_started flush), P1-2 (AG app_storage backup, ghost group_id, <cid>.db refuse/rename), P1-3 (atomic rollback & pre-validate), P1-7 (Pi skills, OpenCode & 3P-Code rename), and P2-3 (URI encoding & corrupt DB error)."""
+    from nexus_memory.antigravity_native import (
+        resolve_or_register_antigravity_project,
+        upsert_antigravity_conversation_group,
+        write_antigravity_native_conversation,
+    )
+    from nexus_memory.codex import build_codex_rollouts, merge_codex_state5_and_history_batch
+    from nexus_memory.model import ResourceBundle, SkillRecord
+    from nexus_memory.security import sqlite_readonly_uri
+    from nexus_memory.transaction import _detect_db_merge_collisions
+
+    ws = tmp_path / "ws-p1"
+    ws.mkdir()
+
+    # ── P1-1: Codex 7-account isolation, hostSectionIds.local preservation, section_name-only, webSearch, pre-task_started flush ──
+    codex_home = tmp_path / "codex-7acct"
+    codex_home.mkdir()
+    with _open_db(codex_home / "state_5.sqlite") as c:
+        c.executescript(REAL_CODEX_STATE5_DDL)
+        c.execute("INSERT INTO thread_sections(id, name, appearance) VALUES ('native-sec-1', 'Release Alpha', NULL)")
+    with _open_db(codex_home / "thread_history_1.sqlite") as c:
+        c.executescript(REAL_CODEX_HISTORY1_DDL)
+    with _open_db(codex_home / ".codex-global-state.sqlite") as c:
+        c.executescript(REAL_CODEX_GLOBAL_STATE_DDL)
+        # Seed 7 accounts in sidebar-custom-sections-v3; account 'acct-2' owns existing native section!
+        acct_map = {}
+        for i in range(1, 8):
+            aid = f"acct-{i}"
+            acct_map[aid] = (
+                {
+                    "sections": [
+                        {
+                            "id": "custom-ui-id",
+                            "name": "Release Alpha",
+                            "itemKeys": [],
+                            "hostSectionIds": {"local": "native-sec-1"},
+                        }
+                    ],
+                    "sectionOrder": ["custom:custom-ui-id"],
+                    "threadHostIds": {},
+                }
+                if i == 2
+                else {"sections": [], "sectionOrder": [], "threadHostIds": {}}
+            )
+        c.execute(
+            "INSERT INTO settings(scope, key, value) VALUES ('electron-owner-atoms:owner-test', 'sidebar-custom-sections-v3', ?)",
+            (json.dumps(acct_map),),
+        )
+
+    # Graph with section_name-only (different case!) + creator_account_id='acct-2' + web_search_call + pre-task_started turn
+    g_sec = _rich_graph(ws, source_id="cx-7acct", section_id=None, section_name="release alpha")
+    g_sec = ConversationGraph(
+        source_format=g_sec.source_format,
+        source_id=g_sec.source_id,
+        title=g_sec.title,
+        workspace=g_sec.workspace,
+        nodes=g_sec.nodes,
+        root_ids=g_sec.root_ids,
+        active_node_id=g_sec.active_node_id,
+        metadata={**g_sec.metadata, "creator_account_id": "acct-2"},
+        raw_source=g_sec.raw_source,
+    )
+    cx_rollouts, cx_losses = build_codex_rollouts(g_sec, cwd=ws)
+    assert not any(l.get("feature") == "sidebar_section_group" for l in cx_losses), "False Codex section LossItem!"
+    rpath = codex_home / "sessions" / "2026" / "12" / "13" / "rollout-2026-12-13T10-00-00-019d0000-0000-7000-8000-000000000777.jsonl"
+    rpath.parent.mkdir(parents=True)
+    # Inject a pre-task_started user_message AND a web_search_call record to test P1-1(c) & P2-4!
+    extra_records = list(cx_rollouts[0]["records"])
+    extra_records.insert(
+        1,
+        {
+            "timestamp": "2026-12-13T09:59:59Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {"type": "UserMessage", "id": "pre-u1", "content": [{"type": "text", "text": "Pre-task-started message"}]},
+            },
+        },
+    )
+    extra_records.insert(
+        2,
+        {
+            "timestamp": "2026-12-13T10:00:00Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "turn-explicit-1"},
+        },
+    )
+    extra_records.append(
+        {
+            "timestamp": "2026-12-13T10:00:05Z",
+            "type": "response_item",
+            "payload": {"type": "web_search_call", "id": "ws-1", "query": "codex webSearch schema", "action": {"type": "search", "query": "codex webSearch schema"}},
+        }
+    )
+    rpath.write_bytes(encode_jsonl(extra_records))
+    merge_codex_state5_and_history_batch(codex_home, [rpath])
+
+    with _open_db(codex_home / "state_5.sqlite") as c:
+        trow = c.execute("SELECT id, thread_section_id FROM threads").fetchone()
+        assert trow[1] == "native-sec-1", f"Expected case-insensitive reuse of native-sec-1, got {trow}"
+    with _open_db(codex_home / ".codex-global-state.sqlite") as c:
+        all_accts = json.loads(
+            c.execute(
+                "SELECT value FROM settings WHERE scope = 'electron-owner-atoms:owner-test' AND key = 'sidebar-custom-sections-v3'"
+            ).fetchone()[0]
+        )
+        for i in range(1, 8):
+            val = all_accts[f"acct-{i}"]
+            if i == 2:
+                sec = next(s for s in val["sections"] if s["id"] == "custom-ui-id")
+                assert sec["hostSectionIds"]["local"] == "native-sec-1"
+                assert any(trow[0] in k for k in sec["itemKeys"])
+            else:
+                assert val["sections"] == [] and val["sectionOrder"] == [], f"Polluted non-target account acct-{i}!"
+    with _open_db(codex_home / "thread_history_1.sqlite") as c:
+        raw_items = [json.loads(r[0]) for r in c.execute("SELECT item_json FROM thread_items")]
+        assert any(it.get("type") == "webSearch" and it.get("query") == "codex webSearch schema" for it in raw_items)
+        assert not any(it.get("type") == "dynamicToolCall" and it.get("id") == "ws-1" for it in raw_items)
+        assert any(
+            it.get("type") == "userMessage"
+            and any("Pre-task-started message" in str(ct.get("text") or "") for ct in (it.get("content") or []))
+            for it in raw_items
+        ), "Pre-task_started turn was overwritten!"
+
+    # ── P1-2: Antigravity app_storage.json backup/rollback, ghost group_id rejection, <cid>.db refuse/rename, project dedup ──
+    fake_ag_home = tmp_path / "ag-fake-home"
+    ag_root = fake_ag_home / ".gemini" / "antigravity"
+    ag_cfg = fake_ag_home / ".gemini" / "config"
+    ag_cfg.mkdir(parents=True)
+    if sys.platform == "darwin":
+        app_storage = fake_ag_home / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
+    elif sys.platform == "win32":
+        app_storage = fake_ag_home / "AppData" / "Roaming" / "Antigravity" / "app_storage.json"
+    else:
+        app_storage = fake_ag_home / ".config" / "Antigravity" / "app_storage.json"
+    app_storage.parent.mkdir(parents=True)
+    orig_app_storage_bytes = json.dumps({"projectsOrder": "[\"existing-proj\"]"}).encode("utf-8")
+    app_storage.write_bytes(orig_app_storage_bytes)
+
+    # Ghost group_id with empty/UUID section_name MUST return ("", False) and NOT leak into .pbtxt!
+    gid_empty, changed_empty = upsert_antigravity_conversation_group(ag_root, "conv-ghost", group_id="ghost-999", section_name="")
+    assert (gid_empty, changed_empty) == ("", False)
+    write_antigravity_native_conversation(
+        ag_root, conv_id="conv-ghost", title="Ghost Test", workspace=str(ws), turns=[("user", "hi", "2026-12-13T10:00:00Z")], now_ms=1700000000000, group_id="ghost-999", section_name=""
+    )
+    assert "conversation_group_id" not in (ag_root / "annotations" / "conv-ghost.pbtxt").read_text(encoding="utf-8")
+
+    # Apply Antigravity bundle -> mutates platform app_storage.json -> rollback restores app_storage.json byte-for-byte!
+    ws_ag2 = tmp_path / "ws-ag-p12-unique"
+    ws_ag2.mkdir()
+    before_tx_ag_bytes = app_storage.read_bytes()
+    b_ag = tmp_path / "bundle-ag-p12"
+    write_bundle([_rich_graph(ws_ag2, source_id="ag-p12", section_name="AgSec")], target="antigravity", cwd=ws_ag2, out=b_ag)
+    tx_ag = apply_bundle(b_ag, target_root=ag_root, apply=True)
+    assert tx_ag["antigravity_app_storage_backup"] is not None
+    assert app_storage.read_bytes() != before_tx_ag_bytes
+    # Colliding conversations/<cid>.db MUST be caught by refuse AND cleanly remapped by rename!
+    dry_ag_ref = apply_bundle(b_ag, target_root=ag_root, apply=False, on_collision="refuse")
+    assert dry_ag_ref["collisions"], "Expected Antigravity <cid>.db collision detection!"
+    with pytest.raises(FileExistsError):
+        apply_bundle(b_ag, target_root=ag_root, apply=True, on_collision="refuse")
+    tx_ag_ren = apply_bundle(b_ag, target_root=ag_root, apply=True, on_collision="rename")
+    assert tx_ag_ren["post_write_verification"]["ok"] is True
+    assert len(list((ag_root / "conversations").glob("*.db"))) >= 3  # conv-ghost + orig + renamed
+    rb_ren = rollback_transaction(tx_ag_ren["journal_dir"], cleanup_backup=True)
+    assert rb_ren["ok"] is True
+    rb_ag = rollback_transaction(tx_ag["journal_dir"], cleanup_backup=True)
+    assert rb_ag["ok"] is True
+    assert app_storage.read_bytes() == before_tx_ag_bytes
+
+    # Project dedup prefers project with most conversations
+    pdir = ag_cfg / "projects"
+    pdir.mkdir(parents=True, exist_ok=True)
+    from nexus_memory.antigravity_native import encode_antigravity_file_uri
+
+    ws_dedup = tmp_path / "ws-dedup"
+    ws_dedup.mkdir()
+    uri_d = encode_antigravity_file_uri(str(ws_dedup.resolve()))
+    (pdir / "00000000-0000-4000-8000-00000000000a.json").write_text(
+        json.dumps(
+            {
+                "id": "00000000-0000-4000-8000-00000000000a",
+                "projectResources": {"resources": [{"folderUri": uri_d}]},
+                "projectConversations": {"conversations": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "ffffffff-0000-4000-8000-00000000000b.json").write_text(
+        json.dumps(
+            {
+                "id": "ffffffff-0000-4000-8000-00000000000b",
+                "projectResources": {"resources": [{"folderUri": uri_d}]},
+                "projectConversations": {"conversations": [{"conversationId": "c1"}, {"conversationId": "c2"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    chosen_pid, _ = resolve_or_register_antigravity_project(fake_ag_home / ".gemini", str(ws_dedup), "c-new", 1700000000000)
+    assert chosen_pid == "ffffffff-0000-4000-8000-00000000000b"
+
+    # ── P1-3: apply_bundle mid-flight failure auto-rolls back & writes transaction.json; rollback pre-validates secondary archives ──
+    b_atom = tmp_path / "bundle-atomic"
+    write_bundle([_rich_graph(ws, source_id="atom-1")], target="t3code", cwd=ws, out=b_atom)
+    t3_atom = tmp_path / "t3-atom"
+    tx_dir_atom = tmp_path / "tx-atom-fail"
+    import nexus_memory.harnesses_extended as he_mod
+
+    orig_t3_merge = he_mod.merge_t3code_threads_batch
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("injected mid-flight failure")
+
+    monkeypatch.setattr(he_mod, "merge_t3code_threads_batch", _boom)
+    with pytest.raises(RuntimeError, match="injected mid-flight failure"):
+        apply_bundle(b_atom, target_root=t3_atom, tx_dir=tx_dir_atom, apply=True)
+    monkeypatch.setattr(he_mod, "merge_t3code_threads_batch", orig_t3_merge)
+    tx_fail_doc = json.loads((tx_dir_atom / "transaction.json").read_text(encoding="utf-8"))
+    assert tx_fail_doc["status"] == "rolled_back_after_failure"
+    assert tx_fail_doc["rolled_back"] is True
+
+    # Secondary backup archive corruption MUST fail rollback_transaction BEFORE touching primary target!
+    b_3p = tmp_path / "bundle-3p-preval"
+    write_bundle([_rich_graph(ws, source_id="c3p-preval")], target="claude-desktop-3p-code", cwd=ws, out=b_3p)
+    c3p_t = tmp_path / "c3p-preval-app"
+    cc_t = tmp_path / "cc-preval-dir"
+    tx_3p = apply_bundle(b_3p, target_root=c3p_t, claude_dir=cc_t, apply=True)
+    # Tamper secondary backup archive (`pristine_claude_backup.tar.gz`)
+    Path(tx_3p["claude_dir_backup"]["backup_archive"]).write_bytes(b"corrupted-secondary")
+    primary_before = list(c3p_t.rglob("*.json"))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        rollback_transaction(tx_3p["journal_dir"])
+    assert list(c3p_t.rglob("*.json")) == primary_before, "Primary target was mutated before secondary archive pre-validation!"
+
+    # ── P1-7: Pi skills under ~/.pi/agent/skills (no agent/agent/skills), OpenCode rename & 3P-Code rename sync ──
+    skill_src = ws / "demo-skill"
+    skill_src.mkdir()
+    skill_md = skill_src / "SKILL.md"
+    skill_md.write_text("# Demo Skill\n", encoding="utf-8")
+    res_bundle = ResourceBundle(
+        skills=(
+            SkillRecord(
+                name="demo-skill",
+                source_harness="claude-code",
+                scope="user",
+                source_path=str(skill_src),
+                files=({"rel_path": "SKILL.md", "sha256": "0" * 64, "size_bytes": skill_md.stat().st_size},),
+            ),
+        )
+    )
+    b_pi_sk = tmp_path / "bundle-pi-skills"
+    write_bundle([_rich_graph(ws, source_id="pi-sk")], target="pi", cwd=ws, out=b_pi_sk, resources=res_bundle)
+    pi_agent_dir = tmp_path / "pi-home" / "agent"
+    pi_agent_dir.mkdir(parents=True)
+    tx_pi_sk = apply_bundle(b_pi_sk, target_root=pi_agent_dir, include_skills=True, apply=True)
+    assert tx_pi_sk["post_write_verification"]["ok"] is True
+    assert (pi_agent_dir / "skills" / "demo-skill" / "SKILL.md").is_file()
+    assert not (pi_agent_dir / "agent").exists()
+
+    # OpenCode rename synchronizes storage/ split files
+    b_oc_ren = tmp_path / "bundle-oc-ren"
+    write_bundle([_rich_graph(ws, source_id="oc-ren-1")], target="opencode", cwd=ws, out=b_oc_ren)
+    oc_t = tmp_path / "oc-ren-target"
+    apply_bundle(b_oc_ren, target_root=oc_t, apply=True)
+    tx_oc_ren = apply_bundle(b_oc_ren, target_root=oc_t, apply=True, on_collision="rename")
+    assert tx_oc_ren["post_write_verification"]["ok"] is True
+    assert len(list((oc_t / "storage" / "session").rglob("*.json"))) == 2
+
+    # 3P-Code rename keeps sidecar cliSessionId in sync with renamed .jsonl!
+    tx_3p_ren = apply_bundle(b_3p, target_root=c3p_t, claude_dir=cc_t, apply=True, on_collision="rename")
+    assert tx_3p_ren["post_write_verification"]["ok"] is True
+    assert tx_3p_ren["post_write_verification"]["verified_code_joins"] >= 1
+
+    # ── P2-3: SQLite URI encoding for `#?%` paths + corrupt SQLite DB does NOT silently return [] ──
+    weird_dir = tmp_path / "dir#1?2%3"
+    weird_dir.mkdir()
+    weird_db = weird_dir / "test.sqlite"
+    with _open_db(weird_db) as c:
+        c.execute("CREATE TABLE t (id TEXT)")
+        c.execute("INSERT INTO t VALUES ('ok')")
+    ro = sqlite3.connect(sqlite_readonly_uri(weird_db), uri=True)
+    try:
+        assert ro.execute("SELECT id FROM t").fetchone()[0] == "ok"
+    finally:
+        ro.close()
+
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"NOT A VALID SQLITE FILE")
+    dummy_src = tmp_path / "dummy.json"
+    dummy_src.write_text('{"threadId": "t1"}', encoding="utf-8")
+    with pytest.raises(sqlite3.DatabaseError):
+        _detect_db_merge_collisions(dummy_src, corrupt_db, "t3code-statev2-merge")

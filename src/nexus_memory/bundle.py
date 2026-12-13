@@ -53,10 +53,12 @@ from .matrix import HARNESS_BY_ID
 from .model import ConversationGraph, FidelityReport, MessageNode, ResourceBundle
 from .resources import stage_resources_to_bundle
 from .security import (
+    assert_not_live_t3_userdata_path,
     atomic_write_bytes,
     atomic_write_json,
     ensure_private_dir,
     ensure_within_root,
+    safe_expanduser,
     sanitize_handoff_text,
     scan_secret_markers,
 )
@@ -667,7 +669,9 @@ def write_bundle(
 
     Refuses to overwrite existing output paths and enforces the two-stage write gate.
     """
-    output = Path(out).expanduser()
+    assert_not_live_t3_userdata_path(out)
+    output = safe_expanduser(out)
+    assert_not_live_t3_userdata_path(output)
     gate = check_write_gate(output, gate_config=gate_config, allow_cloud_sync_path=allow_cloud_sync_path)
     if not gate.allowed:
         raise PermissionError(f"write gate blocked bundle creation: {gate.reason}")

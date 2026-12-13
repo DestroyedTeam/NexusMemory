@@ -62,8 +62,31 @@ from .harnesses_extended import (
     parse_workbuddy_home,
     parse_workbuddy_session,
 )
-from .model import AssetRecord, ConversationGraph, LossItem, MessageNode, UsageSummary, content_text, extract_links
-from .security import sanitize_single_segment
+from .model import (
+    AssetRecord,
+    ConversationGraph,
+    LossItem,
+    MessageNode,
+    UsageSummary,
+    content_text,
+    expand_message_node_blocks,
+    extract_links,
+)
+from .security import (
+    assert_not_live_t3_userdata_path,
+    safe_expanduser,
+    sanitize_single_segment,
+    sqlite_readonly_uri,
+)
+
+_OPENCODE_TOOL_OUTPUT_CAP = 4000
+
+
+def _inherit_source_graph_losses(graph: ConversationGraph) -> list[dict[str, Any]]:
+    raw = graph.metadata.get("losses")
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
 
 
 def _chain_linear(raw_items: list[dict[str, Any]]) -> tuple[tuple[MessageNode, ...], tuple[str, ...], str | None]:
@@ -206,7 +229,7 @@ def _load_antigravity_summaries_db(ag_root: Path) -> dict[str, dict[str, Any]]:
         return {}
     rows_by_id: dict[str, dict[str, Any]] = {}
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        con = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True, timeout=5.0)
         con.row_factory = sqlite3.Row
         try:
             cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
@@ -345,7 +368,76 @@ def parse_antigravity_transcript(path: str | Path, *, summary: dict[str, Any] | 
                 clean_text = content.strip()
             if clean_text:
                 raw_items.append({"node_id": f"ag-{idx}", "role": "user", "text": clean_text, "timestamp": ts, "content": clean_text, "raw_record": r, "event_type": "message"})
+        elif rtype in {"THINKING", "THOUGHT", "PLANNER_THOUGHT"}:
+            t_text = str(r.get("content") or r.get("thinking") or "").strip()
+            if t_text:
+                raw_items.append({
+                    "node_id": f"ag-{idx}",
+                    "role": "thinking",
+                    "text": t_text,
+                    "timestamp": ts,
+                    "content": {"type": "thinking", "thinking": t_text},
+                    "raw_record": r,
+                    "event_type": "thinking",
+                })
+        elif rtype == "TOOL_CALL":
+            tname = str(r.get("tool") or r.get("name") or "tool")
+            call_id = str(r.get("call_id") or r.get("id") or f"ag-tc-{idx}")
+            args = r.get("arguments", r.get("input", r.get("args", {})))
+            if tname == "invoke_subagent" and isinstance(args, dict):
+                spawned_subagents.append({"role": args.get("Role"), "type": args.get("TypeName"), "call_id": call_id})
+            raw_items.append({
+                "node_id": f"ag-{idx}",
+                "role": "tool_call",
+                "text": f"tool:{tname}",
+                "timestamp": ts,
+                "content": {
+                    "call_id": call_id,
+                    "name": tname,
+                    "arguments": args,
+                    **({"command": r["command"]} if r.get("command") else {}),
+                    **({"cwd": r["cwd"]} if r.get("cwd") else {}),
+                },
+                "raw_record": r,
+                "event_type": "tool_use",
+            })
+        elif rtype == "TOOL_RESULT":
+            out_str = str(r.get("content") if r.get("content") is not None else (r.get("output") or ""))
+            tname = str(r.get("tool") or r.get("tool_name") or "tool")
+            call_id = str(r.get("call_id") or r.get("tool_call_id") or "")
+            if tname == "invoke_subagent":
+                cm = re.search(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', out_str)
+                if cm:
+                    spawned_subagents.append({"child_conversation_id": cm.group(1), "call_id": call_id})
+            raw_items.append({
+                "node_id": f"ag-{idx}",
+                "role": "tool_result",
+                "text": out_str,
+                "timestamp": ts,
+                "content": {
+                    "call_id": call_id,
+                    "tool": tname,
+                    "tool_name": tname,
+                    "output": out_str,
+                    "exit_code": r.get("exit_code"),
+                    "is_error": bool(r.get("is_error", False)),
+                },
+                "raw_record": r,
+                "event_type": "tool_result",
+                "parent_tool_use_id": call_id or None,
+            })
         elif rtype == "PLANNER_RESPONSE":
+            th_inline = str(r.get("thinking") or "").strip()
+            if th_inline:
+                raw_items.append({
+                    "node_id": f"ag-{idx}-th",
+                    "role": "thinking",
+                    "text": th_inline,
+                    "timestamp": ts,
+                    "content": {"type": "thinking", "thinking": th_inline},
+                    "raw_record": r,
+                    "event_type": "thinking",
+                })
             text = str(r.get("content") or "").strip()
             tool_calls = r.get("tool_calls") if isinstance(r.get("tool_calls"), list) else []
             if text:
@@ -368,18 +460,20 @@ def parse_antigravity_transcript(path: str | Path, *, summary: dict[str, Any] | 
                     })
         elif rtype == "GENERIC" and r.get("tool"):
             out_str = str(r.get("content") or "")
+            call_id = str(r.get("call_id") or r.get("tool_call_id") or "")
             if r.get("tool") == "invoke_subagent":
                 cm = re.search(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', out_str)
                 if cm:
-                    spawned_subagents.append({"child_conversation_id": cm.group(1), "call_id": str(r.get("call_id") or "")})
+                    spawned_subagents.append({"child_conversation_id": cm.group(1), "call_id": call_id})
             raw_items.append({
                 "node_id": f"ag-{idx}",
                 "role": "tool_result",
                 "text": out_str,
                 "timestamp": ts,
-                "content": {"call_id": str(r.get("call_id") or r.get("tool_call_id") or ""), "tool": r.get("tool"), "output": out_str},
+                "content": {"call_id": call_id, "tool": r.get("tool"), "tool_name": r.get("tool"), "output": out_str},
                 "raw_record": r,
                 "event_type": "tool_result",
+                "parent_tool_use_id": call_id or None,
             })
 
     assets: list[AssetRecord] = []
@@ -635,21 +729,16 @@ def build_antigravity_sessions(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Project ConversationGraph into Antigravity `brain/<conv-id>/.system_generated/logs/transcript.jsonl` + `metadata.json`."""
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     if not paths:
         losses.append({"feature": "empty_conversation", "disposition": "skipped_zero_node_conversation"})
         return sessions, losses
 
-    resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
+    resolved_cwd = str(safe_expanduser(graph.workspace or cwd).resolve())
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     for branch_index, path in enumerate(paths, 1):
-        # Keep every canonical event in transcript order.  The old alternating
-        # projection dropped thinking/tool records before the native writer ever
-        # saw them; Antigravity's transcript format is capable of carrying them.
-        turns = [node for node in path if node.text.strip() or node.role in {"tool_call", "tool_result"}]
-        merged = 0
         conv_id = str(uuid.uuid4())
         title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
         if len(paths) > 1:
@@ -657,40 +746,103 @@ def build_antigravity_sessions(
 
         records: list[dict[str, Any]] = []
         source_node_ids: list[str] = []
-        for idx, node in enumerate(turns):
+        tool_name_by_call_id: dict[str, str] = {}
+        thinking_block_count = 0
+        thinking_first_nid: str | None = None
+        tool_event_count = 0
+        tool_first_nid: str | None = None
+
+        for node in path:
+            blocks = expand_message_node_blocks(node)
+            if not blocks:
+                continue
             ts = node.timestamp if isinstance(node.timestamp, str) and node.timestamp else now_iso
-            body = node.text
-            if node.role == "user":
-                records.append(
-                    {
-                        "step_index": idx,
-                        "type": "USER_INPUT",
-                        "created_at": ts,
-                        "source": "user",
-                        "status": "DONE",
-                        "content": f"<USER_REQUEST>\n{body}\n</USER_REQUEST>",
-                    }
-                )
-            elif node.role == "thinking":
-                records.append({"step_index": idx, "type": "THINKING", "created_at": ts, "source": "planner", "status": "DONE", "content": body})
-            elif node.role == "tool_call":
-                content = node.content if isinstance(node.content, dict) else {}
-                records.append({"step_index": idx, "type": "TOOL_CALL", "created_at": ts, "source": "planner", "status": "DONE", "call_id": content.get("call_id") or content.get("id"), "tool": content.get("name") or content.get("tool_name"), "arguments": content.get("arguments", content.get("input", {}))})
-            elif node.role in {"tool_result", "tool"}:
-                content = node.content if isinstance(node.content, dict) else {}
-                records.append({"step_index": idx, "type": "TOOL_RESULT", "created_at": ts, "source": "tool", "status": "DONE", "call_id": content.get("call_id") or content.get("tool_use_id"), "tool": content.get("tool") or content.get("tool_name"), "content": content.get("output", body), "exit_code": content.get("exit_code"), "is_error": content.get("is_error", False)})
-            else:
-                records.append(
-                    {
-                        "step_index": idx,
-                        "type": "PLANNER_RESPONSE",
-                        "created_at": ts,
-                        "source": "planner",
-                        "status": "DONE",
-                        "content": body,
-                    }
-                )
             source_node_ids.append(node.node_id)
+            for blk in blocks:
+                step_idx = len(records)
+                kind = blk["kind"]
+                if kind == "text":
+                    b_role = str(blk.get("role") or (node.role or "user")).lower()
+                    txt = str(blk.get("text") or "")
+                    if b_role == "user":
+                        records.append(
+                            {
+                                "step_index": step_idx,
+                                "type": "USER_INPUT",
+                                "created_at": ts,
+                                "source": "user",
+                                "status": "DONE",
+                                "content": f"<USER_REQUEST>\n{txt}\n</USER_REQUEST>",
+                            }
+                        )
+                    else:
+                        records.append(
+                            {
+                                "step_index": step_idx,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": ts,
+                                "source": "planner",
+                                "status": "DONE",
+                                "content": txt,
+                            }
+                        )
+                elif kind == "thinking":
+                    thinking_block_count += 1
+                    if thinking_first_nid is None:
+                        thinking_first_nid = node.node_id
+                    records.append(
+                        {
+                            "step_index": step_idx,
+                            "type": "THINKING",
+                            "created_at": ts,
+                            "source": "planner",
+                            "status": "DONE",
+                            "content": str(blk.get("text") or ""),
+                            **({"redacted": True} if blk.get("redacted") else {}),
+                        }
+                    )
+                elif kind == "tool_use":
+                    tool_event_count += 1
+                    if tool_first_nid is None:
+                        tool_first_nid = node.node_id
+                    call_id = str(blk.get("call_id") or f"ag-call-{step_idx}")
+                    tname = str(blk.get("name") or (node.text.split(":", 1)[1] if node.text.startswith("tool:") else "") or "tool")
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    tool_name_by_call_id[call_id] = tname
+                    records.append(
+                        {
+                            "step_index": step_idx,
+                            "type": "TOOL_CALL",
+                            "created_at": ts,
+                            "source": "planner",
+                            "status": "DONE",
+                            "call_id": call_id,
+                            "tool": tname,
+                            "arguments": inp,
+                            **({"command": blk["command"]} if blk.get("command") else {}),
+                            **({"cwd": blk["cwd"]} if blk.get("cwd") else {}),
+                        }
+                    )
+                elif kind == "tool_result":
+                    tool_event_count += 1
+                    if tool_first_nid is None:
+                        tool_first_nid = node.node_id
+                    call_id = str(blk.get("call_id") or "")
+                    tname = str(blk.get("name") or tool_name_by_call_id.get(call_id) or "tool")
+                    records.append(
+                        {
+                            "step_index": step_idx,
+                            "type": "TOOL_RESULT",
+                            "created_at": ts,
+                            "source": "tool",
+                            "status": "DONE",
+                            "call_id": call_id,
+                            "tool": tname,
+                            "content": str(blk.get("output") or ""),
+                            "exit_code": blk.get("exit_code"),
+                            "is_error": bool(blk.get("is_error", False)),
+                        }
+                    )
 
         meta_payload = {
             "conversation_id": conv_id,
@@ -715,8 +867,34 @@ def build_antigravity_sessions(
                 "meta_payload": meta_payload,
             }
         )
-        if merged:
-            losses.append({"feature": "consecutive_same_role_coalescing", "disposition": f"merged {merged} turn(s) for clean Antigravity replay"})
+        if thinking_block_count > 0:
+            th_loss = LossItem(
+                feature="thinking_blocks",
+                disposition="projected_degraded",
+                source_id=graph.source_id,
+                source_node_id=thinking_first_nid,
+                target_capability="antigravity:transcript_thinking_projection",
+                reason=(
+                    f"Projected {thinking_block_count} private thinking block(s) into dedicated Antigravity THINKING "
+                    "transcript records (separate from PLANNER_RESPONSE); cryptographic signatures archived in portable.json."
+                ),
+            ).to_dict()
+            th_loss["count"] = thinking_block_count
+            losses.append(th_loss)
+        if tool_event_count > 0:
+            tc_loss = LossItem(
+                feature="tool_calls_and_results",
+                disposition="projected_degraded",
+                source_id=graph.source_id,
+                source_node_id=tool_first_nid,
+                target_capability="antigravity:transcript_tool_projection",
+                reason=(
+                    f"Projected {tool_event_count} structured tool call/result block(s) into non-user Antigravity "
+                    "TOOL_CALL/TOOL_RESULT transcript records; exact vendor tool schema archived in portable.json."
+                ),
+            ).to_dict()
+            tc_loss["count"] = tool_event_count
+            losses.append(tc_loss)
     if len(paths) > 1:
         losses.append({"feature": "branch_topology", "disposition": "one_antigravity_brain_dir_per_leaf_path; exact graph in portable.json"})
     return sessions, losses
@@ -801,6 +979,8 @@ def _emit_opencode_parts(
     fallback_text: str,
     timestamp: Any,
     raw_record: dict[str, Any],
+    source_id: str | None = None,
+    truncations: list[dict[str, Any]] | None = None,
 ) -> None:
     """Emit structured canonical nodes (`thinking`, `assistant`, `tool_call`, `tool_result`) in exact part order."""
     pending_texts: list[str] = []
@@ -881,16 +1061,34 @@ def _emit_opencode_parts(
                 out_s = raw_out if isinstance(raw_out, str) else content_text(raw_out)
                 if not out_s and raw_out not in (None, ""):
                     out_s = json.dumps(raw_out, ensure_ascii=False)
+                was_truncated = len(out_s) > _OPENCODE_TOOL_OUTPUT_CAP
+                capped_out = out_s[:_OPENCODE_TOOL_OUTPUT_CAP] if was_truncated else out_s
+                out_node_id = f"{cid}-out"
+                if was_truncated and truncations is not None:
+                    truncations.append(
+                        LossItem(
+                            feature="tool_output_truncation",
+                            disposition="projected_degraded",
+                            source_id=source_id,
+                            source_node_id=out_node_id,
+                            target_capability=f"opencode:tool_output_max_chars={_OPENCODE_TOOL_OUTPUT_CAP}",
+                            reason=(
+                                f"OpenCode tool output for '{tname}' ({len(out_s)} chars) truncated to "
+                                f"{_OPENCODE_TOOL_OUTPUT_CAP} chars."
+                            ),
+                        ).to_dict()
+                    )
                 raw_items.append(
                     {
-                        "node_id": f"{cid}-out",
+                        "node_id": out_node_id,
                         "role": "tool_result",
-                        "text": out_s[:4000],
+                        "text": capped_out,
                         "timestamp": timestamp,
                         "content": {
                             "call_id": cid,
                             "tool_name": tname,
-                            "output": out_s[:4000],
+                            "output": capped_out,
+                            **({"truncated": True, "original_length": len(out_s)} if was_truncated else {}),
                             **({"is_error": True, "error": state.get("error")} if has_err else {}),
                         },
                         "raw_record": state or pt,
@@ -927,7 +1125,7 @@ def parse_opencode_sqlite(
     if not p.is_file():
         return []
     graphs: list[ConversationGraph] = []
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_readonly_uri(p), uri=True)
     conn.row_factory = sqlite3.Row
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -998,6 +1196,7 @@ def parse_opencode_sqlite(
                     ws = ws_cand.strip()
                     break
             raw_items: list[dict[str, Any]] = []
+            trunc_losses: list[dict[str, Any]] = []
             if use_v2_msgs:
                 parts_by_mid: dict[str, list[dict[str, Any]]] = {}
                 if "session_part" in tables:
@@ -1041,6 +1240,8 @@ def parse_opencode_sqlite(
                             fallback_text=mdata.get("text") if isinstance(mdata.get("text"), str) else "",
                             timestamp=mrow["time_created"],
                             raw_record=mdata,
+                            source_id=sid,
+                            truncations=trunc_losses,
                         )
             elif "message" in tables:
                 parts_by_mid_v1: dict[str, list[dict[str, Any]]] = {}
@@ -1084,6 +1285,8 @@ def parse_opencode_sqlite(
                             fallback_text=content_text(minfo.get("content", "")),
                             timestamp=mrow["time_created"],
                             raw_record={"info": minfo, "parts": mparts},
+                            source_id=sid,
+                            truncations=trunc_losses,
                         )
 
             nodes, roots, active = _chain_linear(raw_items)
@@ -1107,6 +1310,7 @@ def parse_opencode_sqlite(
                         "project_name": proj.get("name") or (Path(ws).name if ws else None),
                         "subagent_role": srow.get("agent") if parent_id else None,
                         "source_file": p.name,
+                        **({"losses": trunc_losses} if trunc_losses else {}),
                     },
                     raw_source={"session_id": sid, "version": srow.get("version")},
                     usage=usage,
@@ -1131,6 +1335,7 @@ def parse_opencode_session(path: str | Path) -> ConversationGraph:
     parent_id = info.get("parentID") or info.get("parentId")
 
     raw_items: list[dict[str, Any]] = []
+    trunc_losses: list[dict[str, Any]] = []
     if isinstance(data.get("messages"), list):
         for idx, msg in enumerate(data["messages"]):
             if not isinstance(msg, dict):
@@ -1151,6 +1356,8 @@ def parse_opencode_session(path: str | Path) -> ConversationGraph:
                     fallback_text=m_info.get("text") if isinstance(m_info.get("text"), str) else "",
                     timestamp=m_ts,
                     raw_record=msg,
+                    source_id=sid,
+                    truncations=trunc_losses,
                 )
             else:
                 if parts:
@@ -1195,6 +1402,8 @@ def parse_opencode_session(path: str | Path) -> ConversationGraph:
                         fallback_text="",
                         timestamp=m_ts,
                         raw_record={"info": m_info, "parts": parts},
+                        source_id=sid,
+                        truncations=trunc_losses,
                     )
                 else:
                     text = "\n".join(str(pt.get("text") or "") for pt in parts if isinstance(pt, dict) and pt.get("type") in {"text", "reasoning"} and pt.get("text"))
@@ -1216,7 +1425,7 @@ def parse_opencode_session(path: str | Path) -> ConversationGraph:
         nodes=nodes,
         root_ids=roots,
         active_node_id=active,
-        metadata={"parent_session_id": parent_id, "project_id": info.get("projectID"), "source_file": p.name},
+        metadata={"parent_session_id": parent_id, "project_id": info.get("projectID"), "source_file": p.name, **({"losses": trunc_losses} if trunc_losses else {})},
         raw_source=data,
         links=_collect_links(nodes),
         app_mode="cli",
@@ -1316,9 +1525,14 @@ def _make_opencode_tool_part(
 def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Project a ConversationGraph into OpenCode v2.4 `session import` JSON + split `storage/{session,message,part}`."""
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
+    recorded_trunc_nids: set[str] = {
+        str(item.get("source_node_id"))
+        for item in losses
+        if item.get("feature") == "tool_output_truncation" and item.get("source_node_id")
+    }
     paths = graph.branch_paths()
-    resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
+    resolved_cwd = str(safe_expanduser(graph.workspace or cwd).resolve())
     project_hash = hashlib.sha1(resolved_cwd.encode("utf-8")).hexdigest()
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     raw_parent_sid = graph.metadata.get("parent_session_id")
@@ -1331,42 +1545,39 @@ def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
             title = f"{title} [branch {branch_index}]"
 
         grouped_turns: list[dict[str, Any]] = []
-        for node in path:
-            n_role = node.role or "user"
-            is_tool = n_role in {"tool_call", "tool_result", "tool"} or node.event_type in {
-                "tool_use",
-                "tool_result",
-            }
-            is_thinking = n_role == "thinking" or node.event_type in {"thinking", "reasoning"}
-            has_claude_blocks = isinstance(node.content, list) and any(
-                isinstance(b, dict) and b.get("type") in {"thinking", "tool_use", "tool_result"}
-                for b in node.content
-            )
-            if not node.text.strip() and not is_tool and not is_thinking and not has_claude_blocks:
-                continue
+        source_node_ids: list[str] = []
+        seen_source_nids: set[str] = set()
 
-            is_only_claude_tool_result = (
-                n_role == "user"
-                and isinstance(node.content, list)
-                and bool(node.content)
-                and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in node.content)
-            )
-            turn_kind = "assistant" if (is_tool or is_thinking or is_only_claude_tool_result or n_role != "user") else "user"
-            if grouped_turns and grouped_turns[-1]["role"] == turn_kind:
-                grouped_turns[-1]["nodes"].append(node)
-            else:
-                grouped_turns.append({"role": turn_kind, "nodes": [node]})
+        for node in path:
+            blocks = expand_message_node_blocks(node)
+            if not blocks:
+                continue
+            if node.node_id not in seen_source_nids:
+                seen_source_nids.add(node.node_id)
+                source_node_ids.append(node.node_id)
+            if (node.role or "user").lower() == "user" and any(b["kind"] == "tool_result" for b in blocks) and any(
+                b["kind"] == "text" and str(b.get("role") or "user").lower() == "user" for b in blocks
+            ):
+                blocks = [b for b in blocks if b["kind"] == "tool_result"] + [
+                    b for b in blocks if b["kind"] != "tool_result"
+                ]
+            for blk in blocks:
+                is_user_text = blk["kind"] == "text" and str(blk.get("role") or "user").lower() == "user"
+                turn_kind = "user" if is_user_text else "assistant"
+                if grouped_turns and grouped_turns[-1]["role"] == turn_kind:
+                    grouped_turns[-1]["blocks"].append((node, blk))
+                else:
+                    grouped_turns.append({"role": turn_kind, "blocks": [(node, blk)]})
 
         export_messages: list[dict[str, Any]] = []
         split_files: dict[str, dict[str, Any]] = {}
-        source_node_ids: list[str] = []
 
         for idx, turn in enumerate(grouped_turns):
             mid = f"msg_{uuid.uuid4().hex[:26]}"
             t_ms = now_ms + idx * 10
-            t_nodes: list[MessageNode] = turn["nodes"]
+            t_blocks: list[tuple[MessageNode, dict[str, Any]]] = turn["blocks"]
             if turn["role"] == "user":
-                u_texts = [n.text for n in t_nodes if n.text.strip()]
+                u_texts = [str(blk.get("text") or "") for _n, blk in t_blocks if str(blk.get("text") or "").strip()]
                 text = "\n\n".join(u_texts)
                 pid = f"prt_{uuid.uuid4().hex[:20]}"
                 m_info = {"id": mid, "sessionID": sid, "role": "user", "time": {"created": t_ms}}
@@ -1374,7 +1585,6 @@ def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
                 split_files[f"storage/message/{sid}/{mid}.json"] = m_info
                 split_files[f"storage/part/{mid}/{pid}.json"] = p_obj
                 export_messages.append({"id": mid, "type": "user", "time": {"created": t_ms}, "text": text})
-                source_node_ids.extend(n.node_id for n in t_nodes)
             else:
                 parts_list: list[dict[str, Any]] = []
                 tool_by_call_id: dict[str, dict[str, Any]] = {}
@@ -1388,7 +1598,29 @@ def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
                     else:
                         parts_list.append({"type": "text", "text": txt_val})
 
-                def _apply_tool_result(r_cid: str, tname_hint: str, out_str: str, is_err: bool, err_msg: str | None) -> None:
+                def _apply_tool_result(
+                    src_node: MessageNode, r_cid: str, tname_hint: str, out_str: str, is_err: bool, err_msg: str | None
+                ) -> None:
+                    if len(out_str) > _OPENCODE_TOOL_OUTPUT_CAP:
+                        orig_len = len(out_str)
+                        out_str = out_str[:_OPENCODE_TOOL_OUTPUT_CAP]
+                        if err_msg and len(err_msg) > _OPENCODE_TOOL_OUTPUT_CAP:
+                            err_msg = err_msg[:_OPENCODE_TOOL_OUTPUT_CAP]
+                        if src_node.node_id not in recorded_trunc_nids:
+                            recorded_trunc_nids.add(src_node.node_id)
+                            losses.append(
+                                LossItem(
+                                    feature="tool_output_truncation",
+                                    disposition="projected_degraded",
+                                    source_id=graph.source_id,
+                                    source_node_id=src_node.node_id,
+                                    target_capability=f"opencode:tool_output_max_chars={_OPENCODE_TOOL_OUTPUT_CAP}",
+                                    reason=(
+                                        f"Truncated tool output ({orig_len} chars) to {_OPENCODE_TOOL_OUTPUT_CAP} chars "
+                                        "for OpenCode projection; full output preserved in portable.json."
+                                    ),
+                                ).to_dict()
+                            )
                     target_pt = tool_by_call_id.get(r_cid) if r_cid else None
                     if target_pt is None and unmatched_tools:
                         target_pt = unmatched_tools.pop(0)
@@ -1421,30 +1653,27 @@ def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
                         parts_list.append(syn_pt)
                         tool_by_call_id[syn_cid] = syn_pt
 
-                for sub_i, n in enumerate(t_nodes):
+                for sub_i, (n, blk) in enumerate(t_blocks):
                     pt_ms = t_ms + sub_i
-                    source_node_ids.append(n.node_id)
-                    n_role = n.role or "assistant"
-                    if n_role == "thinking" or n.event_type in {"thinking", "reasoning"}:
-                        if n.text.strip():
+                    kind = blk["kind"]
+                    if kind == "thinking":
+                        btxt = str(blk.get("text") or "")
+                        if btxt.strip():
                             parts_list.append(
                                 {
                                     "type": "reasoning",
-                                    "text": n.text,
+                                    "text": btxt,
                                     "time": {"created": pt_ms, "completed": pt_ms + 2},
                                 }
                             )
-                    elif n_role == "tool_call" or n.event_type == "tool_use":
-                        cdict = n.content if isinstance(n.content, dict) else {}
-                        cid = str(cdict.get("call_id") or cdict.get("id") or cdict.get("callID") or f"call_{uuid.uuid4().hex[:16]}")
+                    elif kind == "tool_use":
+                        cid = str(blk.get("call_id") or f"call_{uuid.uuid4().hex[:16]}")
                         tname = str(
-                            cdict.get("name")
-                            or cdict.get("tool")
-                            or cdict.get("tool_name")
-                            or (n.text.split(":", 1)[1] if n.text.startswith("tool:") else "tool")
+                            blk.get("name")
+                            or (n.text.split(":", 1)[1] if n.text.startswith("tool:") else "")
                             or "tool"
                         )
-                        inp_d = _normalize_opencode_tool_input(cdict.get("arguments", cdict.get("input", {})))
+                        inp_d = _normalize_opencode_tool_input(blk.get("input", {}))
                         t_pt = _make_opencode_tool_part(
                             call_id=cid,
                             tool_name=tname,
@@ -1457,52 +1686,16 @@ def build_opencode_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tup
                         parts_list.append(t_pt)
                         tool_by_call_id[cid] = t_pt
                         unmatched_tools.append(t_pt)
-                    elif n_role in {"tool_result", "tool"} or n.event_type == "tool_result":
+                    elif kind == "tool_result":
                         cdict = n.content if isinstance(n.content, dict) else {}
-                        r_cid = str(cdict.get("call_id") or cdict.get("tool_use_id") or cdict.get("callID") or n.parent_tool_use_id or "")
-                        tname_h = str(cdict.get("tool_name") or cdict.get("tool") or cdict.get("name") or "tool")
-                        raw_out = cdict.get("output") if cdict.get("output") is not None else n.text
-                        out_s = raw_out if isinstance(raw_out, str) else content_text(raw_out)
-                        is_err = bool(cdict.get("is_error") or cdict.get("error"))
-                        err_m = str(cdict["error"]) if cdict.get("error") else None
-                        _apply_tool_result(r_cid, tname_h, out_s, is_err, err_m)
-                    elif isinstance(n.content, list) and any(
-                        isinstance(b, dict) and b.get("type") in {"thinking", "tool_use", "tool_result"}
-                        for b in n.content
-                    ):
-                        for b in n.content:
-                            if not isinstance(b, dict):
-                                continue
-                            bt = b.get("type")
-                            if bt == "thinking":
-                                btxt = str(b.get("thinking") or b.get("text") or "")
-                                if btxt.strip():
-                                    parts_list.append({"type": "reasoning", "text": btxt, "time": {"created": pt_ms, "completed": pt_ms + 2}})
-                            elif bt == "text":
-                                _append_text_part(str(b.get("text") or ""))
-                            elif bt == "tool_use":
-                                cid = str(b.get("id") or f"call_{uuid.uuid4().hex[:16]}")
-                                tname = str(b.get("name") or "tool")
-                                inp_d = _normalize_opencode_tool_input(b.get("input", {}))
-                                t_pt = _make_opencode_tool_part(
-                                    call_id=cid,
-                                    tool_name=tname,
-                                    inp_dict=inp_d,
-                                    output_str="",
-                                    is_error=False,
-                                    err_msg=None,
-                                    t_ms=pt_ms,
-                                )
-                                parts_list.append(t_pt)
-                                tool_by_call_id[cid] = t_pt
-                                unmatched_tools.append(t_pt)
-                            elif bt == "tool_result":
-                                r_cid = str(b.get("tool_use_id") or "")
-                                out_s = content_text(b.get("content", ""))
-                                is_err = bool(b.get("is_error"))
-                                _apply_tool_result(r_cid, "tool", out_s, is_err, out_s if is_err else None)
+                        r_cid = str(blk.get("call_id") or "")
+                        tname_h = str(blk.get("name") or "tool")
+                        out_s = str(blk.get("output") or "")
+                        is_err = bool(blk.get("is_error"))
+                        err_m = str(cdict["error"]) if cdict.get("error") else (out_s if is_err else None)
+                        _apply_tool_result(n, r_cid, tname_h, out_s, is_err, err_m)
                     else:
-                        _append_text_part(n.text)
+                        _append_text_part(str(blk.get("text") or ""))
 
                 if not parts_list:
                     parts_list.append({"type": "text", "text": ""})
@@ -1595,7 +1788,8 @@ def merge_opencode_sessions_batch(
     on_collision: str = "refuse",
 ) -> list[dict[str, Any]]:
     """Batch-merge OpenCode session payloads into `opencode.db` (compatible with both v2.4 `session_v2` and v1 `session`)."""
-    db = Path(db_path).expanduser()
+    assert_not_live_t3_userdata_path(db_path)
+    db = safe_expanduser(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     conn = sqlite3.connect(str(db), timeout=20.0)
@@ -1751,6 +1945,7 @@ def merge_opencode_sessions_batch(
             else set()
         )
         results: list[dict[str, Any]] = []
+        batch_renamed_sids: dict[str, str] = {}
 
         for pld in payloads:
             info = pld.get("info") if isinstance(pld.get("info"), dict) else pld
@@ -1765,6 +1960,7 @@ def merge_opencode_sessions_batch(
                 if on_collision == "rename":
                     while sid in existing_sids:
                         sid = f"ses_{uuid.uuid4().hex[:26]}"
+                    batch_renamed_sids[orig_sid] = sid
 
             loc = info.get("location") if isinstance(info.get("location"), dict) else {}
             cwd_val = str(loc.get("directory") or info.get("directory") or "")
@@ -1828,6 +2024,9 @@ def merge_opencode_sessions_batch(
 
             raw_parent_id = info.get("parentID") or info.get("parent_id") or info.get("parentId")
             parent_id = str(raw_parent_id).strip() if isinstance(raw_parent_id, str) and raw_parent_id.strip() else None
+            if parent_id and parent_id in batch_renamed_sids:
+                parent_id = batch_renamed_sids[parent_id]
+            renamed_message_ids: dict[str, str] = {}
             title = str(info.get("title") or sid)
             model_json = json.dumps(info.get("model") or {"id": "gpt-5", "providerID": "openai", "variant": "default"})
             msgs = pld.get("messages") if isinstance(pld.get("messages"), list) else []
@@ -1846,7 +2045,10 @@ def merge_opencode_sessions_batch(
                 for idx_m, m in enumerate(msgs):
                     if not isinstance(m, dict):
                         continue
-                    mid = f"msg_{uuid.uuid4().hex[:26]}" if orig_sid != sid else str(m.get("id") or f"msg_{uuid.uuid4().hex[:26]}")
+                    old_mid = str(m.get("id") or f"msg_{uuid.uuid4().hex[:26]}")
+                    mid = f"msg_{uuid.uuid4().hex[:26]}" if orig_sid != sid else old_mid
+                    if orig_sid != sid and old_mid != mid:
+                        renamed_message_ids[old_mid] = mid
                     role = str(m.get("type") or (m.get("info") or {}).get("role") or "user")
                     mc_ts = int((m.get("time") or {}).get("created") or (t_created + idx_m))
                     conn.execute(
@@ -1882,7 +2084,10 @@ def merge_opencode_sessions_batch(
                     if not isinstance(m, dict):
                         continue
                     seq_num = idx_m
-                    mid = f"msg_{uuid.uuid4().hex[:26]}" if orig_sid != sid else str(m.get("id") or f"msg_{uuid.uuid4().hex[:26]}")
+                    old_mid = str(m.get("id") or f"msg_{uuid.uuid4().hex[:26]}")
+                    mid = f"msg_{uuid.uuid4().hex[:26]}" if orig_sid != sid else old_mid
+                    if orig_sid != sid and old_mid != mid:
+                        renamed_message_ids[old_mid] = mid
                     mtype = str(m.get("type") or (m.get("info") or {}).get("role") or "user")
                     mc_ts = int((m.get("time") or {}).get("created") or (t_created + idx_m))
                     if mtype == "user":
@@ -1938,7 +2143,14 @@ def merge_opencode_sessions_batch(
                     "session_id": sid,
                     "project_id": pid,
                     "action": "merged",
-                    **({"renamed_ids": {orig_sid: sid}} if orig_sid != sid else {}),
+                    **(
+                        {
+                            "renamed_ids": {orig_sid: sid},
+                            **({"renamed_message_ids": renamed_message_ids} if renamed_message_ids else {}),
+                        }
+                        if orig_sid != sid
+                        else {}
+                    ),
                 }
             )
         conn.commit()
@@ -2006,7 +2218,7 @@ def parse_pi_session(path: str | Path) -> ConversationGraph:
                 def _flush_pi_text() -> None:
                     joined = "\n".join(t for t in pending_texts if t)
                     pending_texts.clear()
-                    if joined or not content:
+                    if joined or not sub_specs:
                         sub_specs.append(
                             {
                                 "role": "assistant",
@@ -2148,104 +2360,130 @@ def parse_pi_session(path: str | Path) -> ConversationGraph:
 def build_pi_session(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Project a ConversationGraph into ONE Pi tree-DAG JSONL file (natively preserves branches & valid Pi tool/thinking entries!)."""
     sid = str(uuid.uuid4())
-    resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
+    resolved_cwd = str(safe_expanduser(graph.workspace or cwd).resolve())
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     title = graph.title or f"Imported {graph.source_format} {graph.source_id}"
     records: list[dict[str, Any]] = [
         {"type": "session", "version": 3, "id": sid, "timestamp": now_iso, "cwd": resolved_cwd, "name": title, "parentSession": graph.metadata.get("parent_session_id")}
     ]
     valid_ids = {n.node_id for n in graph.nodes}
+    used_ids: set[str] = set(valid_ids)
     source_node_ids: list[str] = []
     tool_name_by_call_id: dict[str, str] = {}
+
+    for pre_node in graph.nodes:
+        pre_blocks = expand_message_node_blocks(pre_node)
+        for b_idx, blk in enumerate(pre_blocks):
+            if blk["kind"] == "tool_use":
+                cid_pre = str(
+                    blk.get("call_id")
+                    or (pre_node.node_id if len(pre_blocks) == 1 else f"call-{pre_node.node_id}-{b_idx}")
+                )
+                tname_pre = str(
+                    blk.get("name")
+                    or (pre_node.text.split(":", 1)[1] if pre_node.text.startswith("tool:") else "")
+                    or "tool"
+                )
+                if cid_pre:
+                    tool_name_by_call_id[cid_pre] = tname_pre
 
     for node in graph.nodes:
         ts = node.timestamp if isinstance(node.timestamp, str) else now_iso
         pid = node.parent_id if node.parent_id in valid_ids else None
-        nrole = node.role or "user"
-        cdict = node.content if isinstance(node.content, dict) else {}
+        blocks = expand_message_node_blocks(node)
+        pi_msgs: list[dict[str, Any]] = []
+        pending_assistant: list[dict[str, Any]] = []
+        pending_user: list[dict[str, Any]] = []
 
-        if nrole == "thinking" or node.event_type in {"thinking", "reasoning"}:
-            pi_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": [{"type": "thinking", "thinking": node.text}],
-            }
-        elif nrole == "tool_call" or node.event_type == "tool_use":
-            call_id = str(cdict.get("call_id") or cdict.get("id") or node.node_id)
-            tool_name = str(
-                cdict.get("name")
-                or cdict.get("tool")
-                or cdict.get("tool_name")
-                or (node.text.split(":", 1)[1] if node.text.startswith("tool:") else "tool")
-                or "tool"
-            )
-            args_dict = _normalize_opencode_tool_input(cdict.get("arguments", cdict.get("input", {})))
-            tool_name_by_call_id[call_id] = tool_name
-            pi_msg = {
-                "role": "assistant",
-                "content": [{"type": "toolCall", "id": call_id, "name": tool_name, "arguments": args_dict}],
-            }
-        elif nrole in {"tool_result", "tool"} or node.event_type == "tool_result":
-            call_id = str(
-                cdict.get("call_id")
-                or cdict.get("tool_use_id")
-                or cdict.get("toolCallId")
-                or node.parent_tool_use_id
-                or f"call-{node.node_id}"
-            )
-            tool_name = str(
-                cdict.get("tool_name")
-                or cdict.get("tool")
-                or cdict.get("toolName")
-                or cdict.get("name")
-                or tool_name_by_call_id.get(call_id)
-                or "tool"
-            )
-            raw_out = cdict.get("output") if cdict.get("output") is not None else node.text
-            output_str = raw_out if isinstance(raw_out, str) else content_text(raw_out)
-            is_err = bool(cdict.get("is_error") or cdict.get("isError") or cdict.get("error"))
-            pi_msg = {
-                "role": "toolResult",
-                "toolCallId": call_id,
-                "toolName": tool_name,
-                "content": [{"type": "text", "text": output_str}],
-                "isError": is_err,
-            }
-        elif nrole == "assistant":
-            if isinstance(node.content, list) and any(
-                isinstance(b, dict) and b.get("type") in {"thinking", "tool_use", "toolCall"}
-                for b in node.content
-            ):
-                pi_blocks: list[dict[str, Any]] = []
-                for b in node.content:
-                    if not isinstance(b, dict):
-                        continue
-                    bt = b.get("type")
-                    if bt == "thinking":
-                        pi_blocks.append({"type": "thinking", "thinking": str(b.get("thinking") or b.get("text") or "")})
-                    elif bt in {"tool_use", "toolCall"}:
-                        cid = str(b.get("id") or f"call-{node.node_id}")
-                        tname = str(b.get("name") or "tool")
-                        tool_name_by_call_id[cid] = tname
-                        pi_blocks.append(
-                            {
-                                "type": "toolCall",
-                                "id": cid,
-                                "name": tname,
-                                "arguments": _normalize_opencode_tool_input(b.get("arguments", b.get("input", {}))),
-                            }
-                        )
-                    elif bt == "text" and b.get("text"):
-                        pi_blocks.append({"type": "text", "text": str(b["text"])})
-                pi_msg = {"role": "assistant", "content": pi_blocks or [{"type": "text", "text": node.text}]}
+        def _flush_pending_assistant() -> None:
+            if pending_assistant:
+                pi_msgs.append({"role": "assistant", "content": list(pending_assistant)})
+                pending_assistant.clear()
+
+        def _flush_pending_user() -> None:
+            if pending_user:
+                pi_msgs.append({"role": "user", "content": list(pending_user)})
+                pending_user.clear()
+
+        for b_idx, blk in enumerate(blocks):
+            kind = blk["kind"]
+            if kind == "thinking":
+                _flush_pending_user()
+                pending_assistant.append({"type": "thinking", "thinking": str(blk.get("text") or "")})
+            elif kind == "tool_use":
+                _flush_pending_user()
+                call_id = str(
+                    blk.get("call_id")
+                    or (node.node_id if len(blocks) == 1 else f"call-{node.node_id}-{b_idx}")
+                )
+                tool_name = str(
+                    blk.get("name")
+                    or (node.text.split(":", 1)[1] if node.text.startswith("tool:") else "")
+                    or "tool"
+                )
+                args_dict = _normalize_opencode_tool_input(blk.get("input", {}))
+                tool_name_by_call_id[call_id] = tool_name
+                pending_assistant.append(
+                    {"type": "toolCall", "id": call_id, "name": tool_name, "arguments": args_dict}
+                )
+            elif kind == "tool_result":
+                _flush_pending_assistant()
+                _flush_pending_user()
+                call_id = str(
+                    blk.get("call_id")
+                    or node.parent_tool_use_id
+                    or f"call-{node.node_id}"
+                )
+                tool_name = str(
+                    blk.get("name")
+                    or tool_name_by_call_id.get(call_id)
+                    or "tool"
+                )
+                output_str = str(blk.get("output") or "")
+                is_err = bool(blk.get("is_error", False))
+                pi_msgs.append(
+                    {
+                        "role": "toolResult",
+                        "toolCallId": call_id,
+                        "toolName": tool_name,
+                        "content": [{"type": "text", "text": output_str}],
+                        "isError": is_err,
+                    }
+                )
             else:
-                pi_msg = {"role": "assistant", "content": [{"type": "text", "text": node.text}]}
-        else:
-            pi_msg = {"role": "user", "content": [{"type": "text", "text": node.text}]}
+                b_role = str(blk.get("role") or (node.role or "user")).lower()
+                txt = str(blk.get("text") or "")
+                if b_role == "assistant":
+                    _flush_pending_user()
+                    pending_assistant.append({"type": "text", "text": txt})
+                else:
+                    _flush_pending_assistant()
+                    pending_user.append({"type": "text", "text": txt})
 
-        records.append({"type": "message", "id": node.node_id, "parentId": pid, "timestamp": ts, "message": pi_msg})
+        _flush_pending_assistant()
+        _flush_pending_user()
+
+        if not pi_msgs:
+            fallback_role = "assistant" if (node.role or "").lower() in {"assistant", "thinking", "tool_call"} else "user"
+            pi_msgs.append({"role": fallback_role, "content": [{"type": "text", "text": node.text or ""}]})
+
+        total_msgs = len(pi_msgs)
+        cur_parent = pid
+        for m_idx, pi_msg in enumerate(pi_msgs):
+            if m_idx == total_msgs - 1:
+                rec_id = node.node_id
+            else:
+                rec_id = f"{node.node_id}__pi{m_idx}"
+                while rec_id in used_ids:
+                    rec_id = f"{node.node_id}__pi{m_idx}_{uuid.uuid4().hex[:6]}"
+                used_ids.add(rec_id)
+            records.append(
+                {"type": "message", "id": rec_id, "parentId": cur_parent, "timestamp": ts, "message": pi_msg}
+            )
+            cur_parent = rec_id
         source_node_ids.append(node.node_id)
 
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     if graph.assets:
         a_loss = LossItem(
             feature="binary_attachments",
@@ -2275,7 +2513,7 @@ def build_pi_session(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list
 
 def parse_cursor_vscdb(db_path: str | Path) -> list[ConversationGraph]:
     p = Path(db_path).expanduser()
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_readonly_uri(p), uri=True)
     graphs: list[ConversationGraph] = []
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -2323,7 +2561,7 @@ def build_cursor_sessions(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Project ConversationGraph into Cursor `state.vscdb` (`cursorDiskKV`: `composerData:*` + `bubbleId:*`) payload."""
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     if not paths:
         losses.append({"feature": "empty_conversation", "disposition": "skipped_zero_node_conversation"})
@@ -2575,7 +2813,7 @@ def parse_dsh_directory(dsh_dir: str | Path) -> list[ConversationGraph]:
 def build_dsh_v4_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Build official `@deepseek-ai/dsh@0.2.2` Format V4 sessions passing strict `Session.fromRestore`."""
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     base_ms = int(datetime.now(UTC).timestamp() * 1000)
@@ -2793,7 +3031,7 @@ def parse_gemini_cli_session(path: str | Path) -> ConversationGraph:
 def build_gemini_cli_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Project a ConversationGraph into real Gemini CLI 0.33+ `tmp/<slug>/chats/session-*.json`."""
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     slug = resolve_gemini_project_slug(None, resolved_cwd)
@@ -2857,7 +3095,7 @@ def parse_cline_home(path: str | Path, *, limit: int | None = None) -> list[Conv
     root = Path(path).expanduser()
     if root.is_file():
         if root.suffix in {".db", ".sqlite"}:
-            con = sqlite3.connect(f"file:{root}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_readonly_uri(root), uri=True)
             con.row_factory = sqlite3.Row
             out_db: list[ConversationGraph] = []
             try:
@@ -2893,7 +3131,7 @@ def parse_cline_home(path: str | Path, *, limit: int | None = None) -> list[Conv
     cdb = root / "data" / "db" / "sessions.db"
     if cdb.is_file():
         try:
-            con = sqlite3.connect(f"file:{cdb}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_readonly_uri(cdb), uri=True)
             con.row_factory = sqlite3.Row
             try:
                 if {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}.intersection({"sessions"}):
@@ -2946,7 +3184,7 @@ def parse_cline_home(path: str | Path, *, limit: int | None = None) -> list[Conv
 
 def build_cline_roo_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
@@ -2998,7 +3236,8 @@ def merge_cline_sessions_batch(
     on_collision: str = "refuse",
 ) -> list[dict[str, Any]]:
     """Batch-merge Cline sessions into Cline 3.0 CLI `data/db/sessions.db`."""
-    db = Path(db_path).expanduser()
+    assert_not_live_t3_userdata_path(db_path)
+    db = safe_expanduser(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     conn = sqlite3.connect(str(db), timeout=20.0)
@@ -3086,7 +3325,7 @@ def parse_goose_sqlite(db_path: str | Path, *, limit: int | None = None) -> list
     if not p.is_file():
         return []
     graphs: list[ConversationGraph] = []
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_readonly_uri(p), uri=True)
     conn.row_factory = sqlite3.Row
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -3183,7 +3422,8 @@ def merge_goose_sessions_batch(
     on_collision: str = "refuse",
 ) -> list[dict[str, Any]]:
     """Batch-merge Goose sessions into Goose 1.60+ `sessions/sessions.db` (`schema_version = 18`)."""
-    db = Path(db_path).expanduser()
+    assert_not_live_t3_userdata_path(db_path)
+    db = safe_expanduser(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
     now_ts = int(datetime.now(UTC).timestamp())
@@ -3340,7 +3580,7 @@ def parse_goose_session(path: str | Path) -> ConversationGraph:
 
 def build_goose_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     now_ts = int(datetime.now(UTC).timestamp())
@@ -3449,7 +3689,7 @@ def parse_aider_history(path: str | Path) -> ConversationGraph:
 
 def build_aider_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     now_iso = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
@@ -3509,7 +3749,7 @@ def parse_continue_session(path: str | Path) -> ConversationGraph:
 
 def build_continue_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -3551,7 +3791,7 @@ def parse_zed_threads_db(db_path: str | Path, *, limit: int | None = None) -> li
     if not p.is_file():
         return []
     graphs: list[ConversationGraph] = []
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_readonly_uri(p), uri=True)
     conn.row_factory = sqlite3.Row
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -3642,7 +3882,8 @@ def merge_zed_threads_batch(
     on_collision: str = "refuse",
 ) -> list[dict[str, Any]]:
     """Batch-merge Zed thread JSON payloads into Zed 1.30+ `threads/threads.db`."""
-    db = Path(db_path).expanduser()
+    assert_not_live_t3_userdata_path(db_path)
+    db = safe_expanduser(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     conn = sqlite3.connect(str(db), timeout=20.0)
@@ -3719,7 +3960,7 @@ def parse_zed_thread(path: str | Path) -> ConversationGraph:
 
 def build_zed_sessions(graph: ConversationGraph, *, cwd: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
-    losses: list[dict[str, Any]] = []
+    losses: list[dict[str, Any]] = _inherit_source_graph_losses(graph)
     paths = graph.branch_paths()
     resolved_cwd = str(Path(graph.workspace or cwd).expanduser().resolve())
     now_iso = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -4042,7 +4283,7 @@ def load_any_source(
         return parse_export_with_assets(p)
     if name_lower.endswith((".vscdb", ".sqlite", ".sqlite3", ".db")):
         try:
-            con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_readonly_uri(p), uri=True)
             try:
                 tbls = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             finally:

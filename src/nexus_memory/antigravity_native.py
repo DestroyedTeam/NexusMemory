@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import sys
 import urllib.parse
 import uuid
 from collections.abc import Iterator
@@ -26,7 +28,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .security import atomic_write_bytes, atomic_write_json, ensure_private_dir
+from .security import (
+    assert_not_live_t3_userdata_path,
+    atomic_write_bytes,
+    atomic_write_json,
+    ensure_private_dir,
+    get_real_user_home_dirs,
+    safe_expanduser,
+    sqlite_readonly_uri,
+)
 
 
 # ── Zero-Dependency Protobuf Wire Codec ──────────────────────────────────────
@@ -697,7 +707,7 @@ def read_antigravity_conv_db_steps(conv_db_path: Path, *, fallback_ms: int | Non
     if not conv_db_path.is_file():
         return steps, meta
     fallback_ms = fallback_ms or int(datetime.now(UTC).timestamp() * 1000)
-    conn = sqlite3.connect(f"file:{conv_db_path}?mode=ro", uri=True, timeout=2.0)
+    conn = sqlite3.connect(sqlite_readonly_uri(conv_db_path), uri=True, timeout=2.0)
     try:
         has_steps = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'"
@@ -813,6 +823,8 @@ def read_agyhub_summaries_proto(ag_root: Path) -> dict[str, bytes]:
 
 
 def upsert_agyhub_summaries_proto(ag_root: Path, conv_id: str, raw_summary_blob: bytes) -> bool:
+    ag_root = safe_expanduser(ag_root)
+    assert_not_live_t3_userdata_path(ag_root)
     path = ag_root / "agyhub_summaries_proto.pb"
     if not path.is_file() or not raw_summary_blob:
         return False
@@ -852,23 +864,68 @@ def read_antigravity_conversation_groups(ag_root: Path) -> dict[str, dict[str, A
     return {gid: group for gid, group in groups.items() if isinstance(group, dict)}
 
 
-def upsert_antigravity_conversation_group(
+def _safe_group_sort_order(group_obj: dict[str, Any]) -> int:
+    raw = group_obj.get("sortOrder", -1)
+    if raw is None or isinstance(raw, bool):
+        return -1
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _upsert_antigravity_conversation_group_with_name(
     ag_root: Path, conv_id: str, *, group_id: str = "", section_name: str = ""
-) -> tuple[str, bool]:
+) -> tuple[str, str, bool]:
+    ag_root = safe_expanduser(ag_root)
+    assert_not_live_t3_userdata_path(ag_root)
+    assert_not_live_t3_userdata_path(ag_root.parent)
     config, groups = _group_config(ag_root)
-    name = section_name.strip()
-    if group_id not in groups:
-        if not name or _is_uuid_like(name):
-            return group_id, False
-        group_id = next((gid for gid, g in groups.items() if isinstance(g, dict) and g.get("name") == name),
-                        group_id or str(uuid.uuid4()))
-    if group_id not in groups:
-        groups[group_id] = {"name": name, "conversationIds": [], "sortOrder": len(groups),
-                            "sortMode": "CONVERSATION_GROUP_SORT_MODE_LAST_UPDATED"}
+    group_id = (group_id or "").strip()
+    name = (section_name or "").strip()
+    readable_name = name if (name and not _is_uuid_like(name)) else ""
+
+    existing_grp = groups.get(group_id) if group_id else None
+    existing_gname_raw = str(existing_grp.get("name") or "").strip() if isinstance(existing_grp, dict) else ""
+    existing_gname = existing_gname_raw if (existing_gname_raw and not _is_uuid_like(existing_gname_raw)) else ""
+    has_valid_existing = isinstance(existing_grp, dict) and bool(existing_gname)
+
+    changed = False
+    if not has_valid_existing:
+        if not readable_name:
+            return "", "", False
+        matched_gid = next(
+            (
+                gid
+                for gid, g in groups.items()
+                if isinstance(g, dict)
+                and str(g.get("name") or "").strip().lower() == readable_name.lower()
+                and not _is_uuid_like(str(g.get("name") or "").strip())
+            ),
+            None,
+        )
+        if matched_gid is not None:
+            group_id = matched_gid
+        else:
+            if not group_id:
+                group_id = str(uuid.uuid4())
+            next_sort_order = (
+                max((_safe_group_sort_order(g) for g in groups.values() if isinstance(g, dict)), default=-1) + 1
+            )
+            groups[group_id] = {
+                "name": readable_name,
+                "conversationIds": [],
+                "sortOrder": next_sort_order,
+                "sortMode": "CONVERSATION_GROUP_SORT_MODE_LAST_UPDATED",
+            }
+            changed = True
+
     group = groups[group_id]
     if not isinstance(group, dict) or not isinstance(group.setdefault("conversationIds", []), list):
         raise ValueError("invalid Antigravity conversation group")
-    changed = False
+    canonical_raw = str(group.get("name") or "").strip()
+    canonical_name = canonical_raw if (canonical_raw and not _is_uuid_like(canonical_raw)) else readable_name
+
     for other_gid, other_group in groups.items():
         if other_gid == group_id or not isinstance(other_group, dict):
             continue
@@ -880,10 +937,19 @@ def upsert_antigravity_conversation_group(
         group["conversationIds"].append(conv_id)
         changed = True
     if not changed:
-        return group_id, False
+        return group_id, canonical_name, False
     directory = ensure_private_dir(ag_root.parent / "config")
     atomic_write_json(directory / "config.json", config, mode=0o600)
-    return group_id, True
+    return group_id, canonical_name, True
+
+
+def upsert_antigravity_conversation_group(
+    ag_root: Path, conv_id: str, *, group_id: str = "", section_name: str = ""
+) -> tuple[str, bool]:
+    resolved_gid, _canonical_name, changed = _upsert_antigravity_conversation_group_with_name(
+        ag_root, conv_id, group_id=group_id, section_name=section_name
+    )
+    return resolved_gid, changed
 
 
 def read_antigravity_summaries(ag_root: Path) -> dict[str, dict[str, Any]]:
@@ -891,7 +957,7 @@ def read_antigravity_summaries(ag_root: Path) -> dict[str, dict[str, Any]]:
     summaries: dict[str, dict[str, Any]] = {cid: {"raw_summary": blob} for cid, blob in read_agyhub_summaries_proto(ag_root).items()}
     db = ag_root / "conversation_summaries.db"
     if db.is_file():
-        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_readonly_uri(db), uri=True)
         try:
             conn.row_factory = sqlite3.Row
             if any(r[1] == "conversation_id" for r in conn.execute("PRAGMA table_info(conversation_summaries)")):
@@ -917,6 +983,70 @@ def read_antigravity_summaries(ag_root: Path) -> dict[str, dict[str, Any]]:
     return summaries
 
 
+def resolve_antigravity_app_storage_path(gemini_home: Path) -> Path | None:
+    """Resolve platform-specific Antigravity `app_storage.json` relative to `gemini_home.parent`.
+
+    Checks the host OS location first (`Library/Application Support/Antigravity/app_storage.json` on macOS,
+    `.config/Antigravity/app_storage.json` on Linux, `AppData/Roaming/Antigravity/app_storage.json` on Windows),
+    and falls back to whichever of those 3 exists under `gemini_home.parent` for cross-platform test fixtures.
+    """
+    gh = safe_expanduser(gemini_home)
+    base_home = gh.parent.parent if (gh.name == "antigravity" and gh.parent.name == ".gemini") else gh.parent
+    mac_rel = Path("Library") / "Application Support" / "Antigravity" / "app_storage.json"
+    linux_rel = Path(".config") / "Antigravity" / "app_storage.json"
+    win_rel = Path("AppData") / "Roaming" / "Antigravity" / "app_storage.json"
+    if sys.platform == "darwin":
+        ordered_rels = (mac_rel, linux_rel, win_rel)
+    elif os.name == "nt" or sys.platform == "win32":
+        ordered_rels = (win_rel, mac_rel, linux_rel)
+    else:
+        ordered_rels = (linux_rel, mac_rel, win_rel)
+    for rel in ordered_rels:
+        cand = base_home / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _normalize_antigravity_workspace_path(raw_path: str) -> str:
+    """Canonicalize workspace paths across symlinks and `/Volumes/NexusHub` mount aliases."""
+    if not raw_path or not raw_path.strip():
+        return ""
+    expanded = safe_expanduser(raw_path.strip())
+    path = os.path.abspath(str(expanded))
+    if os.path.exists(path):
+        path = os.path.realpath(path)
+    path_posix = path.replace("\\", "/")
+    if path_posix.startswith("/System/Volumes/Data/Users/"):
+        path_posix = path_posix[len("/System/Volumes/Data") :]
+    if path_posix.startswith("/Volumes/NexusHub/Users/"):
+        path_posix = path_posix[len("/Volumes/NexusHub") :]
+    mount = Path("/Volumes/NexusHub")
+    p_obj = Path(path_posix)
+    mapped = False
+    for home_dir in get_real_user_home_dirs():
+        alias = home_dir / "Documents" / "NexusHub"
+        try:
+            if p_obj.is_relative_to(alias):
+                path_posix = (mount / p_obj.relative_to(alias)).as_posix()
+                mapped = True
+                break
+        except ValueError:
+            continue
+    if not mapped:
+        path_posix = re.sub(
+            r"^/(?:Users|home)/[^/]+/Documents/NexusHub(?=/|$)",
+            "/Volumes/NexusHub",
+            path_posix,
+        )
+    final_path = str(Path(path_posix)) if os.name == "nt" and ":" in path_posix[:3] else path_posix
+    if os.path.exists(final_path):
+        final_path = os.path.realpath(final_path)
+    if len(final_path) > 1:
+        final_path = final_path.rstrip("/\\")
+    return final_path
+
+
 def resolve_or_register_antigravity_project(
     gemini_home: Path,
     ws_cwd: str,
@@ -924,18 +1054,22 @@ def resolve_or_register_antigravity_project(
     now_ms: int,
 ) -> tuple[str, str]:
     """Match or create `<gemini_home>/config/projects/<uuid>.json` & register `conv_id`."""
+    gemini_home = safe_expanduser(gemini_home)
+    assert_not_live_t3_userdata_path(gemini_home)
     if not ws_cwd or ws_cwd in {".", "/"}:
         return "", ""
     try:
-        effective_ws = str(Path(ws_cwd).expanduser().resolve())
+        effective_ws = str(safe_expanduser(ws_cwd).resolve())
     except OSError:
         effective_ws = ws_cwd
+    canon_ws = _normalize_antigravity_workspace_path(ws_cwd)
     folder_uri = encode_antigravity_file_uri(effective_ws)
     projects_dir = gemini_home / "config" / "projects"
     now_iso = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     if projects_dir.is_dir():
-        for pfile in sorted(projects_dir.glob("*.json")):
+        matched_candidates: list[tuple[tuple[int, int, int], Path, dict[str, Any]]] = []
+        for idx, pfile in enumerate(sorted(projects_dir.glob("*.json"))):
             try:
                 val = json.loads(pfile.read_text(encoding="utf-8-sig"))
             except (OSError, json.JSONDecodeError):
@@ -950,30 +1084,42 @@ def resolve_or_register_antigravity_project(
                 dec = decode_antigravity_file_uri(str(r.get("folderUri") or ""))
                 if not dec:
                     continue
+                dec_canon = _normalize_antigravity_workspace_path(dec)
                 try:
-                    dec_res = str(Path(dec).expanduser().resolve())
-                except OSError:
-                    dec_res = dec
-                try:
-                    same_folder = Path(dec_res).samefile(effective_ws)
+                    same_folder = safe_expanduser(dec).samefile(effective_ws)
                 except OSError:
                     same_folder = False
-                if dec_res == effective_ws or same_folder:
+                if (canon_ws and dec_canon == canon_ws) or dec == effective_ws or same_folder:
                     matched = True
                     break
             if not matched:
                 continue
-            pid = str(val.get("id") or pfile.stem)
-            pname = str(val.get("name") or Path(effective_ws).name or "Workspace")
-            pc = val.setdefault("projectConversations", {"conversations": []})
-            convs = pc.setdefault("conversations", [])
+            convs_raw = ((val.get("projectConversations") or {}).get("conversations"))
+            convs_list = convs_raw if isinstance(convs_raw, list) else []
+            has_conv = 1 if any(isinstance(c, dict) and c.get("conversationId") == conv_id for c in convs_list) else 0
+            conv_count = sum(1 for c in convs_list if isinstance(c, dict) and c.get("conversationId"))
+            matched_candidates.append(((has_conv, conv_count, -idx), pfile, val))
+
+        if matched_candidates:
+            matched_candidates.sort(key=lambda item: item[0], reverse=True)
+            _, best_pfile, best_val = matched_candidates[0]
+            pid = str(best_val.get("id") or best_pfile.stem)
+            pname = str(best_val.get("name") or Path(effective_ws).name or "Workspace")
+            pc = best_val.get("projectConversations")
+            if not isinstance(pc, dict):
+                pc = {"conversations": []}
+                best_val["projectConversations"] = pc
+            convs = pc.get("conversations")
+            if not isinstance(convs, list):
+                convs = []
+                pc["conversations"] = convs
             if not any(isinstance(c, dict) and c.get("conversationId") == conv_id for c in convs):
                 convs.insert(0, {"conversationId": conv_id})
-                val["updatedAt"] = now_iso
-                atomic_write_json(pfile, val, mode=0o600)
+                best_val["updatedAt"] = now_iso
+                atomic_write_json(best_pfile, best_val, mode=0o600)
             return pid, pname
 
-    pid = deterministic_uuid_v4(f"ag-proj:{effective_ws}")
+    pid = deterministic_uuid_v4(f"ag-proj:{canon_ws or effective_ws}")
     pname = Path(effective_ws).name or "Workspace"
     ensure_private_dir(projects_dir)
     proj_file = projects_dir / f"{pid}.json"
@@ -990,17 +1136,24 @@ def resolve_or_register_antigravity_project(
         },
         mode=0o600,
     )
-    # Also register into Antigravity's `app_storage.json` (`projectsOrder`) if present
-    app_storage = gemini_home.parent / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
-    if app_storage.is_file():
+    # Also register into Antigravity's platform `app_storage.json` (`projectsOrder`) if present
+    app_storage = resolve_antigravity_app_storage_path(gemini_home)
+    if app_storage is not None and app_storage.is_file():
+        assert_not_live_t3_userdata_path(app_storage)
         try:
             st = json.loads(app_storage.read_text(encoding="utf-8-sig"))
             if isinstance(st, dict):
                 raw_order = st.get("projectsOrder")
-                order = json.loads(raw_order) if isinstance(raw_order, str) else []
+                order = (
+                    json.loads(raw_order)
+                    if isinstance(raw_order, str)
+                    else (raw_order if isinstance(raw_order, list) else [])
+                )
                 if isinstance(order, list) and pid not in order:
                     order.insert(0, pid)
-                    st["projectsOrder"] = json.dumps(order)
+                    st["projectsOrder"] = (
+                        json.dumps(order) if isinstance(raw_order, str) or raw_order is None else order
+                    )
                     atomic_write_json(app_storage, st, mode=0o600)
         except (OSError, json.JSONDecodeError):
             pass
@@ -1020,6 +1173,9 @@ def write_antigravity_native_conversation(
 ) -> dict[str, Any]:
     """Write native Antigravity 2.x `conversations/<uuid>.db`, `annotations/<uuid>.pbtxt`,
     `config/projects/<project_uuid>.json`, and `conversation_summaries.db` (`raw_summary` + FTS5)."""
+    ag_root = safe_expanduser(ag_root)
+    assert_not_live_t3_userdata_path(ag_root)
+    assert_not_live_t3_userdata_path(ag_root.parent)
     # Accept the historical tuple API as well as lossless MessageNode-like
     # dictionaries.  The latter is what the transaction writer uses so rich
     # intermediate events survive native projection.
@@ -1031,9 +1187,9 @@ def write_antigravity_native_conversation(
             role, text, ts = item
             rich_turns.append({"role": role, "text": text, "timestamp": ts})
     turns = rich_turns
-    group_id = str(group_id or "")
+    group_id = str(group_id or "").strip()
     try:
-        effective_ws = str(Path(workspace).expanduser().resolve()) if workspace and workspace != "." else ""
+        effective_ws = str(safe_expanduser(workspace).resolve()) if workspace and workspace != "." else ""
     except OSError:
         effective_ws = workspace or ""
     folder_uri = encode_antigravity_file_uri(effective_ws) if effective_ws else ""
@@ -1043,7 +1199,7 @@ def write_antigravity_native_conversation(
     summaries_db = ag_root / "conversation_summaries.db"
     # Active-run guard: NEVER overwrite a conversation Antigravity marks RUNNING!
     if summaries_db.is_file():
-        ro = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=2.0)
+        ro = sqlite3.connect(sqlite_readonly_uri(summaries_db), uri=True, timeout=2.0)
         try:
             row = ro.execute(
                 "SELECT COALESCE(status, ''), COALESCE(not_fully_idle, 0) FROM conversation_summaries WHERE conversation_id = ?",
@@ -1056,12 +1212,19 @@ def write_antigravity_native_conversation(
         finally:
             ro.close()
 
-    section_name = (section_name or "").strip()
+    raw_section_name = (section_name or "").strip()
+    section_name = "" if _is_uuid_like(raw_section_name) else raw_section_name
     config_group_updated = False
-    if section_name or (group_id and (ag_root.parent / "config").exists()):
-        group_id, config_group_updated = upsert_antigravity_conversation_group(
-            ag_root, conv_id, group_id=group_id, section_name=section_name
-        )
+    if (
+        raw_section_name
+        or (ag_root.parent / "config").exists()
+        or ag_root.parent.name == ".gemini"
+        or _is_uuid_like(group_id)
+    ):
+        if group_id or raw_section_name:
+            group_id, section_name, config_group_updated = _upsert_antigravity_conversation_group_with_name(
+                ag_root, conv_id, group_id=group_id, section_name=raw_section_name
+            )
 
     # 1. Project registry under `<gemini_home>/config/projects/<uuid>.json`
     gemini_home = ag_root.parent if ag_root.parent.name == ".gemini" else None

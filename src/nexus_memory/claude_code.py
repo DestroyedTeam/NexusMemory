@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .model import ConversationGraph, MessageNode, UsageSummary, content_text, extract_links
+from .model import ConversationGraph, LossItem, MessageNode, UsageSummary, content_text, extract_links
 from .security import is_ephemeral_scratch_path, is_synthetic_mesh_id
 
 TESTED_CLAUDE_CODE_VERSION = "2.1.335"
@@ -113,30 +113,157 @@ def _coalesce_alternating_turns(source_path: list[MessageNode]) -> tuple[list[di
     return turns, merged_count, prepended_opener
 
 
+def _first_nonempty_str(mapping: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_tool_input_dict(mapping: dict[str, Any]) -> dict[str, Any]:
+    candidates = [mapping[k] for k in ("input", "arguments", "arguments_json") if k in mapping]
+    raw: Any = None
+    for val in candidates:
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if isinstance(val, dict) and not val and any(
+            other is not None
+            and not (isinstance(other, str) and not other.strip())
+            and not (isinstance(other, dict) and not other)
+            for other in candidates
+        ):
+            continue
+        raw = val
+        break
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"raw": raw}
+        return parsed if isinstance(parsed, dict) else {"raw": parsed}
+    return {"raw": raw}
+
+
+def _extract_tool_result_content(mapping: dict[str, Any], fallback: Any = "") -> str | list[Any]:
+    for cand in (mapping.get("content"), mapping.get("output"), mapping.get("result"), fallback):
+        if cand is None:
+            continue
+        if isinstance(cand, str):
+            if cand:
+                return cand
+            continue
+        if isinstance(cand, list):
+            if cand:
+                return cand
+            continue
+        return json.dumps(cand, ensure_ascii=False)
+    return ""
+
+
+def _normalize_claude_list_item(item: dict[str, Any], node: MessageNode) -> dict[str, Any]:
+    btype = item.get("type")
+    if btype in {"tool_use", "toolCall", "tool_call", "function_call"}:
+        return {
+            **item,
+            "type": "tool_use",
+            "id": _first_nonempty_str(item, "id", "call_id", "callId", "tool_use_id"),
+            "name": _first_nonempty_str(item, "name", "tool_name", "toolName", "tool"),
+            "input": _extract_tool_input_dict(item),
+        }
+    if btype in {"tool_result", "toolResult", "function_call_output"}:
+        parent_tid = (
+            node.parent_tool_use_id.strip()
+            if isinstance(node.parent_tool_use_id, str) and node.parent_tool_use_id.strip()
+            else None
+        )
+        norm: dict[str, Any] = {
+            **item,
+            "type": "tool_result",
+            "tool_use_id": _first_nonempty_str(item, "tool_use_id", "toolCallId", "call_id", "callId", "id")
+            or parent_tid,
+            "content": _extract_tool_result_content(item, ""),
+        }
+        if not isinstance(norm.get("is_error"), bool) and isinstance(item.get("isError"), bool):
+            norm["is_error"] = item["isError"]
+        return norm
+    return item
+
+
 def _node_blocks(node: MessageNode) -> list[dict[str, Any]]:
     data = node.content if isinstance(node.content, dict) else {}
     if node.role in {"user", "assistant"}:
         if isinstance(node.content, list):
-            return [item for item in node.content if isinstance(item, dict)]
+            return [_normalize_claude_list_item(item, node) for item in node.content if isinstance(item, dict)]
+        if node.event_type in {"tool_use", "tool_call", "function_call"} and data:
+            return [
+                {
+                    "type": "tool_use",
+                    "id": _first_nonempty_str(data, "id", "call_id", "callId", "tool_use_id"),
+                    "name": _first_nonempty_str(data, "name", "tool_name", "toolName", "tool"),
+                    "input": _extract_tool_input_dict(data),
+                }
+            ]
+        if node.event_type in {"tool_result", "function_call_output"} and data:
+            parent_tid = (
+                node.parent_tool_use_id.strip()
+                if isinstance(node.parent_tool_use_id, str) and node.parent_tool_use_id.strip()
+                else None
+            )
+            return [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": _first_nonempty_str(data, "tool_use_id", "toolCallId", "call_id", "callId", "id")
+                    or parent_tid,
+                    "content": _extract_tool_result_content(data, node.text),
+                    "is_error": data.get("is_error")
+                    if isinstance(data.get("is_error"), bool)
+                    else (data.get("isError") if isinstance(data.get("isError"), bool) else None),
+                }
+            ]
         return [{"type": "text", "text": node.text}]
     if node.role == "thinking":
-        return [{"type": "thinking", "thinking": data.get("thinking") or node.text,
-                 "signature": data.get("signature")}]
+        return [
+            {
+                "type": "thinking",
+                "thinking": _first_nonempty_str(data, "thinking", "summary", "text") or node.text,
+                "signature": _first_nonempty_str(data, "signature"),
+            }
+        ]
     if node.role == "tool_call":
-        args = data.get("input", data.get("arguments", data.get("arguments_json", {})))
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                args = {"raw": args}
-        return [{"type": "tool_use", "id": data.get("id") or data.get("call_id"),
-                 "name": data.get("name") or data.get("tool_name"), "input": args}]
+        return [
+            {
+                "type": "tool_use",
+                "id": _first_nonempty_str(data, "id", "call_id", "callId", "tool_use_id"),
+                "name": _first_nonempty_str(data, "name", "tool_name", "toolName", "tool"),
+                "input": _extract_tool_input_dict(data),
+            }
+        ]
     if node.role in {"tool_result", "tool"}:
-        value = data.get("content", data.get("output", node.content if isinstance(node.content, list) else node.text))
-        if not isinstance(value, (str, list)):
-            value = json.dumps(value, ensure_ascii=False)
-        return [{"type": "tool_result", "tool_use_id": data.get("tool_use_id", data.get("call_id") or node.parent_tool_use_id),
-                 "content": value, "is_error": data.get("is_error")}]
+        parent_tid = (
+            node.parent_tool_use_id.strip()
+            if isinstance(node.parent_tool_use_id, str) and node.parent_tool_use_id.strip()
+            else None
+        )
+        fallback_val = node.content if isinstance(node.content, list) else node.text
+        is_err = (
+            data.get("is_error")
+            if isinstance(data.get("is_error"), bool)
+            else (data.get("isError") if isinstance(data.get("isError"), bool) else None)
+        )
+        return [
+            {
+                "type": "tool_result",
+                "tool_use_id": _first_nonempty_str(data, "tool_use_id", "toolCallId", "call_id", "callId", "id")
+                or parent_tid,
+                "content": _extract_tool_result_content(data, fallback_val),
+                "is_error": is_err,
+            }
+        ]
     return []
 
 
@@ -626,6 +753,16 @@ def build_native_sessions(
                 "disposition": "one_native_session_per_leaf_path; exact graph retained in portable.json",
             }
         )
+    if any(str(graph.metadata.get(k) or "").strip() for k in ("section_name", "section_id", "group_title", "group_id")):
+        sec_loss = LossItem(
+            feature="sidebar_section_group",
+            disposition="archived_sidecar_only",
+            source_id=graph.source_id,
+            target_capability="claude-code:native_sections=False",
+            reason="Claude Code CLI does not support native sidebar section groups; section membership preserved in portable.json hierarchy.",
+        ).to_dict()
+        sec_loss["count"] = 1
+        losses.append(sec_loss)
     return sessions, losses
 
 

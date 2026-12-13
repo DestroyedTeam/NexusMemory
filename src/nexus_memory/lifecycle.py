@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .security import atomic_write_json, ensure_within_root
+from .security import atomic_write_json, ensure_within_root, safe_expanduser
 
 DEFAULT_MAX_KEEP_TRANSACTIONS = 3
 DEFAULT_MAX_AGE_DAYS = 7.0
@@ -220,8 +220,12 @@ def _collect_tx_backup_files(jroot: Path, tx: dict[str, Any]) -> list[Path]:
     for raw_p in (
         tx.get("backup_archive"),
         (tx.get("claude_dir_backup") or {}).get("backup_archive") if isinstance(tx.get("claude_dir_backup"), dict) else None,
+        (tx.get("antigravity_config_backup") or {}).get("backup_archive") if isinstance(tx.get("antigravity_config_backup"), dict) else None,
+        (tx.get("antigravity_app_storage_backup") or {}).get("backup_archive") if isinstance(tx.get("antigravity_app_storage_backup"), dict) else None,
         str(jroot / "pristine_target_backup.tar.gz"),
         str(jroot / "pristine_claude_backup.tar.gz"),
+        str(jroot / "pristine_antigravity_config_backup.tar.gz"),
+        str(jroot / "pristine_antigravity_app_storage_backup.tar.gz"),
     ):
         if not raw_p:
             continue
@@ -303,7 +307,7 @@ def scan_reclaimable_storage(
 
     candidate_dirs: list[Path] = []
     if include_desktop:
-        desktop = Path.home() / "Desktop"
+        desktop = safe_expanduser("~") / "Desktop"
         if desktop.is_dir():
             for child in sorted(desktop.iterdir()):
                 if child.is_dir() and not child.is_symlink() and child.name.startswith("nexus-memory-bundle"):

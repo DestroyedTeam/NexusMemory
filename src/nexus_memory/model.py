@@ -13,6 +13,7 @@ Separates distinct concepts instead of conflating them:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -410,3 +411,254 @@ def extract_links(value: Any) -> tuple[str, ...]:
             seen_set.add(cleaned)
             seen.append(cleaned)
     return tuple(seen)
+
+
+def _first_present(mapping: dict[str, Any], *keys: str) -> Any:
+    """Return the first key whose value is not None (and non-empty if str), avoiding `.get(k, fb)` None traps."""
+    for k in keys:
+        v = mapping.get(k)
+        if v is None:
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        return v
+    return None
+
+
+def _coerce_tool_input_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"raw": parsed}
+        except json.JSONDecodeError:
+            return {"raw": raw}
+    if raw is None:
+        return {}
+    return {"raw": raw}
+
+
+def _coerce_tool_output_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        txt = content_text(raw)
+        if txt:
+            return txt
+        return json.dumps(raw, ensure_ascii=False)
+    if isinstance(raw, dict):
+        txt = content_text(raw)
+        if txt:
+            return txt
+        return json.dumps(raw, ensure_ascii=False)
+    return str(raw)
+
+
+def expand_message_node_blocks(node: MessageNode) -> list[dict[str, Any]]:
+    """Expand any canonical `MessageNode` (including Claude list-content blocks) into typed ordered blocks.
+
+    Returned block dicts use one of 4 canonical shapes:
+      - `{"kind": "text", "role": "user"|"assistant"|"system"|"developer", "text": str}`
+      - `{"kind": "thinking", "text": str, "signature": str | None, "redacted": bool}`
+      - `{"kind": "tool_use", "call_id": str, "name": str, "input": dict, "command": str | None, "cwd": str | None}`
+      - `{"kind": "tool_result", "call_id": str, "name": str | None, "output": str, "is_error": bool, "exit_code": int | None}`
+    """
+    blocks: list[dict[str, Any]] = []
+    norm_role = (node.role or "user").lower()
+
+    if isinstance(node.content, list):
+        for item in node.content:
+            if isinstance(item, str):
+                if item.strip():
+                    blocks.append(
+                        {
+                            "kind": "text",
+                            "role": "assistant" if norm_role == "assistant" else "user",
+                            "text": item,
+                        }
+                    )
+                continue
+            if not isinstance(item, dict):
+                continue
+            btype = str(item.get("type") or "").strip()
+            if btype in {"text", "input_text", "output_text"}:
+                txt = str(item.get("text") or "")
+                if txt.strip():
+                    blocks.append(
+                        {
+                            "kind": "text",
+                            "role": "assistant" if norm_role == "assistant" else "user",
+                            "text": txt,
+                        }
+                    )
+            elif btype == "thinking":
+                t_txt = str(_first_present(item, "thinking", "summary", "text") or "")
+                if t_txt.strip():
+                    sig = _first_present(item, "signature")
+                    blocks.append(
+                        {
+                            "kind": "thinking",
+                            "text": t_txt,
+                            "signature": str(sig) if isinstance(sig, str) else None,
+                            "redacted": False,
+                        }
+                    )
+            elif btype == "redacted_thinking":
+                data_s = str(item.get("data") or "")
+                blocks.append(
+                    {
+                        "kind": "thinking",
+                        "text": data_s or "[redacted_thinking]",
+                        "signature": None,
+                        "redacted": True,
+                    }
+                )
+            elif btype in {"tool_use", "toolCall", "tool_call", "function_call"}:
+                call_id = str(_first_present(item, "id", "call_id", "callId", "tool_use_id") or "")
+                name = str(_first_present(item, "name", "tool_name", "toolName", "tool") or "")
+                raw_in = None
+                for k in ("input", "arguments", "arguments_json"):
+                    if k in item and item[k] is not None:
+                        raw_in = item[k]
+                        break
+                inp = _coerce_tool_input_dict(raw_in)
+                cmd = _first_present(item, "command")
+                if cmd is None and isinstance(inp.get("command"), str) and inp["command"].strip():
+                    cmd = inp["command"]
+                cwd = _first_present(item, "cwd")
+                if cwd is None and isinstance(inp.get("cwd"), str) and inp["cwd"].strip():
+                    cwd = inp["cwd"]
+                blocks.append(
+                    {
+                        "kind": "tool_use",
+                        "call_id": call_id,
+                        "name": name,
+                        "input": inp,
+                        "command": str(cmd) if cmd is not None else None,
+                        "cwd": str(cwd) if cwd is not None else None,
+                    }
+                )
+            elif btype in {"tool_result", "toolResult", "function_call_output"}:
+                call_id = str(
+                    _first_present(item, "tool_use_id", "toolCallId", "call_id", "callId", "id")
+                    or node.parent_tool_use_id
+                    or ""
+                )
+                name = _first_present(item, "tool_name", "toolName", "name")
+                raw_out = None
+                for k in ("content", "output", "text"):
+                    if k in item and item[k] is not None:
+                        raw_out = item[k]
+                        break
+                out_txt = _coerce_tool_output_text(raw_out)
+                exit_code = item.get("exit_code") if item.get("exit_code") is not None else item.get("exitCode")
+                blocks.append(
+                    {
+                        "kind": "tool_result",
+                        "call_id": call_id,
+                        "name": str(name) if name is not None else None,
+                        "output": out_txt,
+                        "is_error": bool(item.get("is_error") or item.get("isError")),
+                        "exit_code": exit_code,
+                    }
+                )
+            elif item.get("text"):
+                txt = str(item.get("text") or "")
+                if txt.strip():
+                    blocks.append(
+                        {
+                            "kind": "text",
+                            "role": "assistant" if norm_role == "assistant" else "user",
+                            "text": txt,
+                        }
+                    )
+        if blocks:
+            return blocks
+
+    data = node.content if isinstance(node.content, dict) else {}
+    if norm_role == "thinking" or node.event_type in {"thinking", "reasoning"}:
+        t_txt = str(_first_present(data, "thinking", "summary", "text") or node.text or "")
+        if t_txt.strip():
+            sig = _first_present(data, "signature")
+            return [
+                {
+                    "kind": "thinking",
+                    "text": t_txt,
+                    "signature": str(sig) if isinstance(sig, str) else None,
+                    "redacted": bool(data.get("type") == "redacted_thinking"),
+                }
+            ]
+        return []
+
+    if norm_role == "tool_call" or node.event_type in {"tool_use", "tool_call", "function_call"}:
+        call_id = str(_first_present(data, "id", "call_id", "callId", "tool_use_id") or "")
+        name = str(_first_present(data, "name", "tool_name", "toolName", "tool") or "")
+        raw_in = None
+        for k in ("input", "arguments", "arguments_json"):
+            if k in data and data[k] is not None:
+                raw_in = data[k]
+                break
+        inp = _coerce_tool_input_dict(raw_in)
+        cmd = _first_present(data, "command")
+        if cmd is None and isinstance(inp.get("command"), str) and inp["command"].strip():
+            cmd = inp["command"]
+        if cmd is None and not inp and node.text.strip():
+            cmd = node.text.strip()
+        cwd = _first_present(data, "cwd")
+        if cwd is None and isinstance(inp.get("cwd"), str) and inp["cwd"].strip():
+            cwd = inp["cwd"]
+        if call_id or name or inp or cmd:
+            return [
+                {
+                    "kind": "tool_use",
+                    "call_id": call_id,
+                    "name": name,
+                    "input": inp,
+                    "command": str(cmd) if cmd is not None else None,
+                    "cwd": str(cwd) if cwd is not None else None,
+                }
+            ]
+        return []
+
+    if norm_role in {"tool_result", "tool"} or node.event_type in {"tool_result", "function_call_output"}:
+        call_id = str(
+            _first_present(data, "tool_use_id", "toolCallId", "call_id", "callId", "id")
+            or node.parent_tool_use_id
+            or ""
+        )
+        name = _first_present(data, "tool_name", "toolName", "name")
+        raw_out = None
+        for k in ("content", "output", "text"):
+            if k in data and data[k] is not None:
+                raw_out = data[k]
+                break
+        if raw_out is None:
+            raw_out = node.text
+        out_txt = _coerce_tool_output_text(raw_out)
+        exit_code = data.get("exit_code") if data.get("exit_code") is not None else data.get("exitCode")
+        if call_id or name or out_txt or exit_code is not None:
+            return [
+                {
+                    "kind": "tool_result",
+                    "call_id": call_id,
+                    "name": str(name) if name is not None else None,
+                    "output": out_txt,
+                    "is_error": bool(data.get("is_error") or data.get("isError")),
+                    "exit_code": exit_code,
+                }
+            ]
+        return []
+
+    txt = node.text if isinstance(node.text, str) and node.text.strip() else content_text(node.content)
+    if txt and txt.strip():
+        return [{"kind": "text", "role": norm_role, "text": txt}]
+    return []
+
