@@ -237,7 +237,8 @@ pub fn reject_live_t3_userdata_write(target: &Path) -> Result<(), StoreError> {
 /// Gate resource writes (skills/rules/MCP) into live `~/.t3/userdata/providers/antigravity/*/config`
 /// behind explicit opt-in (`NMS_ALLOW_T3_AG_RESOURCE_SYNC=1`) so host `~/.t3/userdata/` stays
 /// strictly read-only by default while isolated temp test sandboxes continue working.
-/// Always canonicalizes `home_root` FIRST (so `/tmp/symlink -> $HOME` cannot bypass!).
+/// Always canonicalizes `home_root` FIRST (so `/tmp/symlink -> $HOME` cannot bypass!), while
+/// permitting resolved OS temp directories (crucial on Windows where `%TEMP%` lives under `%USERPROFILE%`).
 pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
     let opted_in = std::env::var("NMS_ALLOW_T3_AG_RESOURCE_SYNC")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
@@ -252,16 +253,24 @@ pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
     let live_t3_norm = canonicalize_for_security_fence(&live_home.join(".t3").join("userdata"));
     let root_norm = canonicalize_for_security_fence(home_root);
     let root_t3_norm = canonicalize_for_security_fence(&home_root.join(".t3").join("userdata"));
-    !(path_has_prefix_fence(&root_norm, &live_home_norm)
-        || path_has_prefix_fence(&root_norm, &live_t3_norm)
-        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm))
+    if path_has_prefix_fence(&root_norm, &live_t3_norm)
+        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm)
+    {
+        return false;
+    }
+    let temp_norm = canonicalize_for_security_fence(&std::env::temp_dir());
+    if path_has_prefix_fence(&root_norm, &temp_norm) {
+        return true;
+    }
+    !path_has_prefix_fence(&root_norm, &live_home_norm)
 }
 
 /// Whether experimental Tier-C synthetic JSON writes (`windsurf`, `trae`, `warp-oz`, `kiro`,
 /// `amp`, `zed`, `goose`) are permitted for `target_or_home`.
-/// On the live host `$HOME`, these degrade to read-only by default unless
-/// `NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1` is explicitly set; isolated temp sandboxes
-/// (unit/E2E tests) remain testable. Fail-closed when `HOME`/`USERPROFILE` is unset.
+/// On the live host `$HOME` / `%USERPROFILE%`, these degrade to read-only by default unless
+/// `NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1` is explicitly set; resolved OS temp sandboxes
+/// (including Windows `%USERPROFILE%\AppData\Local\Temp`) remain testable while symlinks from
+/// temp back into `$HOME` are still blocked. Fail-closed when `HOME`/`USERPROFILE` is unset.
 pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
     if std::env::var("NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES")
         .ok()
@@ -275,6 +284,10 @@ pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
     };
     let norm_home = canonicalize_for_security_fence(&live_home);
     let norm_target = canonicalize_for_security_fence(target_or_home);
+    let norm_temp = canonicalize_for_security_fence(&std::env::temp_dir());
+    if path_has_prefix_fence(&norm_target, &norm_temp) {
+        return true;
+    }
     !path_has_prefix_fence(&norm_target, &norm_home)
 }
 
