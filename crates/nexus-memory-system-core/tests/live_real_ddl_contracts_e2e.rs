@@ -8,16 +8,21 @@
 use nexus_memory_system_core::adapters::deterministic_uuid_v4;
 use nexus_memory_system_core::antigravity_native::{
     encode_antigravity_file_uri, read_antigravity_conversation_groups,
+    resolve_or_register_antigravity_project,
+};
+use nexus_memory_system_core::coordinator::{
+    AcquireMode, AcquireOutcome, AcquireRequest, ProcessLivenessProbe,
 };
 use nexus_memory_system_core::cross_harness_gc::{
     run_cross_harness_gc_with_probe, ColdSessionAction, CrossHarnessGcPolicy,
 };
+use nexus_memory_system_core::onboarding::{execute_lossless_detach, DetachOptions};
 use nexus_memory_system_core::registry_repair::{
-    repair_registries_with_probe, RegistryRepairOptions,
+    repair_registries_from_db_path, repair_registries_with_probe, RegistryRepairOptions,
 };
 use nexus_memory_system_core::runtime_guards::{
-    gui_process_tokens, reject_live_t3_userdata_write, verify_external_sqlite_schema,
-    GuiProcessProbe,
+    gui_process_tokens, is_live_t3_userdata_resource_write_allowed, reject_live_t3_userdata_write,
+    verify_external_sqlite_schema, GuiProcessProbe,
 };
 use nexus_memory_system_core::{EventDraft, EventStore};
 use rusqlite::{params, Connection};
@@ -2137,4 +2142,1001 @@ fn p1_6_antigravity_three_way_group_id_alignment_and_group_migration() {
         "P1-6: stale old section tag MUST be removed on group switch: {ann_after}"
     );
     assert!(ann_after.contains("section:Next Era"));
+}
+
+struct AlwaysAlivePidProbe;
+impl ProcessLivenessProbe for AlwaysAlivePidProbe {
+    fn is_process_alive(&self, _pid: u32, _start_tag: Option<&str>) -> bool {
+        true
+    }
+}
+
+#[test]
+fn r2_p0_1_and_p0_2_t3_write_gates_and_symlink_traversal_fences() {
+    let tmp = tempdir().unwrap();
+    let now_ms = 1_796_001_000_000i64;
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+
+    let live_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .expect("HOME or USERPROFILE must be set");
+    let live_t3_mcp = live_home
+        .join(".t3/userdata/providers/antigravity/fake-instance/antigravity-acp/mcp_config.json");
+
+    // P0-1a: `sync_mcp_to_harness_config` MUST reject live `$HOME/.t3/userdata/` (including direct IPC!)
+    let mcp_err = store
+        .sync_mcp_to_harness_config("antigravity", "global", "", &live_t3_mcp, now_ms)
+        .expect_err("P0-1: sync_mcp_to_harness_config must reject live ~/.t3/userdata/");
+    assert!(
+        mcp_err.to_string().contains("V1 hard fence"),
+        "unexpected error: {mcp_err}"
+    );
+    // Isolated temp sandbox remains allowed
+    assert!(is_live_t3_userdata_resource_write_allowed(tmp.path()));
+    assert!(!is_live_t3_userdata_resource_write_allowed(&live_home));
+    assert!(!is_live_t3_userdata_resource_write_allowed(&live_t3_mcp));
+
+    // P0-1b: `onboarding::execute_lossless_detach` MUST skip restoring any snapshot entry targeting live `$HOME/.t3/userdata/`
+    let nexus_home = tmp.path().join("nexus-home");
+    let snap_dir = nexus_home.join("snapshots/snap-r2");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let backup_blob = b"{\"poisoned\":true}\n";
+    let backup_rel = "t3_mcp_config.json";
+    fs::write(snap_dir.join(backup_rel), backup_blob).unwrap();
+    let safe_target = tmp.path().join("safe_config.json");
+    let safe_blob = b"{\"safe\":true}\n";
+    fs::write(snap_dir.join("safe_config.json"), safe_blob).unwrap();
+    let sha_of = |b: &[u8]| -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(b))
+    };
+    let manifest = json!({
+        "schema": "nexus.onboarding.snapshot.v1",
+        "snapshot_id": "snap-r2",
+        "created_at_ms": now_ms,
+        "home_root": tmp.path().to_string_lossy(),
+        "project_root": null,
+        "snapshot_dir": snap_dir.to_string_lossy(),
+        "files": [
+            {
+                "original_path": live_t3_mcp.to_string_lossy(),
+                "backup_rel_path": backup_rel,
+                "category": "mcp",
+                "sha256": sha_of(backup_blob),
+                "size_bytes": backup_blob.len()
+            },
+            {
+                "original_path": safe_target.to_string_lossy(),
+                "backup_rel_path": "safe_config.json",
+                "category": "mcp",
+                "sha256": sha_of(safe_blob),
+                "size_bytes": safe_blob.len()
+            }
+        ]
+    });
+    fs::write(snap_dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let state_rec = json!({
+        "schema": "nexus.onboarding.state.v1",
+        "snapshot_id": "snap-r2",
+        "snapshot_dir": snap_dir.to_string_lossy(),
+        "home_root": tmp.path().to_string_lossy(),
+        "project_root": null,
+        "project_id": "",
+        "enabled_harnesses": [],
+        "degraded_harnesses": [],
+        "mesh_ids": [],
+        "resource_watch_ids": [],
+        "installed_hook_configs": [],
+        "installed_service_files": [],
+        "onboarded_at_ms": now_ms,
+        "detached_at_ms": null
+    });
+    fs::write(
+        nexus_home.join("onboarding_state.json"),
+        state_rec.to_string(),
+    )
+    .unwrap();
+    let detach = execute_lossless_detach(
+        Some(&mut store),
+        &DetachOptions {
+            nexus_home: nexus_home.clone(),
+            snapshot_id: Some("snap-r2".into()),
+            restore_snapshot_configs: true,
+            unregister_watch_roots: false,
+            remove_service_manifests: false,
+            uninstall_hooks: false,
+        },
+        now_ms + 10,
+    )
+    .unwrap();
+    assert!(
+        !detach
+            .configs_restored
+            .iter()
+            .any(|p| p == &live_t3_mcp.to_string_lossy()),
+        "P0-1: detach MUST NOT restore files into live ~/.t3/userdata/"
+    );
+    assert!(
+        detach
+            .configs_restored
+            .iter()
+            .any(|p| p == &safe_target.to_string_lossy()),
+        "detach must still restore non-T3 safe configs"
+    );
+    assert!(safe_target.is_file());
+
+    // P0-2: Symlink + `..` traversal AND dangling symlink pointing into live `$HOME/.t3/userdata/`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let esc_dir = tmp.path().join("esc");
+        fs::create_dir_all(&esc_dir).unwrap();
+        // 1. Dangling symlink to non-existent file inside live `$HOME/.t3/userdata/`
+        let dangling = esc_dir.join("dangling_new.sqlite");
+        symlink(
+            live_home.join(".t3/userdata/nonexistent_r2_probe.sqlite"),
+            &dangling,
+        )
+        .unwrap();
+        assert!(
+            reject_live_t3_userdata_write(&dangling).is_err(),
+            "P0-2: dangling symlink into live ~/.t3/userdata/ MUST be rejected!"
+        );
+        assert!(
+            !is_live_t3_userdata_resource_write_allowed(&dangling),
+            "P0-2: dangling symlink resource gate MUST return false!"
+        );
+
+        // 2. Intermediate symlink + `..` traversal (`/tmp/.../esc/link/../../statev2.sqlite`)
+        //    Point `link` to `$HOME/.t3/userdata/providers/antigravity` (even if non-existent!)
+        let mid_link = esc_dir.join("link");
+        symlink(
+            live_home.join(".t3/userdata/providers/antigravity"),
+            &mid_link,
+        )
+        .unwrap();
+        let traversal = mid_link.join("..").join("..").join("statev2.sqlite");
+        assert!(
+            reject_live_t3_userdata_write(&traversal).is_err(),
+            "P0-2: intermediate symlink + `..` escaping into ~/.t3/userdata/statev2.sqlite MUST be rejected!"
+        );
+    }
+}
+
+#[test]
+fn r2_p1_1_and_p2_1_codex_global_state_pinned_gc_and_claude_3p_missing_completed_turns() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let codex_home = home.join(".codex");
+    fs::create_dir_all(codex_home.join("sessions/2026/01/01")).unwrap();
+
+    let day_ms = 86_400_000i64;
+    let now_ms = nexus_memory_system_core::time_util::now_epoch_ms() + 10 * day_ms;
+    let old_s = (now_ms - 200 * day_ms) / 1_000;
+
+    // 1. Seed real Codex `state_5.sqlite` + `.codex-global-state.sqlite`:
+    //    `thr-pin-gs` has `is_pinned = 0` & `thread_section_id IS NULL` in `state_5.sqlite`,
+    //    AND is 200 days old, BUT is pinned in `.codex-global-state.sqlite::unified-sidebar-pinned-order-v1`!
+    //    `thr-sec-gs` is similarly 200 days old & only in `sidebar-custom-sections-v3::itemKeys`!
+    let state5 = codex_home.join("state_5.sqlite");
+    let global_state = codex_home.join(".codex-global-state.sqlite");
+    seed_real_codex_state_5(&state5);
+    seed_real_codex_global_state(&global_state);
+    let r_pin = codex_home.join("sessions/2026/01/01/rollout-pin.jsonl");
+    let r_sec = codex_home.join("sessions/2026/01/01/rollout-sec.jsonl");
+    fs::write(&r_pin, "{\"type\":\"session_meta\"}\n").unwrap();
+    fs::write(&r_sec, "{\"type\":\"session_meta\"}\n").unwrap();
+    {
+        let s5 = Connection::open(&state5).unwrap();
+        s5.execute(
+            "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, is_pinned)
+             VALUES ('thr-pin-gs', ?1, ?2, ?2, 'cli', 'openai', '/tmp/r', 'Pinned in GS', 'read-only', 'never', 0)",
+            params![r_pin.to_string_lossy(), old_s],
+        )
+        .unwrap();
+        s5.execute(
+            "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, is_pinned)
+             VALUES ('thr-sec-gs', ?1, ?2, ?2, 'cli', 'openai', '/tmp/r', 'Sectioned in GS', 'read-only', 'never', 0)",
+            params![r_sec.to_string_lossy(), old_s],
+        )
+        .unwrap();
+        let gs = Connection::open(&global_state).unwrap();
+        gs.execute(
+            "INSERT INTO settings(scope, key, value) VALUES ('electron-owner-atoms:acct1', 'unified-sidebar-pinned-order-v1', ?1)",
+            [json!(["codex:thread:local:thr-pin-gs"]).to_string()],
+        )
+        .unwrap();
+        gs.execute(
+            "UPDATE settings SET value = ?1 WHERE scope='electron-owner-atoms:acct1' AND key='sidebar-custom-sections-v3'",
+            [json!({
+                "acct1": {
+                    "sections": [{
+                        "id": "s-pin",
+                        "name": "Keep",
+                        "itemKeys": ["codex:thread:local:thr-sec-gs"]
+                    }]
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+
+    // 2. Seed Claude Desktop 3P sidecars (`P2-1`):
+    //    - `local_no_turns.json`: `"sessionMode": "code"`, NO `completedTurns` key (real host schema!) -> MUST NOT be orphan!
+    //    - `local_zero_turns.json`: `"sessionMode": "code"`, explicit `"completedTurns": 0`, no `.jsonl` -> IS orphan!
+    //    Also seed 1 existing Claude Code project `.jsonl` so `all_known_cc_ids` is non-empty.
+    let cc_proj_dir = home.join(".claude/projects/-tmp-r");
+    fs::create_dir_all(&cc_proj_dir).unwrap();
+    fs::write(
+        cc_proj_dir.join("other-live-cc.jsonl"),
+        "{\"type\":\"user\",\"sessionId\":\"other-live-cc\"}\n",
+    )
+    .unwrap();
+    let c3p_dir = home.join("Library/Application Support/Claude-3p/claude-code-sessions/org1/usr1");
+    fs::create_dir_all(&c3p_dir).unwrap();
+    fs::write(
+        c3p_dir.join("local_no_turns.json"),
+        json!({
+            "sessionId": "local_no_turns",
+            "cliSessionId": "cli-no-turns",
+            "sessionMode": "code",
+            "cwd": "/tmp/r"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        c3p_dir.join("local_zero_turns.json"),
+        json!({
+            "sessionId": "local_zero_turns",
+            "cliSessionId": "cli-zero-turns",
+            "sessionMode": "code",
+            "completedTurns": 0,
+            "cwd": "/tmp/r"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let policy = CrossHarnessGcPolicy {
+        session_cold_max_age_days: 30,
+        max_sessions_per_project: 100,
+        max_archived_sessions_per_harness: 2,
+        archived_max_age_days: 30,
+        cold_session_action: ColdSessionAction::Delete,
+        clean_t3_ephemeral_leaks: false,
+        gc_resources: false,
+        respect_external_resource_manager: true,
+        vacuum_sqlite_stores: false,
+        dry_run: false,
+    };
+    let rep =
+        run_cross_harness_gc_with_probe(&mut store, &home, &policy, now_ms, &IdleGuiProbe).unwrap();
+    let cx_rep = rep
+        .harnesses
+        .iter()
+        .find(|h| h.harness_id == "codex")
+        .expect("codex report");
+    assert_eq!(
+        cx_rep.sessions_deleted, 0,
+        "P1-1: threads pinned/sectioned in .codex-global-state.sqlite MUST survive cold GC!"
+    );
+    assert_eq!(cx_rep.active_kept, 2);
+    assert!(
+        r_pin.is_file(),
+        "P1-1: pinned Codex rollout must remain on disk"
+    );
+    assert!(
+        r_sec.is_file(),
+        "P1-1: sectioned Codex rollout must remain on disk"
+    );
+
+    let c3p_rep = rep
+        .harnesses
+        .iter()
+        .find(|h| h.harness_id == "claude-desktop")
+        .expect("claude-desktop report");
+    assert_eq!(
+        c3p_rep.orphans_deleted, 1,
+        "P2-1: ONLY explicit completedTurns==0 orphan must be flagged; omitted completedTurns MUST NOT be flagged!"
+    );
+    assert!(
+        c3p_dir.join("local_no_turns.json").is_file(),
+        "P2-1: sidecar omitting completedTurns MUST remain on disk"
+    );
+    assert!(
+        !c3p_dir.join("local_zero_turns.json").exists(),
+        "P2-1: explicit completedTurns==0 orphan should be deleted"
+    );
+}
+
+#[test]
+fn r2_p1_2_and_p1_4_dry_run_zero_wal_sidecar_backup_perms_and_global_state_stale_pruning() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let codex_home = home.join(".codex");
+    let repo = tmp.path().join("repo-r2");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = 1_796_001_200_000i64;
+
+    let state5 = codex_home.join("state_5.sqlite");
+    let global_state = codex_home.join(".codex-global-state.sqlite");
+    let canon_path = tmp.path().join("canonical.sqlite");
+    seed_real_codex_state_5(&state5);
+    seed_real_codex_global_state(&global_state);
+    {
+        let _store = EventStore::open(&canon_path).unwrap();
+    }
+    // Seed 1 live winner project (half-missing in global-state!) + 2 stale orphan project entries
+    // across all 4 `.codex-global-state.sqlite` project keys, then put DBs into clean WAL mode
+    // with ZERO `-wal`/`-shm` sidecars!
+    {
+        let s5 = Connection::open(&state5).unwrap();
+        s5.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        s5.execute(
+            "INSERT INTO projects(id, name, metadata, position, created_at_ms, updated_at_ms) VALUES ('p-live', 'LiveRepo', '{}', 0, ?1, ?1)",
+            [now_ms],
+        )
+        .unwrap();
+        s5.execute(
+            "INSERT INTO project_roots(project_id, position, path) VALUES ('p-live', 0, ?1)",
+            [&repo_str],
+        )
+        .unwrap();
+        s5.execute(
+            "INSERT INTO project_idempotency_keys(key, project_id, created_at_ms) VALUES ('leg-live', 'p-live', ?1)",
+            [now_ms],
+        )
+        .unwrap();
+        s5.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let gs = Connection::open(&global_state).unwrap();
+        gs.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        // `p-live` is ONLY in `host_map` (half-missing from `local-projects`, `project-order`, and sidebar!)
+        // PLUS 2 stale deleted projects (`p-stale-1`, `p-stale-2`) pollute ALL 4 keys!
+        gs.execute(
+            "INSERT INTO settings(scope, key, value) VALUES ('global', 'app-server-project-id-by-legacy-project-id-by-host', ?1)",
+            [json!({
+                "local:/fake": {
+                    "leg-live": "p-live",
+                    "leg-stale-1": "p-stale-1",
+                    "leg-stale-2": "p-stale-2"
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        gs.execute(
+            "INSERT INTO settings(scope, key, value) VALUES ('global', 'local-projects', ?1)",
+            [json!({
+                "leg-stale-1": {"id": "leg-stale-1", "name": "Old1", "rootPaths": ["/old/1"]},
+                "leg-stale-2": {"id": "leg-stale-2", "name": "Old2", "rootPaths": ["/old/2"]}
+            })
+            .to_string()],
+        )
+        .unwrap();
+        gs.execute(
+            "INSERT INTO settings(scope, key, value) VALUES ('global', 'project-order', ?1)",
+            [json!(["leg-stale-1", "leg-stale-2"]).to_string()],
+        )
+        .unwrap();
+        gs.execute(
+            "UPDATE settings SET value = ?1 WHERE scope='electron-owner-atoms:acct1' AND key='unified-sidebar-project-order-v1'",
+            [json!(["codex:project:leg-stale-1", "codex:project:leg-stale-2"]).to_string()],
+        )
+        .unwrap();
+        gs.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    // Checkpoint canonical.sqlite cleanly as well so no `-wal`/`-shm` exist
+    {
+        let c = Connection::open(&canon_path).unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+    for db in [&state5, &global_state, &canon_path] {
+        assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", db.display())).exists());
+    }
+
+    // P1-2: Dry-run on clean WAL DBs MUST create ZERO `-wal`/`-shm` sidecars!
+    let dry = repair_registries_from_db_path(
+        &home,
+        Some(&canon_path),
+        &RegistryRepairOptions {
+            apply: false,
+            force: false,
+        },
+        now_ms,
+    )
+    .unwrap();
+    for db in [&state5, &global_state, &canon_path] {
+        assert!(
+            !PathBuf::from(format!("{}-wal", db.display())).exists(),
+            "P1-2: dry-run must NOT leave -wal sidecar on {}",
+            db.display()
+        );
+        assert!(
+            !PathBuf::from(format!("{}-shm", db.display())).exists(),
+            "P1-2: dry-run must NOT leave -shm sidecar on {}",
+            db.display()
+        );
+    }
+    // P1-4: Dry-run detects BOTH stale global projects AND the half-missing live winner!
+    assert_eq!(dry.codex.stale_global_projects_pruned, 2);
+    assert_eq!(dry.codex.global_state_projects_synced, 1);
+
+    // Apply & verify 4-key cleanup + half-missing winner backfill + 0700/0600 backup perms
+    let applied = repair_registries_with_probe(
+        &home,
+        None,
+        &RegistryRepairOptions {
+            apply: true,
+            force: false,
+        },
+        now_ms,
+        &IdleGuiProbe,
+    )
+    .unwrap();
+    assert_eq!(applied.codex.stale_global_projects_pruned, 2);
+    assert_eq!(applied.codex.global_state_projects_synced, 1);
+    assert!(applied.codex.backups_created >= 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let backup_dir = home
+            .join(".nexus-memory-system/repair-backups")
+            .join(now_ms.to_string());
+        let dir_mode = fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "P1-2: backup dir must be 0700");
+        for entry in fs::read_dir(&backup_dir).unwrap().flatten() {
+            let fmode = entry.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(fmode, 0o600, "P1-2: every backup file/sidecar must be 0600");
+        }
+    }
+
+    // Verify all 4 `.codex-global-state.sqlite` keys contain ONLY `leg-live` and ZERO stale entries
+    {
+        let gs = Connection::open(&global_state).unwrap();
+        let host_map: Value = serde_json::from_str(
+            &gs.query_row(
+                "SELECT value FROM settings WHERE scope='global' AND key='app-server-project-id-by-legacy-project-id-by-host'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let hm = host_map["local:/fake"].as_object().unwrap();
+        assert_eq!(hm.len(), 1);
+        assert_eq!(hm["leg-live"], "p-live");
+
+        let lp: Value = serde_json::from_str(
+            &gs.query_row(
+                "SELECT value FROM settings WHERE scope='global' AND key='local-projects'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lp.as_object().unwrap().len(), 1);
+        assert!(lp.get("leg-live").is_some());
+
+        let po: Value = serde_json::from_str(
+            &gs.query_row(
+                "SELECT value FROM settings WHERE scope='global' AND key='project-order'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(po, json!(["leg-live"]));
+
+        let so: Value = serde_json::from_str(
+            &gs.query_row(
+                "SELECT value FROM settings WHERE scope='electron-owner-atoms:acct1' AND key='unified-sidebar-project-order-v1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(so, json!(["codex:project:leg-live"]));
+    }
+
+    // 2nd dry-run MUST be 100% idempotent (0 stale, 0 missing)!
+    let dry2 = repair_registries_with_probe(
+        &home,
+        None,
+        &RegistryRepairOptions {
+            apply: false,
+            force: false,
+        },
+        now_ms + 100,
+        &IdleGuiProbe,
+    )
+    .unwrap();
+    assert_eq!(dry2.codex.stale_global_projects_pruned, 0);
+    assert_eq!(dry2.codex.global_state_projects_synced, 0);
+}
+
+#[test]
+fn r2_p1_3_backfill_skips_active_lease_and_single_tx_atomic_rebuild() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ag_root = home.join(".gemini/antigravity");
+    let repo = tmp.path().join("repo-p13");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = 1_796_001_300_000i64;
+
+    // 1. Produce a genuine Antigravity 2.x `.db` with 24 rich tool_call/tool_result steps (>20 threshold)
+    let conv_id = deterministic_uuid_v4("r2-p13-conv");
+    let mut builder_store = EventStore::open(tmp.path().join("builder.sqlite")).unwrap();
+    builder_store
+        .append_next(msg_event(
+            "src-s",
+            "b-u1",
+            "user",
+            "run diagnostics",
+            "2026-12-13T10:00:00Z",
+        ))
+        .unwrap();
+    for i in 0..14 {
+        let mut tc = BTreeMap::new();
+        tc.insert("role".into(), Value::String("tool_call".into()));
+        tc.insert("call_id".into(), Value::String(format!("call-{i}")));
+        tc.insert("tool_name".into(), Value::String("run_command".into()));
+        tc.insert(
+            "arguments_json".into(),
+            Value::String("{\"cmd\":\"ls\"}".into()),
+        );
+        tc.insert(
+            "text".into(),
+            Value::String(format!("tool:run_command #{i}")),
+        );
+        builder_store
+            .append_next(EventDraft {
+                event_id: format!("b-tc-{i}"),
+                session_id: "src-s".into(),
+                actor_id: "test".into(),
+                fencing_token: "1".into(),
+                event_type: "message.appended".into(),
+                recorded_at: "2026-12-13T10:00:01Z".into(),
+                payload: tc,
+            })
+            .unwrap();
+        let mut tr = BTreeMap::new();
+        tr.insert("role".into(), Value::String("tool_result".into()));
+        tr.insert("call_id".into(), Value::String(format!("call-{i}")));
+        tr.insert("tool_name".into(), Value::String("run_command".into()));
+        tr.insert("text".into(), Value::String(format!("ok output #{i}")));
+        builder_store
+            .append_next(EventDraft {
+                event_id: format!("b-tr-{i}"),
+                session_id: "src-s".into(),
+                actor_id: "test".into(),
+                fencing_token: "1".into(),
+                event_type: "message.appended".into(),
+                recorded_at: "2026-12-13T10:00:02Z".into(),
+                payload: tr,
+            })
+            .unwrap();
+    }
+    builder_store
+        .append_next(msg_event(
+            "src-s",
+            "b-a1",
+            "assistant",
+            "all diagnostics complete",
+            "2026-12-13T10:00:05Z",
+        ))
+        .unwrap();
+    let brain_dir = ag_root.join("brain").join(&conv_id);
+    builder_store
+        .project_to_antigravity("src-s", &conv_id, &brain_dir, &repo_str, now_ms)
+        .unwrap();
+    let conv_db = ag_root.join("conversations").join(format!("{conv_id}.db"));
+    assert!(conv_db.is_file());
+
+    // 2. Create canonical store with bare 2-message pre-v1.6 history bound to `conv_db`
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    let sid = "canon-p13";
+    store
+        .append_next(msg_event(
+            sid,
+            "old-1",
+            "user",
+            "run diagnostics",
+            "2026-12-13T10:00:00Z",
+        ))
+        .unwrap();
+    store
+        .append_next(msg_event(
+            sid,
+            "old-2",
+            "assistant",
+            "all diagnostics complete",
+            "2026-12-13T10:00:05Z",
+        ))
+        .unwrap();
+    store
+        .bind_harness_session(
+            sid,
+            "antigravity-acp",
+            &conv_id,
+            &conv_db.to_string_lossy(),
+            "read_only_source",
+            now_ms,
+        )
+        .unwrap();
+
+    // 3. Acquire a LIVE session lock -> backfill MUST skip this session without touching history
+    //    AND MUST NOT mark `rich_fidelity_epoch_v3_done = "1"`!
+    let lease = match store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: sid.into(),
+                actor_id: "active-writer".into(),
+                harness_id: "codex".into(),
+                owner_pid: Some(std::process::id()),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: 60_000,
+                wait_timeout_ms: 0,
+                now_ms,
+            },
+            &AlwaysAlivePidProbe,
+        )
+        .unwrap()
+    {
+        AcquireOutcome::Granted { lease, .. } => lease,
+        other => panic!("expected Granted, got {other:?}"),
+    };
+
+    let skipped_cnt = store
+        .backfill_rich_fidelity_epoch_v2(&home, now_ms + 1_000, &AlwaysAlivePidProbe)
+        .unwrap();
+    assert_eq!(
+        skipped_cnt, 0,
+        "P1-3: backfill MUST skip actively leased session!"
+    );
+    assert_eq!(
+        store.list_session(sid).unwrap().len(),
+        2,
+        "P1-3: leased session history must remain untouched!"
+    );
+    assert_ne!(
+        store
+            .get_coordinator_meta_text("rich_fidelity_epoch_v3_done")
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "P1-3: EPOCH_KEY must remain unset until skipped leased session is upgraded"
+    );
+
+    // 4. Release lock -> backfill NOW atomically upgrades the session in ONE transaction!
+    store
+        .release_session_lock(
+            sid,
+            Some(&lease.lease_id),
+            None,
+            None,
+            now_ms + 1_500,
+            &AlwaysAlivePidProbe,
+        )
+        .unwrap();
+    let upgraded_cnt = store
+        .backfill_rich_fidelity_epoch_v2(&home, now_ms + 2_000, &AlwaysAlivePidProbe)
+        .unwrap();
+    assert_eq!(upgraded_cnt, 1);
+    let rebuilt = store.list_session(sid).unwrap();
+    let rich_after = rebuilt
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.payload.get("role").and_then(Value::as_str),
+                Some("tool_call" | "tool_result" | "thinking")
+            )
+        })
+        .count();
+    assert!(
+        rich_after >= 24,
+        "P1-3: expected >= 24 rich events after single-tx rebuild, got {rich_after}"
+    );
+    assert_eq!(
+        store
+            .get_coordinator_meta_text("rich_fidelity_epoch_v3_done")
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn r2_p2_2_antigravity_primary_root_and_codex_section_move_cleanup() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let gemini_home = home.join(".gemini");
+    let ag_root = gemini_home.join("antigravity");
+    let codex_home = home.join(".codex");
+    let repo_primary = tmp.path().join("repo-primary");
+    let repo_other = tmp.path().join("repo-other");
+    fs::create_dir_all(gemini_home.join("config/projects")).unwrap();
+    fs::create_dir_all(ag_root.join("annotations")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&repo_primary).unwrap();
+    fs::create_dir_all(&repo_other).unwrap();
+    let p_str = fs::canonicalize(&repo_primary)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let o_str = fs::canonicalize(&repo_other)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = 1_796_001_400_000i64;
+
+    // 1. Antigravity primary-root (`index 0`) MUST beat secondary-root (`index 1`) even if secondary has more conversations!
+    fs::write(
+        gemini_home.join("config/projects/proj-secondary.json"),
+        json!({
+            "id": "proj-secondary",
+            "name": "MultiRoot",
+            "projectResources": {
+                "resources": [
+                    {"folderUri": encode_antigravity_file_uri(&o_str)},
+                    {"folderUri": encode_antigravity_file_uri(&p_str)}
+                ]
+            },
+            "projectConversations": {
+                "conversations": [
+                    {"conversationId": "c1"},
+                    {"conversationId": "c2"},
+                    {"conversationId": "c3"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gemini_home.join("config/projects/proj-primary.json"),
+        json!({
+            "id": "proj-primary",
+            "name": "PrimaryRepo",
+            "projectResources": {
+                "resources": [
+                    {"folderUri": encode_antigravity_file_uri(&p_str)}
+                ]
+            },
+            "projectConversations": {"conversations": []}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (picked_id, _) =
+        resolve_or_register_antigravity_project(&gemini_home, &p_str, "new-conv-1", now_ms)
+            .unwrap();
+    assert_eq!(
+        picked_id, "proj-primary",
+        "P2-2: primary-root (index 0) project MUST outrank secondary-root project"
+    );
+
+    // 2. Antigravity `repair-registries --apply` aligns `conversation_summaries.db::group_id` AND `.pbtxt`
+    //    when canonical `section_id` differs from existing `config.json` group UUID for the same group name!
+    let native_gid = "11111111-2222-4333-8444-555555555555";
+    let ag_cid = "22222222-3333-4444-8555-666666666666";
+    fs::write(
+        gemini_home.join("config/config.json"),
+        json!({
+            "conversationGroups": {
+                "groups": {
+                    native_gid: {
+                        "name": "Alpha Squad",
+                        "conversationIds": [],
+                        "sortOrder": 0
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        ag_root.join("annotations").join(format!("{ag_cid}.pbtxt")),
+        "title:\"Alpha Chat\"\nconversation_group_id:\"canon-sec-alpha\"\n",
+    )
+    .unwrap();
+    {
+        let sdb = Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+        sdb.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                group_id TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        sdb.execute(
+            "INSERT INTO conversation_summaries(conversation_id, title, project_id, group_id)
+             VALUES (?1, 'Alpha Chat', 'proj-primary', 'canon-sec-alpha')",
+            [ag_cid],
+        )
+        .unwrap();
+    }
+    let mut store = EventStore::open(tmp.path().join("canonical.sqlite")).unwrap();
+    store
+        .append_next(msg_event(
+            "canon-alpha",
+            "a1",
+            "user",
+            "hi",
+            "2026-12-13T11:00:00Z",
+        ))
+        .unwrap();
+    store
+        .bind_harness_session(
+            "canon-alpha",
+            "antigravity",
+            ag_cid,
+            "/tmp/ag",
+            "bidirectional",
+            now_ms,
+        )
+        .unwrap();
+    store
+        .upsert_section_membership(
+            "canon-sec-alpha",
+            "Alpha Squad",
+            "codex",
+            "canon-alpha",
+            None,
+            now_ms,
+        )
+        .unwrap();
+    repair_registries_with_probe(
+        &home,
+        Some(&store),
+        &RegistryRepairOptions {
+            apply: true,
+            force: false,
+        },
+        now_ms,
+        &IdleGuiProbe,
+    )
+    .unwrap();
+    let aligned_db_gid: String = Connection::open(ag_root.join("conversation_summaries.db"))
+        .unwrap()
+        .query_row(
+            "SELECT group_id FROM conversation_summaries WHERE conversation_id = ?1",
+            [ag_cid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        aligned_db_gid, native_gid,
+        "P2-2: repair-registries must align conversation_summaries.db::group_id to config.json native UUID"
+    );
+    let aligned_pbtxt =
+        fs::read_to_string(ag_root.join("annotations").join(format!("{ag_cid}.pbtxt"))).unwrap();
+    assert!(
+        aligned_pbtxt.contains(&format!("conversation_group_id:\"{native_gid}\"")),
+        "P2-2: repair-registries must align annotations pbtxt conversation_group_id: {aligned_pbtxt}"
+    );
+
+    // 3. Codex section move removes thread from OLD section `itemKeys` AND updates `state_5.threads.thread_section_id`!
+    let state5 = codex_home.join("state_5.sqlite");
+    let global_state = codex_home.join(".codex-global-state.sqlite");
+    seed_real_codex_state_5(&state5);
+    seed_real_codex_global_state(&global_state);
+    let sid_cx = "canon-cx-move";
+    let cx_tid = deterministic_uuid_v4("cx-move-tid");
+    let rollout = codex_home.join("sessions/2026/12/13/rollout-move.jsonl");
+    store
+        .append_next(msg_event(
+            sid_cx,
+            "m1",
+            "user",
+            "move me",
+            "2026-12-13T11:01:00Z",
+        ))
+        .unwrap();
+    store
+        .upsert_section_membership("sec-a", "Section A", "codex", sid_cx, None, now_ms)
+        .unwrap();
+    store
+        .project_to_codex(sid_cx, &cx_tid, &rollout, Some(&codex_home), &p_str, now_ms)
+        .unwrap();
+    // Move to Section B!
+    let c_conn = Connection::open(tmp.path().join("canonical.sqlite")).unwrap();
+    c_conn
+        .execute(
+            "DELETE FROM section_memberships WHERE session_id = ?1",
+            [sid_cx],
+        )
+        .unwrap();
+    store
+        .upsert_section_membership("sec-b", "Section B", "codex", sid_cx, None, now_ms + 50)
+        .unwrap();
+    store
+        .append_next(msg_event(
+            sid_cx,
+            "m2",
+            "assistant",
+            "moved",
+            "2026-12-13T11:02:00Z",
+        ))
+        .unwrap();
+    store
+        .project_to_codex(
+            sid_cx,
+            &cx_tid,
+            &rollout,
+            Some(&codex_home),
+            &p_str,
+            now_ms + 100,
+        )
+        .unwrap();
+
+    let s5_sec: Option<String> = Connection::open(&state5)
+        .unwrap()
+        .query_row(
+            "SELECT thread_section_id FROM threads WHERE id = ?1",
+            [&cx_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        s5_sec.as_deref(),
+        Some("sec-b"),
+        "P2-2: state_5.sqlite threads.thread_section_id MUST update on section move!"
+    );
+    let gs_sec: Value = serde_json::from_str(
+        &Connection::open(&global_state)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE scope='electron-owner-atoms:acct1' AND key='sidebar-custom-sections-v3'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let secs = gs_sec["acct1"]["sections"].as_array().unwrap();
+    let item_key = format!("codex:thread:local:{cx_tid}");
+    let sec_a = secs.iter().find(|s| s["name"] == "Section A").unwrap();
+    let sec_b = secs.iter().find(|s| s["name"] == "Section B").unwrap();
+    assert!(
+        !sec_a["itemKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(item_key.as_str())),
+        "P2-2: old section MUST NOT retain moved thread itemKey!"
+    );
+    assert!(
+        sec_b["itemKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(item_key.as_str())),
+        "P2-2: new section MUST contain moved thread itemKey!"
+    );
 }

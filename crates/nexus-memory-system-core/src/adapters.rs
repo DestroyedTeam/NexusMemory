@@ -4367,18 +4367,18 @@ fn upsert_codex_state_5_thread_with_section(
     if cols.contains("thread_section_id") && matched_section_id.is_some() {
         insert_cols.push("thread_section_id");
         updates.push(
-            "thread_section_id = COALESCE(threads.thread_section_id, excluded.thread_section_id)",
+            "thread_section_id = COALESCE(excluded.thread_section_id, threads.thread_section_id)",
         );
         if cols.contains("section_position") && computed_section_pos.is_some() {
             insert_cols.push("section_position");
             updates.push(
-                "section_position = COALESCE(threads.section_position, excluded.section_position)",
+                "section_position = CASE WHEN threads.thread_section_id = excluded.thread_section_id THEN COALESCE(threads.section_position, excluded.section_position) ELSE excluded.section_position END",
             );
         }
         if cols.contains("section_entered_at_ms") {
             insert_cols.push("section_entered_at_ms");
             updates.push(
-                "section_entered_at_ms = COALESCE(threads.section_entered_at_ms, excluded.section_entered_at_ms)",
+                "section_entered_at_ms = CASE WHEN threads.thread_section_id = excluded.thread_section_id THEN COALESCE(threads.section_entered_at_ms, excluded.section_entered_at_ms) ELSE excluded.section_entered_at_ms END",
             );
         }
     }
@@ -4875,6 +4875,25 @@ pub(crate) fn sync_codex_global_state_project_and_section(
                         target_ui_id = Some(ui_id);
                         scope_changed = true;
                     }
+                    // P2-2: when moving a thread between sections, remove `item_key` from any OTHER section!
+                    if let Some(ref active_ui_id) = target_ui_id {
+                        for other_sec in sec_vec.iter_mut() {
+                            if other_sec.get("id").and_then(Value::as_str)
+                                == Some(active_ui_id.as_str())
+                            {
+                                continue;
+                            }
+                            if let Some(arr) =
+                                other_sec.get_mut("itemKeys").and_then(Value::as_array_mut)
+                            {
+                                let before = arr.len();
+                                arr.retain(|x| x.as_str() != Some(item_key.as_str()));
+                                if arr.len() != before {
+                                    scope_changed = true;
+                                }
+                            }
+                        }
+                    }
                     // P0-1: Real ChatGPT/Codex `sectionOrder` MUST use `"custom:{ui_id}"` prefix!
                     if let Some(ui_id) = target_ui_id {
                         let order_key = format!("custom:{ui_id}");
@@ -5014,15 +5033,15 @@ pub(crate) fn upsert_codex_state_5_section_membership(
         tx.execute(
             "UPDATE threads
              SET thread_section_id = ?1,
-                 section_position = COALESCE(section_position, ?2),
-                 section_entered_at_ms = COALESCE(section_entered_at_ms, ?3)
-             WHERE id = ?4 AND (COALESCE(thread_section_id, '') = '' OR thread_section_id = ?1)",
+                 section_position = CASE WHEN thread_section_id = ?1 THEN COALESCE(section_position, ?2) ELSE ?2 END,
+                 section_entered_at_ms = CASE WHEN thread_section_id = ?1 THEN COALESCE(section_entered_at_ms, ?3) ELSE ?3 END
+             WHERE id = ?4 AND COALESCE(thread_section_id, '') != ?1",
             params![&eff_sec_id, next_pos, now_ms, thread_id],
         )?;
     } else {
         tx.execute(
             "UPDATE threads SET thread_section_id = ?1
-             WHERE id = ?2 AND COALESCE(thread_section_id, '') = ''",
+             WHERE id = ?2 AND COALESCE(thread_section_id, '') != ?1",
             params![&eff_sec_id, thread_id],
         )?;
     }

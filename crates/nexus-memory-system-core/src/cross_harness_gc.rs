@@ -657,15 +657,13 @@ fn inventory_claude_desktop_sessions(
                         .or_else(|| doc.get("mode"))
                         .and_then(Value::as_str);
                     let has_local_audit = p.with_extension("").join("audit.jsonl").is_file();
-                    let completed_turns = doc
-                        .get("completedTurns")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
+                    // P2-1: require `completedTurns` to be EXPLICITLY `0` (not missing!) before flagging orphan
+                    let completed_turns = doc.get("completedTurns").and_then(Value::as_i64);
                     let is_explicit_empty_code = explicit_session_mode
                         .map(|m| m.eq_ignore_ascii_case("code"))
                         .unwrap_or(false)
                         && !has_local_audit
-                        && completed_turns == 0;
+                        && completed_turns == Some(0);
                     if is_explicit_empty_code
                         && !cli_sid.is_empty()
                         && !all_known_cc_ids.is_empty()
@@ -1392,6 +1390,76 @@ pub fn run_cross_harness_gc_with_probe(
                 if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                     for tid in rows.flatten() {
                         protected_ids.insert(tid);
+                    }
+                }
+            }
+        }
+    }
+    // P1-1: Protect real ChatGPT.app / Codex pinned threads & sidebar section members stored in
+    // `.codex-global-state.sqlite` (`unified-sidebar-pinned-order-v1`, `app-server-pinned-thread-order-v1`,
+    // `sidebar-custom-sections-v3`), where real host pinned threads live even when `state_5.is_pinned = 0`!
+    let cx_global_state = home_root.join(".codex").join(".codex-global-state.sqlite");
+    if cx_global_state.is_file() {
+        if let Ok(ro) = Connection::open_with_flags(
+            &cx_global_state,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+            let extract_codex_thread_key = |raw_key: &str, out: &mut HashSet<String>| {
+                let trimmed = raw_key.trim();
+                if let Some(tid) = trimmed.strip_prefix("codex:thread:local:") {
+                    if !tid.is_empty() {
+                        out.insert(tid.to_string());
+                    }
+                } else if crate::adapters::is_valid_uuid(trimmed) {
+                    out.insert(trimmed.to_string());
+                }
+            };
+            if let Ok(mut stmt) = ro.prepare(
+                "SELECT key, value FROM settings
+                 WHERE key IN ('unified-sidebar-pinned-order-v1', 'app-server-pinned-thread-order-v1', 'sidebar-custom-sections-v3')",
+            ) {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
+                    for (k, raw_v) in rows.flatten() {
+                        let Ok(val) = serde_json::from_str::<Value>(&raw_v) else {
+                            continue;
+                        };
+                        if k == "sidebar-custom-sections-v3" {
+                            if let Some(accts) = val.as_object() {
+                                for acct_val in accts.values() {
+                                    if let Some(secs) =
+                                        acct_val.get("sections").and_then(Value::as_array)
+                                    {
+                                        for sec in secs {
+                                            if let Some(keys) =
+                                                sec.get("itemKeys").and_then(Value::as_array)
+                                            {
+                                                for item in keys.iter().filter_map(Value::as_str) {
+                                                    extract_codex_thread_key(
+                                                        item,
+                                                        &mut protected_ids,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(arr) = val.as_array() {
+                            for item in arr.iter().filter_map(Value::as_str) {
+                                extract_codex_thread_key(item, &mut protected_ids);
+                            }
+                        } else if let Some(obj) = val.as_object() {
+                            for v in obj.values() {
+                                if let Some(arr) = v.as_array() {
+                                    for item in arr.iter().filter_map(Value::as_str) {
+                                        extract_codex_thread_key(item, &mut protected_ids);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

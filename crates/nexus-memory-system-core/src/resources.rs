@@ -1753,6 +1753,10 @@ impl EventStore {
         config_path: &Path,
         now_ms: i64,
     ) -> Result<McpSyncReport, StoreError> {
+        // P0-1 (`V1`): enforce live `~/.t3/userdata/` fence on every MCP config write (including direct IPC calls!)
+        if !crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(config_path) {
+            crate::runtime_guards::reject_live_t3_userdata_write(config_path)?;
+        }
         let servers: Vec<McpRegistryEntry> = self
             .list_mcp_servers(Some(scope), Some(project_id))?
             .into_iter()

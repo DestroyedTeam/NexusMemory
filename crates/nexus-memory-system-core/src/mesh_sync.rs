@@ -3744,7 +3744,7 @@ impl EventStore {
                         .unwrap_or(false);
 
                 if !is_preserved_target_db {
-                    if let Ok((decoded, _)) =
+                    if let Ok((decoded, max_idx)) =
                         crate::antigravity_native::read_antigravity_conv_db_steps(
                             &src_path, -1, now_ms,
                         )
@@ -3789,6 +3789,32 @@ impl EventStore {
                         if needs_rebuild
                             && (canon_src_msg_cnt == 0 || src_msg_cnt + 2 >= canon_src_msg_cnt)
                         {
+                            // P1-3: Derive monotonic fencing_token and pre-build EVERY Antigravity
+                            // draft read-only BEFORE opening any write transaction!
+                            let max_replayed_tok: u64 = other_events
+                                .iter()
+                                .filter_map(|e| e.fencing_token.parse::<u64>().ok())
+                                .max()
+                                .unwrap_or(1);
+                            let repair_fencing_tok = max_replayed_tok.to_string();
+                            let ag_drafts = crate::adapters_tier1::build_antigravity_conv_db_drafts(
+                                &sid,
+                                &src_b.harness_id,
+                                &src_b.native_session_id,
+                                &src_path,
+                                decoded,
+                                !is_multi_provider,
+                                &repair_fencing_tok,
+                                now_ms,
+                            );
+                            if ag_drafts.is_empty() {
+                                continue;
+                            }
+                            let new_cursor: u64 = if max_idx >= 0 {
+                                (max_idx + 1) as u64
+                            } else {
+                                src_b.ingest_byte_offset
+                            };
                             let prev_meta = self.session_metadata(&sid).ok().flatten();
                             let session_bindings_for_inc: Vec<(String, String)> = self
                                 .list_bindings()
@@ -3797,10 +3823,24 @@ impl EventStore {
                                 .filter(|b| b.session_id == sid)
                                 .map(|b| (b.native_session_id, b.native_locator))
                                 .collect();
-                            let rebuild_res: Result<(), StoreError> = (|| {
+                            // P1-3: Perform active-lock check, DELETE, multi-provider replay,
+                            // Antigravity draft append, binding cursor update, and session-scoped
+                            // `inc:` cursor invalidation inside ONE atomic `BEGIN IMMEDIATE` tx!
+                            // On ANY error or active external lease, SQLite rolls back cleanly —
+                            // ZERO empty-history window and ZERO error-swallowing restore path.
+                            let rebuild_res: Result<bool, StoreError> = (|| {
                                 let tx = self.conn.transaction_with_behavior(
                                     rusqlite::TransactionBehavior::Immediate,
                                 )?;
+                                if crate::coordinator::reap_and_promote_in_tx(
+                                    &tx, &sid, now_ms, probe,
+                                )?
+                                .is_some()
+                                {
+                                    // Live external writer holds a lease on this session: skip
+                                    // cleanly without mutating any canonical rows!
+                                    return Ok(false);
+                                }
                                 tx.execute(
                                     "DELETE FROM session_events WHERE session_id = ?1",
                                     [&sid],
@@ -3809,10 +3849,6 @@ impl EventStore {
                                     "DELETE FROM session_events_fts WHERE session_id = ?1",
                                     [&sid],
                                 );
-                                // If multi-provider (e.g. `01a0b8fc` with 6,839 Codex events + ACP DB),
-                                // replay all non-ACP events first while repairing any orphan tool_result!
-                                // CRITICAL: propagate EVERY `append_in_tx` error (`?`) so ANY failure
-                                // rolls back the transaction cleanly and never commits partial history!
                                 if is_multi_provider {
                                     let mut replayed_tc: std::collections::HashSet<String> =
                                         std::collections::HashSet::new();
@@ -3909,15 +3945,6 @@ impl EventStore {
                                             },
                                         )?;
                                     }
-                                    // P1-5a: derive monotonic fencing_token from replayed `other_events`
-                                    // instead of hardcoding `"1"` (prevents FencedOut loops whenever
-                                    // `other_events` already advanced fencing_token > 1)!
-                                    let max_replayed_tok: u64 = other_events
-                                        .iter()
-                                        .filter_map(|e| e.fencing_token.parse::<u64>().ok())
-                                        .max()
-                                        .unwrap_or(1);
-                                    let repair_fencing_tok = max_replayed_tok.to_string();
                                     // Pair any remaining unmatched tool_call in other_events
                                     for missing_cid in replayed_tc.difference(&replayed_tr) {
                                         let mut rp = std::collections::BTreeMap::new();
@@ -3960,11 +3987,15 @@ impl EventStore {
                                         )?;
                                     }
                                 }
+                                for draft in ag_drafts {
+                                    Self::append_in_tx(&tx, draft)?;
+                                }
                                 tx.execute(
                                     "UPDATE harness_session_bindings
-                                     SET ingest_byte_offset = 0
-                                     WHERE session_id = ?1 AND harness_id = ?2",
-                                    params![&sid, &src_b.harness_id],
+                                     SET ingest_byte_offset = ?1,
+                                         updated_at_ms = ?2
+                                     WHERE session_id = ?3 AND harness_id = ?4",
+                                    params![new_cursor as i64, now_ms, &sid, &src_b.harness_id],
                                 )?;
                                 // Invalidate ONLY this session's incremental projection cursors!
                                 for (nid, loc) in &session_bindings_for_inc {
@@ -3979,101 +4010,36 @@ impl EventStore {
                                         ],
                                     )?;
                                 }
+                                if let Some(ref pm) = prev_meta {
+                                    if !pm.title.trim().is_empty() {
+                                        tx.execute(
+                                            "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
+                                            params![&pm.title, &sid],
+                                        )?;
+                                    }
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(true)
                             })(
                             );
-                            let cleared = match rebuild_res {
-                                Ok(()) => true,
-                                Err(_) => {
-                                    had_rebuild_failure = true;
-                                    false
+                            match rebuild_res {
+                                Ok(true) => {
+                                    if let Some(pm) = prev_meta {
+                                        if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
+                                            let _ = self.assign_session_project(
+                                                &sid,
+                                                &pid,
+                                                pm.workspace_cwd.as_deref(),
+                                                now_ms,
+                                            );
+                                        }
+                                    }
+                                    rebuilt_source_harness = Some(src_b.harness_id);
                                 }
-                            };
-                            if cleared {
-                                match self.ingest_antigravity_conv_db(
-                                    &sid,
-                                    &src_b.harness_id,
-                                    &src_b.native_session_id,
-                                    &src_path,
-                                    None,
-                                    now_ms,
-                                    probe,
-                                ) {
-                                    Ok(_) => {
-                                        if let Some(pm) = prev_meta {
-                                            if let Some(pid) =
-                                                pm.project_id.filter(|s| !s.is_empty())
-                                            {
-                                                let _ = self.assign_session_project(
-                                                    &sid,
-                                                    &pid,
-                                                    pm.workspace_cwd.as_deref(),
-                                                    now_ms,
-                                                );
-                                            }
-                                            if !pm.title.trim().is_empty() {
-                                                let _ = self.conn.execute(
-                                                    "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
-                                                    params![&pm.title, &sid],
-                                                );
-                                            }
-                                        }
-                                        rebuilt_source_harness = Some(src_b.harness_id);
-                                    }
-                                    Err(_) => {
-                                        // P1-5b: NEVER leave canonical session emptied when ingest fails!
-                                        // Atomically restore the pre-rebuild `events` snapshot and mark
-                                        // `had_rebuild_failure = true` so `EPOCH_KEY` is NOT marked done.
-                                        had_rebuild_failure = true;
-                                        if let Ok(restore_tx) = self.conn.transaction_with_behavior(
-                                            rusqlite::TransactionBehavior::Immediate,
-                                        ) {
-                                            let _ = restore_tx.execute(
-                                                "DELETE FROM session_events WHERE session_id = ?1",
-                                                [&sid],
-                                            );
-                                            let _ = restore_tx.execute(
-                                                "DELETE FROM session_events_fts WHERE session_id = ?1",
-                                                [&sid],
-                                            );
-                                            let mut restored_ok = true;
-                                            for orig_ev in &events {
-                                                if Self::append_in_tx(
-                                                    &restore_tx,
-                                                    crate::EventDraft {
-                                                        event_id: orig_ev.event_id.clone(),
-                                                        session_id: sid.clone(),
-                                                        actor_id: orig_ev.actor_id.clone(),
-                                                        fencing_token: orig_ev
-                                                            .fencing_token
-                                                            .clone(),
-                                                        event_type: orig_ev.event_type.clone(),
-                                                        recorded_at: orig_ev.recorded_at.clone(),
-                                                        payload: orig_ev.payload.clone(),
-                                                    },
-                                                )
-                                                .is_err()
-                                                {
-                                                    restored_ok = false;
-                                                    break;
-                                                }
-                                            }
-                                            if restored_ok {
-                                                let _ = restore_tx.execute(
-                                                    "UPDATE harness_session_bindings
-                                                     SET ingest_byte_offset = ?1
-                                                     WHERE session_id = ?2 AND harness_id = ?3",
-                                                    params![
-                                                        src_b.ingest_byte_offset as i64,
-                                                        &sid,
-                                                        &src_b.harness_id
-                                                    ],
-                                                );
-                                                let _ = restore_tx.commit();
-                                            }
-                                        }
-                                    }
+                                Ok(false) | Err(_) => {
+                                    // Either skipped due to active live lock or rolled back cleanly:
+                                    // keep `EPOCH_KEY` unset so a subsequent tick can complete it!
+                                    had_rebuild_failure = true;
                                 }
                             }
                         }

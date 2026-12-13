@@ -32,7 +32,8 @@ use crate::adapters::{
 };
 use crate::antigravity_native::{
     antigravity_app_storage_candidates, decode_antigravity_file_uri,
-    read_antigravity_conversation_groups, upsert_antigravity_conversation_group_member,
+    parse_antigravity_annotation_pbtxt, read_antigravity_conversation_groups,
+    upsert_antigravity_conversation_group_member, write_antigravity_annotation_with_meta,
 };
 use crate::runtime_guards::{GuiProcessProbe, OsGuiProcessProbe};
 use crate::store::{EventStore, StoreError};
@@ -62,6 +63,7 @@ pub struct CodexRepairSummary {
     pub threads_reassigned: usize,
     pub idempotency_keys_backfilled: usize,
     pub global_state_projects_synced: usize,
+    pub stale_global_projects_pruned: usize,
     pub thread_assignments_backfilled: usize,
     pub dead_section_links_pruned: usize,
     pub dead_thread_assignments_pruned: usize,
@@ -114,7 +116,51 @@ fn begin_immediate_tx<'a>(
         .map_err(|e| map_sqlite_busy(e, path))
 }
 
-/// Snapshot a target file before `--apply` mutates it (`P1-4`).
+/// Build a SQLite `file:` URI with `?mode=ro&immutable=1` so opening a clean WAL database
+/// (one without an existing `-wal` sidecar) NEVER creates residual `-wal`/`-shm` files on disk (`P1-2`).
+fn sqlite_immutable_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            ' ' => encoded.push_str("%20"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+/// Open a SQLite database strictly read-only without spawning `-wal`/`-shm` sidecars on clean DBs (`P1-2`).
+/// When a live `-wal` file already exists, opens with normal `SQLITE_OPEN_READ_ONLY` so uncheckpointed
+/// WAL frames remain visible.
+fn open_sqlite_readonly_no_wal_sidecar(path: &Path) -> Result<Connection, StoreError> {
+    let wal_sidecar = PathBuf::from(format!("{}-wal", path.display()));
+    if !wal_sidecar.exists() {
+        let uri = sqlite_immutable_ro_uri(path);
+        return Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| map_sqlite_busy(e, path));
+    }
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| map_sqlite_busy(e, path))
+}
+
+/// Snapshot a target file before `--apply` mutates it (`P1-2`, `P1-4`).
 fn backup_before_repair_write(
     home_root: &Path,
     target_path: &Path,
@@ -124,11 +170,17 @@ fn backup_before_repair_write(
     if !target_path.is_file() || !backed_up.insert(target_path.to_path_buf()) {
         return Ok(false);
     }
-    let backup_dir = home_root
+    let backups_root = home_root
         .join(".nexus-memory-system")
-        .join("repair-backups")
-        .join(now_ms.to_string());
+        .join("repair-backups");
+    let backup_dir = backups_root.join(now_ms.to_string());
     fs::create_dir_all(&backup_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700))?;
+    }
     let safe_name = target_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -143,14 +195,24 @@ fn backup_before_repair_write(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
     }
-    // Also snapshot SQLite -wal/-shm sidecars when present
+    // Also snapshot SQLite -wal/-shm sidecars when present; NEVER swallow I/O failures (`P1-2`)!
     for ext in ["-wal", "-shm"] {
         let side = PathBuf::from(format!("{}{ext}", target_path.display()));
         if side.is_file() {
             let side_dst = PathBuf::from(format!("{}{ext}", dst.display()));
-            let _ = fs::copy(&side, &side_dst);
+            match fs::copy(&side, &side_dst) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&side_dst, fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
         }
     }
     Ok(true)
@@ -180,11 +242,7 @@ pub fn repair_registries_from_db_path(
     now_ms: i64,
 ) -> Result<RegistryRepairReport, StoreError> {
     let ro_conn = canonical_db_path.filter(|p| p.is_file()).and_then(|p| {
-        let c = Connection::open_with_flags(
-            p,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
+        let c = open_sqlite_readonly_no_wal_sidecar(p).ok()?;
         let _ = c.busy_timeout(std::time::Duration::from_millis(500));
         Some(c)
     });
@@ -264,13 +322,15 @@ fn repair_codex_registries(
     }
 
     let mut backed_up: HashSet<PathBuf> = HashSet::new();
-    let open_flags = if options.apply {
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    let mut conn = if options.apply {
+        Connection::open_with_flags(
+            &state5,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_busy(e, &state5))?
     } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        open_sqlite_readonly_no_wal_sidecar(&state5)?
     };
-    let mut conn = Connection::open_with_flags(&state5, open_flags)
-        .map_err(|e| map_sqlite_busy(e, &state5))?;
     conn.busy_timeout(std::time::Duration::from_millis(1_500))?;
 
     let has_projects: bool = conn
@@ -568,15 +628,17 @@ fn repair_codex_registries(
         }
     }
 
-    // 3. Inspect / repair `.codex-global-state.sqlite` dual-layer consistency (`P0-1`, `P0-2`, `P1-2`, `P1-3`)
+    // 3. Inspect / repair `.codex-global-state.sqlite` dual-layer consistency (`P0-1`, `P0-2`, `P1-2`, `P1-3`, `P1-4`)
     if global_state.is_file() {
-        let gflags = if options.apply {
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        let mut gconn = if options.apply {
+            Connection::open_with_flags(
+                &global_state,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| map_sqlite_busy(e, &global_state))?
         } else {
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            open_sqlite_readonly_no_wal_sidecar(&global_state)?
         };
-        let mut gconn = Connection::open_with_flags(&global_state, gflags)
-            .map_err(|e| map_sqlite_busy(e, &global_state))?;
         gconn.busy_timeout(std::time::Duration::from_millis(1_500))?;
 
         let has_settings: bool = gconn
@@ -588,8 +650,20 @@ fn repair_codex_registries(
             .optional()?
             .unwrap_or(false);
         if has_settings {
-            // Map existing app_server_project_id -> legacy_id from global-state
+            let empty_proj_set: HashSet<&str> = empty_proj_ids.iter().map(String::as_str).collect();
+            let surviving_app_ids: HashSet<String> = projects
+                .iter()
+                .map(|(id, _, _)| id.clone())
+                .filter(|id| {
+                    !empty_proj_set.contains(id.as_str()) && !loser_to_winner.contains_key(id)
+                })
+                .collect();
+
+            // (a) `app-server-project-id-by-legacy-project-id-by-host`:
+            //     Collect live `app_id -> legacy_id` mappings AND prune stale/loser/empty-root mappings (`P1-4`).
             let mut gs_legacy_by_app_id: HashMap<String, String> = HashMap::new();
+            let mut pruned_stale_legacy_ids: HashSet<String> = HashSet::new();
+            let mut updated_host_map: Option<String> = None;
             if let Some(raw) = gconn
                 .query_row(
                     "SELECT value FROM settings WHERE scope='global' AND key='app-server-project-id-by-legacy-project-id-by-host'",
@@ -598,34 +672,39 @@ fn repair_codex_registries(
                 )
                 .optional()?
             {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(hosts) = v.as_object() {
-                        for host_map in hosts.values() {
-                            if let Some(m) = host_map.as_object() {
-                                for (leg_id, app_id) in m {
-                                    if let Some(aid) = app_id.as_str() {
-                                        gs_legacy_by_app_id.insert(aid.to_string(), leg_id.clone());
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    let mut host_map_changed = false;
+                    if let Some(hosts) = v.as_object_mut() {
+                        for host_map in hosts.values_mut() {
+                            if let Some(m) = host_map.as_object_mut() {
+                                let mut stale_keys: Vec<String> = Vec::new();
+                                for (leg_id, app_id) in m.iter() {
+                                    match app_id.as_str() {
+                                        Some(aid) if surviving_app_ids.contains(aid) => {
+                                            gs_legacy_by_app_id
+                                                .entry(aid.to_string())
+                                                .or_insert_with(|| leg_id.clone());
+                                        }
+                                        _ => {
+                                            stale_keys.push(leg_id.clone());
+                                        }
                                     }
+                                }
+                                for sk in stale_keys {
+                                    m.remove(&sk);
+                                    pruned_stale_legacy_ids.insert(sk);
+                                    host_map_changed = true;
                                 }
                             }
                         }
                     }
+                    if host_map_changed {
+                        updated_host_map = Some(serde_json::to_string(&v).unwrap());
+                    }
                 }
             }
 
-            let missing_global_projects: Vec<(String, String, String, String)> = winners
-                .iter()
-                .filter(|(pid, _, _)| !gs_legacy_by_app_id.contains_key(pid))
-                .map(|(pid, norm_root, wname)| {
-                    let leg = unified_legacy_by_proj
-                        .get(pid)
-                        .cloned()
-                        .unwrap_or_else(|| codex_legacy_project_id(norm_root));
-                    (pid.clone(), leg, norm_root.clone(), wname.clone())
-                })
-                .collect();
-
-            // Effective legacy_id per post-merge app project_id (preferring existing global-state
+            // Effective legacy_id per post-merge app project_id (preferring surviving global-state
             // legacy_id if present, else unified state_5 idempotency key — 100% consistent!)
             let effective_legacy_for_app = |app_pid: &str| -> Option<String> {
                 let eff_app = loser_to_winner
@@ -637,6 +716,186 @@ fn repair_codex_registries(
                     .cloned()
                     .or_else(|| unified_legacy_by_proj.get(eff_app).cloned())
             };
+
+            let mut valid_legacy_ids: HashSet<String> = HashSet::new();
+            for aid in &surviving_app_ids {
+                if let Some(leg) = effective_legacy_for_app(aid) {
+                    valid_legacy_ids.insert(leg);
+                }
+            }
+
+            // (b) `local-projects`: prune stale/loser/empty-root entries & track present valid entries (`P1-4`)
+            let mut present_local_projects: HashSet<String> = HashSet::new();
+            let mut updated_local_projects: Option<String> = None;
+            if let Some(raw) = gconn
+                .query_row(
+                    "SELECT value FROM settings WHERE scope='global' AND key='local-projects'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    let mut lp_changed = false;
+                    if let Some(obj) = v.as_object_mut() {
+                        let stale_keys: Vec<String> = obj
+                            .keys()
+                            .filter(|k| !valid_legacy_ids.contains(k.as_str()))
+                            .cloned()
+                            .collect();
+                        if !stale_keys.is_empty() {
+                            for sk in stale_keys {
+                                obj.remove(&sk);
+                                pruned_stale_legacy_ids.insert(sk);
+                            }
+                            lp_changed = true;
+                        }
+                        for (leg_id, proj_val) in obj.iter() {
+                            let has_roots = proj_val
+                                .get("rootPaths")
+                                .and_then(Value::as_array)
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                            if has_roots {
+                                present_local_projects.insert(leg_id.clone());
+                            }
+                        }
+                    }
+                    if lp_changed {
+                        updated_local_projects = Some(serde_json::to_string(&v).unwrap());
+                    }
+                }
+            }
+
+            // (c) `project-order`: prune stale/loser/empty-root legacy IDs & deduplicate (`P1-4`)
+            let mut present_project_order: HashSet<String> = HashSet::new();
+            let mut updated_project_order: Option<String> = None;
+            if let Some(raw) = gconn
+                .query_row(
+                    "SELECT value FROM settings WHERE scope='global' AND key='project-order'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = v.as_array_mut() {
+                        let mut changed = false;
+                        let mut seen_ord: HashSet<String> = HashSet::new();
+                        let mut next_arr: Vec<Value> = Vec::with_capacity(arr.len());
+                        for item in arr.drain(..) {
+                            if let Some(leg_id) = item.as_str() {
+                                if !valid_legacy_ids.contains(leg_id) {
+                                    pruned_stale_legacy_ids.insert(leg_id.to_string());
+                                    changed = true;
+                                    continue;
+                                }
+                                if seen_ord.insert(leg_id.to_string()) {
+                                    present_project_order.insert(leg_id.to_string());
+                                    next_arr.push(Value::String(leg_id.to_string()));
+                                } else {
+                                    changed = true;
+                                }
+                            } else {
+                                next_arr.push(item);
+                            }
+                        }
+                        *arr = next_arr;
+                        if changed {
+                            updated_project_order = Some(serde_json::to_string(&v).unwrap());
+                        }
+                    }
+                }
+            }
+
+            // (d) `unified-sidebar-project-order-v1` across all `electron-owner-atoms:*` scopes (`P1-4`)
+            let sidebar_order_scopes: Vec<(String, String)> = {
+                let mut stmt = gconn.prepare(
+                    "SELECT scope, value FROM settings
+                     WHERE scope LIKE 'electron-owner-atoms:%'
+                       AND key = 'unified-sidebar-project-order-v1'",
+                )?;
+                let collected: Vec<(String, String)> = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(Result::ok)
+                    .collect();
+                collected
+            };
+            let mut updated_sidebar_order_scopes: Vec<(String, String)> = Vec::new();
+            let mut sidebar_order_present_per_scope: Vec<HashSet<String>> = Vec::new();
+            for (sc, raw) in &sidebar_order_scopes {
+                let Ok(mut v) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                if let Some(arr) = v.as_array_mut() {
+                    let mut changed = false;
+                    let mut seen_keys: HashSet<String> = HashSet::new();
+                    let mut scope_present: HashSet<String> = HashSet::new();
+                    let mut next_arr: Vec<Value> = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if let Some(s) = item.as_str() {
+                            if let Some(leg_id) = s.strip_prefix("codex:project:") {
+                                if !valid_legacy_ids.contains(leg_id) {
+                                    pruned_stale_legacy_ids.insert(leg_id.to_string());
+                                    changed = true;
+                                    continue;
+                                }
+                                if seen_keys.insert(s.to_string()) {
+                                    scope_present.insert(leg_id.to_string());
+                                    next_arr.push(Value::String(s.to_string()));
+                                } else {
+                                    changed = true;
+                                }
+                            } else if seen_keys.insert(s.to_string()) {
+                                next_arr.push(Value::String(s.to_string()));
+                            } else {
+                                changed = true;
+                            }
+                        } else {
+                            next_arr.push(item);
+                        }
+                    }
+                    *arr = next_arr;
+                    sidebar_order_present_per_scope.push(scope_present);
+                    if changed {
+                        updated_sidebar_order_scopes
+                            .push((sc.clone(), serde_json::to_string(&v).unwrap()));
+                    }
+                }
+            }
+
+            if !pruned_stale_legacy_ids.is_empty() {
+                out.stale_global_projects_pruned += pruned_stale_legacy_ids.len();
+                out.actions.push(format!(
+                    "{}codex:prune_stale_global_projects:{}",
+                    if options.apply { "" } else { "[dry-run] " },
+                    pruned_stale_legacy_ids.len()
+                ));
+            }
+
+            // Detect ANY winner missing from ANY of the 4 global-state project keys (`P1-4`)
+            let missing_global_projects: Vec<(String, String, String, String)> = winners
+                .iter()
+                .filter_map(|(pid, norm_root, wname)| {
+                    let leg = effective_legacy_for_app(pid)
+                        .unwrap_or_else(|| codex_legacy_project_id(norm_root));
+                    let in_host_map = gs_legacy_by_app_id.contains_key(pid);
+                    let in_local_projects = present_local_projects.contains(&leg);
+                    let in_project_order = present_project_order.contains(&leg);
+                    let in_all_sidebar_scopes = sidebar_order_present_per_scope
+                        .iter()
+                        .all(|s| s.contains(&leg));
+                    if !in_host_map
+                        || !in_local_projects
+                        || !in_project_order
+                        || !in_all_sidebar_scopes
+                    {
+                        Some((pid.clone(), leg, norm_root.clone(), wname.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
 
             // Inspect `sidebar-custom-sections-v3` (`P1-3` dead links + `threadHostIds` + `P0-1` `custom:` order)
             let sec_scopes: Vec<(String, String)> = {
@@ -867,11 +1126,16 @@ fn repair_codex_registries(
                 }
             }
 
-            let gs_needs_write = !updated_sec_scopes.is_empty()
+            let gs_direct_updates = updated_host_map.is_some()
+                || updated_local_projects.is_some()
+                || updated_project_order.is_some()
+                || !updated_sidebar_order_scopes.is_empty()
+                || !updated_sec_scopes.is_empty()
                 || tpa_changed
                 || updated_plist.is_some()
-                || updated_tmh.is_some()
-                || !missing_global_projects.is_empty();
+                || updated_tmh.is_some();
+
+            let gs_needs_write = gs_direct_updates || !missing_global_projects.is_empty();
 
             if options.apply {
                 if gs_needs_write
@@ -879,12 +1143,35 @@ fn repair_codex_registries(
                 {
                     out.backups_created += 1;
                 }
-                if !updated_sec_scopes.is_empty()
-                    || tpa_changed
-                    || updated_plist.is_some()
-                    || updated_tmh.is_some()
-                {
+                if gs_direct_updates {
                     let tx = begin_immediate_tx(&mut gconn, &global_state)?;
+                    if let Some(val) = updated_host_map {
+                        tx.execute(
+                            "INSERT INTO settings(scope, key, value) VALUES ('global', 'app-server-project-id-by-legacy-project-id-by-host', ?1)
+                             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                            params![val],
+                        )?;
+                    }
+                    if let Some(val) = updated_local_projects {
+                        tx.execute(
+                            "INSERT INTO settings(scope, key, value) VALUES ('global', 'local-projects', ?1)
+                             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                            params![val],
+                        )?;
+                    }
+                    if let Some(val) = updated_project_order {
+                        tx.execute(
+                            "INSERT INTO settings(scope, key, value) VALUES ('global', 'project-order', ?1)
+                             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                            params![val],
+                        )?;
+                    }
+                    for (sc, val) in updated_sidebar_order_scopes {
+                        tx.execute(
+                            "UPDATE settings SET value = ?1 WHERE scope = ?2 AND key = 'unified-sidebar-project-order-v1'",
+                            params![val, sc],
+                        )?;
+                    }
                     for (sc, val) in updated_sec_scopes {
                         tx.execute(
                             "UPDATE settings SET value = ?1 WHERE scope = ?2 AND key = 'sidebar-custom-sections-v3'",
@@ -1233,10 +1520,7 @@ fn repair_antigravity_registries(
     }
     let cx_state5 = home_root.join(".codex").join("state_5.sqlite");
     if cx_state5.is_file() {
-        if let Ok(ro) = Connection::open_with_flags(
-            &cx_state5,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
+        if let Ok(ro) = open_sqlite_readonly_no_wal_sidecar(&cx_state5) {
             let _ = ro.busy_timeout(std::time::Duration::from_millis(300));
             if let Ok(mut stmt) = ro.prepare("SELECT id, name FROM thread_sections") {
                 if let Ok(rows) =
@@ -1258,10 +1542,7 @@ fn repair_antigravity_registries(
     // (a) Direct `conversation_summaries.db::group_id` scan (recovers host conversations lacking bindings!)
     let sum_db = ag_root.join("conversation_summaries.db");
     if sum_db.is_file() {
-        if let Ok(ro) = Connection::open_with_flags(
-            &sum_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
+        if let Ok(ro) = open_sqlite_readonly_no_wal_sidecar(&sum_db) {
             let _ = ro.busy_timeout(std::time::Duration::from_millis(400));
             if let Ok(mut stmt) = ro.prepare(
                 "SELECT conversation_id, group_id FROM conversation_summaries WHERE COALESCE(group_id, '') != ''",
@@ -1328,6 +1609,7 @@ fn repair_antigravity_registries(
     }
 
     let cfg_path = gemini_home.join("config").join("config.json");
+    let mut group_id_realignments: Vec<(String, String, String)> = Vec::new(); // (cid, resolved_gid, sec_name)
     for (sec_id, sec_name, cid) in desired_memberships {
         let already_member = existing_groups.values().any(|(name, members)| {
             name.eq_ignore_ascii_case(&sec_name) && members.iter().any(|m| m == &cid)
@@ -1342,11 +1624,83 @@ fn repair_antigravity_registries(
                 if backup_before_repair_write(home_root, &cfg_path, now_ms, &mut backed_up)? {
                     out.backups_created += 1;
                 }
-                let _ = upsert_antigravity_conversation_group_member(
+                if let Some(resolved_gid) = upsert_antigravity_conversation_group_member(
                     &gemini_home,
                     &sec_id,
                     &sec_name,
                     &cid,
+                )? {
+                    if resolved_gid != sec_id {
+                        group_id_realignments.push((cid, resolved_gid, sec_name));
+                    }
+                }
+            }
+        }
+    }
+
+    // P2-2: keep `conversation_summaries.db::group_id` and `annotations/<cid>.pbtxt::conversation_group_id`
+    // aligned with the resolved native group UUID in `config.json` when name-matched to an existing group!
+    if options.apply && !group_id_realignments.is_empty() {
+        let mut titles_by_cid: HashMap<String, String> = HashMap::new();
+        if sum_db.is_file() {
+            if backup_before_repair_write(home_root, &sum_db, now_ms, &mut backed_up)? {
+                out.backups_created += 1;
+            }
+            let mut conn = Connection::open_with_flags(
+                &sum_db,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| map_sqlite_busy(e, &sum_db))?;
+            conn.busy_timeout(std::time::Duration::from_millis(1_500))?;
+            let tx = begin_immediate_tx(&mut conn, &sum_db)?;
+            for (cid, resolved_gid, _) in &group_id_realignments {
+                tx.execute(
+                    "UPDATE conversation_summaries SET group_id = ?1
+                     WHERE conversation_id = ?2 AND COALESCE(group_id, '') != ?1",
+                    params![resolved_gid, cid],
+                )?;
+                if let Ok(Some(title)) = tx
+                    .query_row(
+                        "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                        [cid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    titles_by_cid.insert(cid.clone(), title);
+                }
+            }
+            tx.commit().map_err(|e| map_sqlite_busy(e, &sum_db))?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        for (cid, resolved_gid, sec_name) in &group_id_realignments {
+            let ann_path = ag_root.join("annotations").join(format!("{cid}.pbtxt"));
+            if !ann_path.is_file() {
+                continue;
+            }
+            let parsed = parse_antigravity_annotation_pbtxt(&ann_path);
+            let needs_update = parsed
+                .as_ref()
+                .map(|a| a.conversation_group_id.as_deref() != Some(resolved_gid.as_str()))
+                .unwrap_or(true);
+            if needs_update {
+                if backup_before_repair_write(home_root, &ann_path, now_ms, &mut backed_up)? {
+                    out.backups_created += 1;
+                }
+                let title = parsed
+                    .as_ref()
+                    .and_then(|a| a.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| titles_by_cid.get(cid).cloned())
+                    .unwrap_or_else(|| cid.clone());
+                write_antigravity_annotation_with_meta(
+                    &ag_root,
+                    cid,
+                    &title,
+                    None,
+                    Some(resolved_gid),
+                    Some(sec_name),
+                    now_ms,
                 )?;
             }
         }

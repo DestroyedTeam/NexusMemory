@@ -643,7 +643,12 @@ impl EventStore {
                                 report.resource_mcp_synced += 1;
                             }
                         }
-                        if !is_project && harness == "antigravity" {
+                        if !is_project
+                            && harness == "antigravity"
+                            && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(
+                                &base,
+                            )
+                        {
                             for prof in t3_embedded_antigravity_profile_dirs(&base) {
                                 let cfg_dir = prof.join("config");
                                 if cfg_dir.is_dir() {

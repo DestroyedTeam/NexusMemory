@@ -1278,7 +1278,27 @@ fn infer_claude_projects_dir_from_3p_index(index_path: &Path) -> Option<PathBuf>
             dir.file_name().and_then(|n| n.to_str()),
             Some("Claude-3p") | Some("Claude")
         ) {
-            // macOS `~/Library/Application Support/Claude(-3p)` -> `~` is 3 levels up
+            let parent_name = dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str());
+            // macOS `~/Library/Application Support/Claude(-3p)` or Windows `%USERPROFILE%/AppData/Roaming/Claude(-3p)` -> 3 levels up
+            if matches!(parent_name, Some("Application Support") | Some("Roaming")) {
+                if let Some(home) = dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    return Some(home.join(".claude").join("projects"));
+                }
+            }
+            // Linux `~/.config/Claude(-3p)` -> 2 levels up
+            if parent_name == Some(".config") {
+                if let Some(home2) = dir.parent().and_then(|p| p.parent()) {
+                    return Some(home2.join(".claude").join("projects"));
+                }
+            }
+            // Fallback: return first existing `.claude/projects`, or derive from 3 levels up
             if let Some(home) = dir
                 .parent()
                 .and_then(|p| p.parent())
@@ -1290,10 +1310,7 @@ fn infer_claude_projects_dir_from_3p_index(index_path: &Path) -> Option<PathBuf>
                 }
             }
             if let Some(home2) = dir.parent().and_then(|p| p.parent()) {
-                let cand = home2.join(".claude").join("projects");
-                if cand.is_dir() {
-                    return Some(cand);
-                }
+                return Some(home2.join(".claude").join("projects"));
             }
         }
         cur = dir.parent();
@@ -1446,6 +1463,124 @@ fn ensure_t3code_statev2_schema(conn: &Connection) -> Result<(), StoreError> {
 }
 
 // ── EventStore Tier-1 Methods ────────────────────────────────────────────────
+
+/// Build canonical `EventDraft`s from decoded Antigravity 2.x conversation DB steps.
+/// Shared by both `ingest_antigravity_conv_db` and atomic single-tx `backfill_rich_fidelity_epoch_v2` (`P1-3`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_antigravity_conv_db_drafts(
+    session_id: &str,
+    harness_id: &str,
+    native_conv_id: &str,
+    conv_db_path: &Path,
+    steps: Vec<crate::antigravity_native::AntigravityDecodedStep>,
+    include_meta: bool,
+    fencing_token: &str,
+    now_ms: i64,
+) -> Vec<EventDraft> {
+    let mut drafts = Vec::new();
+    if steps.is_empty() {
+        return drafts;
+    }
+    // Keep `"agdb"` prefix for standalone `antigravity` (backwards-compatible idempotency) and
+    // namespace sibling harnesses (e.g. `antigravity-acp`) so independent conversation DBs
+    // unified onto the same `session_id` never collide on `event_id` with mismatched `actor_id`.
+    let id_prefix = if harness_id == "antigravity" {
+        "agdb".to_string()
+    } else {
+        format!("agdb-{harness_id}")
+    };
+    if include_meta {
+        let mut meta_p = BTreeMap::new();
+        meta_p.insert("source_harness".into(), Value::String(harness_id.into()));
+        if let Some(ag_root) = conv_db_path.parent().and_then(|p| p.parent()) {
+            let fake_brain_dir = ag_root.join("brain").join(native_conv_id);
+            enrich_antigravity_meta_payload(&fake_brain_dir, native_conv_id, &mut meta_p);
+        }
+        if meta_p.len() > 1 {
+            drafts.push(EventDraft {
+                event_id: format!("{id_prefix}-{session_id}-meta"),
+                session_id: session_id.into(),
+                actor_id: format!("ingest:{harness_id}"),
+                fencing_token: fencing_token.into(),
+                event_type: "session.created".into(),
+                recorded_at: epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc()),
+                payload: meta_p,
+            });
+        }
+    }
+    for s in steps {
+        use crate::antigravity_native::AntigravityDecodedStepKind as K;
+        let mut p = BTreeMap::new();
+        p.insert("source_harness".into(), Value::String(harness_id.into()));
+        let (role_str, eid) = match s.kind {
+            K::UserInput => ("user", format!("{id_prefix}-{session_id}-u-{}", s.step_idx)),
+            K::Thinking => (
+                "thinking",
+                format!("{id_prefix}-{session_id}-th-{}-{}", s.step_idx, s.sub_idx),
+            ),
+            K::Assistant => (
+                "assistant",
+                format!("{id_prefix}-{session_id}-a-{}", s.step_idx),
+            ),
+            K::ToolCall => (
+                "tool_call",
+                format!("{id_prefix}-{session_id}-tc-{}-{}", s.step_idx, s.sub_idx),
+            ),
+            K::ToolResult => (
+                "tool_result",
+                format!("{id_prefix}-{session_id}-tr-{}-{}", s.step_idx, s.sub_idx),
+            ),
+        };
+        p.insert("role".into(), Value::String(role_str.into()));
+        p.insert("text".into(), Value::String(s.text));
+        if let Some(ph) = s.phase {
+            p.insert("phase".into(), Value::String(ph));
+        }
+        if let Some(cid) = s.call_id {
+            p.insert("call_id".into(), Value::String(cid));
+        }
+        if let Some(tn) = s.tool_name {
+            p.insert("tool_name".into(), Value::String(tn));
+        }
+        if let Some(args) = s.arguments_json {
+            p.insert("arguments_json".into(), Value::String(args));
+        }
+        if let Some(cmd) = s.command {
+            p.insert("command".into(), Value::String(cmd));
+        }
+        if let Some(cw) = s.cwd {
+            p.insert("cwd".into(), Value::String(cw));
+        }
+        if let Some(ec) = s.exit_code {
+            p.insert("exit_code".into(), Value::Number(ec.into()));
+        }
+        if s.is_error {
+            p.insert("is_error".into(), Value::Bool(true));
+        }
+        if let Some(sm) = s.summary {
+            p.insert("summary".into(), Value::String(sm));
+        }
+        if let Some(vb) = s.verb {
+            p.insert("verb".into(), Value::String(vb));
+        }
+        if let Some(ic) = s.icon {
+            p.insert("icon".into(), Value::String(ic));
+        }
+        if let Some(ct) = s.category {
+            p.insert("category".into(), Value::String(ct));
+        }
+        drafts.push(EventDraft {
+            event_id: eid,
+            session_id: session_id.into(),
+            actor_id: format!("ingest:{harness_id}"),
+            fencing_token: fencing_token.into(),
+            event_type: "message.appended".into(),
+            recorded_at: epoch_ms_to_rfc3339(s.timestamp_ms).unwrap_or_else(|_| now_rfc3339_utc()),
+            payload: p,
+        });
+    }
+    drafts
+}
 
 impl EventStore {
     pub fn session_metadata(&self, session_id: &str) -> Result<Option<SessionMetaRow>, StoreError> {
@@ -3123,7 +3258,6 @@ impl EventStore {
             raw_steps
         };
 
-        let mut drafts = Vec::new();
         if steps.is_empty() {
             if (upgrading_from_transcript || new_cursor > binding.ingest_byte_offset)
                 && new_cursor > 0
@@ -3148,105 +3282,16 @@ impl EventStore {
                 echo_suppressed: false,
             });
         }
-        // Keep `"agdb"` prefix for standalone `antigravity` (backwards-compatible idempotency) and
-        // namespace sibling harnesses (e.g. `antigravity-acp`) so independent conversation DBs
-        // unified onto the same `session_id` never collide on `event_id` with mismatched `actor_id`.
-        let id_prefix = if harness_id == "antigravity" {
-            "agdb".to_string()
-        } else {
-            format!("agdb-{harness_id}")
-        };
-        if after_idx < 0 && existing_head_seq == 0 {
-            let mut meta_p = BTreeMap::new();
-            meta_p.insert("source_harness".into(), Value::String(harness_id.into()));
-            if let Some(ag_root) = conv_db_path.parent().and_then(|p| p.parent()) {
-                let fake_brain_dir = ag_root.join("brain").join(native_conv_id);
-                enrich_antigravity_meta_payload(&fake_brain_dir, native_conv_id, &mut meta_p);
-            }
-            if meta_p.len() > 1 {
-                drafts.push(EventDraft {
-                    event_id: format!("{id_prefix}-{session_id}-meta"),
-                    session_id: session_id.into(),
-                    actor_id: format!("ingest:{harness_id}"),
-                    fencing_token: "1".into(),
-                    event_type: "session.created".into(),
-                    recorded_at: epoch_ms_to_rfc3339(now_ms).unwrap_or_else(|_| now_rfc3339_utc()),
-                    payload: meta_p,
-                });
-            }
-        }
-        for s in steps {
-            use crate::antigravity_native::AntigravityDecodedStepKind as K;
-            let mut p = BTreeMap::new();
-            p.insert("source_harness".into(), Value::String(harness_id.into()));
-            let (role_str, eid) = match s.kind {
-                K::UserInput => ("user", format!("{id_prefix}-{session_id}-u-{}", s.step_idx)),
-                K::Thinking => (
-                    "thinking",
-                    format!("{id_prefix}-{session_id}-th-{}-{}", s.step_idx, s.sub_idx),
-                ),
-                K::Assistant => (
-                    "assistant",
-                    format!("{id_prefix}-{session_id}-a-{}", s.step_idx),
-                ),
-                K::ToolCall => (
-                    "tool_call",
-                    format!("{id_prefix}-{session_id}-tc-{}-{}", s.step_idx, s.sub_idx),
-                ),
-                K::ToolResult => (
-                    "tool_result",
-                    format!("{id_prefix}-{session_id}-tr-{}-{}", s.step_idx, s.sub_idx),
-                ),
-            };
-            p.insert("role".into(), Value::String(role_str.into()));
-            p.insert("text".into(), Value::String(s.text));
-            if let Some(ph) = s.phase {
-                p.insert("phase".into(), Value::String(ph));
-            }
-            if let Some(cid) = s.call_id {
-                p.insert("call_id".into(), Value::String(cid));
-            }
-            if let Some(tn) = s.tool_name {
-                p.insert("tool_name".into(), Value::String(tn));
-            }
-            if let Some(args) = s.arguments_json {
-                p.insert("arguments_json".into(), Value::String(args));
-            }
-            if let Some(cmd) = s.command {
-                p.insert("command".into(), Value::String(cmd));
-            }
-            if let Some(cw) = s.cwd {
-                p.insert("cwd".into(), Value::String(cw));
-            }
-            if let Some(ec) = s.exit_code {
-                p.insert("exit_code".into(), Value::Number(ec.into()));
-            }
-            if s.is_error {
-                p.insert("is_error".into(), Value::Bool(true));
-            }
-            if let Some(sm) = s.summary {
-                p.insert("summary".into(), Value::String(sm));
-            }
-            if let Some(vb) = s.verb {
-                p.insert("verb".into(), Value::String(vb));
-            }
-            if let Some(ic) = s.icon {
-                p.insert("icon".into(), Value::String(ic));
-            }
-            if let Some(ct) = s.category {
-                p.insert("category".into(), Value::String(ct));
-            }
-            drafts.push(EventDraft {
-                event_id: eid,
-                session_id: session_id.into(),
-                actor_id: format!("ingest:{harness_id}"),
-                fencing_token: "1".into(),
-                event_type: "message.appended".into(),
-                recorded_at: epoch_ms_to_rfc3339(s.timestamp_ms)
-                    .unwrap_or_else(|_| now_rfc3339_utc()),
-                payload: p,
-            });
-        }
+        let drafts = build_antigravity_conv_db_drafts(
+            session_id,
+            harness_id,
+            native_conv_id,
+            conv_db_path,
+            steps,
+            after_idx < 0 && existing_head_seq == 0,
+            "1",
+            now_ms,
+        );
         if drafts.is_empty() {
             let head_seq = self.session_head_sequence(session_id)?;
             return Ok(IngestReport {

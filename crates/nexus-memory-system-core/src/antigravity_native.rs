@@ -1531,7 +1531,7 @@ pub fn resolve_or_register_antigravity_project(
         }
         // Prefer projects that already have conversations or exist in `projectsOrder` when
         // deduplicating same-URI candidates.
-        let mut matched_projects: Vec<(bool, usize, PathBuf, Value)> = Vec::new();
+        let mut matched_projects: Vec<(bool, bool, usize, PathBuf, Value)> = Vec::new();
         for pfile in candidates {
             let Ok(raw) = fs::read_to_string(&pfile) else {
                 continue;
@@ -1539,12 +1539,12 @@ pub fn resolve_or_register_antigravity_project(
             let Ok(val) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let matches_ws = val
+            let matched_root_idx = val
                 .get("projectResources")
                 .and_then(|pr| pr.get("resources"))
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().any(|r| {
+                .and_then(|arr| {
+                    arr.iter().position(|r| {
                         r.get("folderUri")
                             .and_then(Value::as_str)
                             .and_then(decode_antigravity_file_uri)
@@ -1555,20 +1555,31 @@ pub fn resolve_or_register_antigravity_project(
                             })
                             .unwrap_or(false)
                     })
-                })
-                .unwrap_or(false);
-            if !matches_ws {
+                });
+            let Some(root_idx) = matched_root_idx else {
                 continue;
-            }
+            };
             let conv_len = val
                 .pointer("/projectConversations/conversations")
                 .and_then(Value::as_array)
                 .map(|a| a.len())
                 .unwrap_or(0);
-            matched_projects.push((conv_len == 0, usize::MAX - conv_len, pfile, val));
+            // P2-2: primary-root (`root_idx == 0`) matches strictly outrank secondary-root matches!
+            matched_projects.push((
+                root_idx > 0,
+                conv_len == 0,
+                usize::MAX - conv_len,
+                pfile,
+                val,
+            ));
         }
-        matched_projects.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        if let Some((_, _, pfile, mut val)) = matched_projects.into_iter().next() {
+        matched_projects.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
+        if let Some((_, _, _, pfile, mut val)) = matched_projects.into_iter().next() {
             let pid = val
                 .get("id")
                 .and_then(Value::as_str)
@@ -1651,14 +1662,12 @@ pub fn resolve_or_register_antigravity_project(
     bytes.push(b'\n');
     atomic_write_private(&proj_file, &bytes)?;
 
-    // Also append `pid` into Antigravity's `app_storage.json` (`projectsOrder`) if present!
+    // Also append `pid` into Antigravity's platform `app_storage.json` (`projectsOrder`) if present! (`P2-2`)
     if let Some(home_dir) = gemini_home.parent() {
-        let app_storage = home_dir
-            .join("Library")
-            .join("Application Support")
-            .join("Antigravity")
-            .join("app_storage.json");
-        if app_storage.is_file() {
+        for app_storage in antigravity_app_storage_candidates(home_dir) {
+            if !app_storage.is_file() {
+                continue;
+            }
             if let Ok(raw) = fs::read_to_string(&app_storage) {
                 if let Ok(mut storage_val) = serde_json::from_str::<Value>(&raw) {
                     if let Some(obj) = storage_val.as_object_mut() {

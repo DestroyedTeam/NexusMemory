@@ -256,9 +256,11 @@ pub fn collect_snapshot_candidate_files(
     );
     push(home_root.join(".gemini").join("GEMINI.md"), "rules");
 
-    for prof in t3_embedded_antigravity_profile_dirs(home_root) {
-        push(prof.join("config").join("mcp_config.json"), "mcp");
-        push(prof.join("GEMINI.md"), "rules");
+    if crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(home_root) {
+        for prof in t3_embedded_antigravity_profile_dirs(home_root) {
+            push(prof.join("config").join("mcp_config.json"), "mcp");
+            push(prof.join("GEMINI.md"), "rules");
+        }
     }
 
     out
@@ -849,8 +851,13 @@ pub fn execute_lossless_detach(
                 verified_blobs.push((PathBuf::from(&entry.original_path), bytes));
             }
 
-            // Second pass: atomically restore all verified pristine configs
+            // Second pass: atomically restore all verified pristine configs (strictly respecting `V1` fence!)
             for (orig_path, bytes) in verified_blobs {
+                if !crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(&orig_path)
+                    && crate::runtime_guards::reject_live_t3_userdata_write(&orig_path).is_err()
+                {
+                    continue;
+                }
                 atomic_write_private(&orig_path, &bytes)?;
                 configs_restored.push(orig_path.to_string_lossy().into_owned());
             }
