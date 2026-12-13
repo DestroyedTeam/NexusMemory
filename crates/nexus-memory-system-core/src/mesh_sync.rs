@@ -339,22 +339,31 @@ pub fn derive_sibling_target_paths(
                         project_slug.to_string()
                     }
                 };
-            let iso = epoch_ms_to_rfc3339(now_epoch_ms())
-                .unwrap_or_else(|_| "2026-12-01T00:00:00Z".into());
-            let stamp = if iso.len() >= 16 {
-                iso[0..16].replace(':', "-")
-            } else {
-                "2026-12-01T00-00".into()
-            };
+            let chats_dir = gemini_home.join("tmp").join(resolved_slug).join("chats");
             let short_id = &sha256_hex(safe_id.as_bytes())[..8];
-            Some((
-                gemini_home
-                    .join("tmp")
-                    .join(resolved_slug)
-                    .join("chats")
-                    .join(format!("session-{stamp}-{short_id}.json")),
-                Some(gemini_home),
-            ))
+            let existing_chat = fs::read_dir(&chats_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    fname.starts_with("session-")
+                        && (fname.ends_with(&format!("-{short_id}.json"))
+                            || fname.ends_with(&format!("-{short_id}.jsonl")))
+                });
+            let target_file = existing_chat.unwrap_or_else(|| {
+                let iso = epoch_ms_to_rfc3339(now_epoch_ms())
+                    .unwrap_or_else(|_| "2026-12-01T00:00:00Z".into());
+                let stamp = if iso.len() >= 16 {
+                    iso[0..16].replace(':', "-")
+                } else {
+                    "2026-12-01T00-00".into()
+                };
+                chats_dir.join(format!("session-{stamp}-{short_id}.json"))
+            });
+            Some((target_file, Some(gemini_home)))
         }
         "opencode" => Some((
             home_root
@@ -378,10 +387,11 @@ pub fn derive_sibling_target_paths(
         )),
         "workbuddy" => {
             let wb_home = home_root.join(".workbuddy");
+            let wb_proj = crate::adapters_tier1::workbuddy_project_directory_name(cwd);
             Some((
                 wb_home
                     .join("projects")
-                    .join(&enc_cwd)
+                    .join(wb_proj)
                     .join(format!("{safe_id}.jsonl")),
                 Some(wb_home),
             ))
@@ -393,20 +403,34 @@ pub fn derive_sibling_target_paths(
                 .join("statev2.sqlite"),
             None,
         )),
-        "claude-desktop-3p-chat" => Some((
-            home_root
-                .join(".claude-desktop")
-                .join("chat-sessions")
-                .join(&safe_id),
-            None,
-        )),
-        "claude-desktop-3p-cowork" => Some((
-            home_root
-                .join(".claude-desktop")
-                .join("local-agent-mode-sessions")
-                .join(&safe_id),
-            None,
-        )),
+        "claude-desktop-3p-chat" => {
+            let local_dir = if safe_id.starts_with("local_") {
+                safe_id.clone()
+            } else {
+                format!("local_{safe_id}")
+            };
+            Some((
+                home_root
+                    .join(".claude-desktop")
+                    .join("chat-sessions")
+                    .join(local_dir),
+                None,
+            ))
+        }
+        "claude-desktop-3p-cowork" => {
+            let local_dir = if safe_id.starts_with("local_") {
+                safe_id.clone()
+            } else {
+                format!("local_{safe_id}")
+            };
+            Some((
+                home_root
+                    .join(".claude-desktop")
+                    .join("local-agent-mode-sessions")
+                    .join(local_dir),
+                None,
+            ))
+        }
         "cursor" => {
             #[cfg(target_os = "macos")]
             let p = home_root
@@ -1143,14 +1167,34 @@ pub(crate) fn discover_harness_sessions(
             }
         }
         "workbuddy" => {
+            let wb_home = home_root.join(".workbuddy");
+            let mut deleted_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let wb_db = wb_home.join("workbuddy.db");
+            if wb_db.is_file() {
+                if let Ok(ro) = Connection::open_with_flags(
+                    &wb_db,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = ro.busy_timeout(std::time::Duration::from_millis(300));
+                    if let Ok(mut stmt) =
+                        ro.prepare("SELECT id FROM sessions WHERE deleted_at IS NOT NULL")
+                    {
+                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                            for id in rows.flatten() {
+                                deleted_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
             let mut files = Vec::new();
-            collect_files_with_ext(
-                &home_root.join(".workbuddy").join("projects"),
-                "jsonl",
-                &mut files,
-            );
+            collect_files_with_ext(&wb_home.join("projects"), "jsonl", &mut files);
             for f in files {
                 if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                    if deleted_ids.contains(stem) {
+                        continue;
+                    }
                     if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > 0 {
                         found.push(DiscoveredNativeSession {
                             harness_id: "workbuddy".into(),
@@ -2340,6 +2384,11 @@ impl EventStore {
             if sibling_h == source_harness || sibling_h == "antigravity-acp" {
                 continue;
             }
+            if crate::adapters_tier2::is_experimental_tier_c_write_harness(sibling_h)
+                && !crate::runtime_guards::is_experimental_tier_c_write_allowed(home_root)
+            {
+                continue;
+            }
             if let Some(existing_b) = self.get_binding(canon_sid, sibling_h)? {
                 if !reproject_stale_existing
                     || existing_b.sync_mode == "read_only_source"
@@ -3137,8 +3186,51 @@ impl EventStore {
                 }
             }
         }
-        let ag_sum_db = home_root
-            .join(".gemini")
+        // 2b. Authoritative Antigravity `config/config.json::conversationGroups.groups`
+        //     Read this FIRST so `group_id -> human_name` is known before scanning
+        //     `conversation_summaries.db` and `annotations/*.pbtxt` (prevents `ER-009` UUID pollution!).
+        let gemini_home = home_root.join(".gemini");
+        let ag_config_groups =
+            crate::antigravity_native::read_antigravity_conversation_groups(&gemini_home);
+        let mut ag_group_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (gid, (gname, conv_ids)) in &ag_config_groups {
+            if !gname.trim().is_empty() && !crate::adapters::is_valid_uuid(gname.trim()) {
+                ag_group_names.insert(gid.clone(), gname.clone());
+                let existing_by_name: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT section_id FROM section_groups WHERE lower(name) = lower(?1) LIMIT 1",
+                        [gname],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let eff_sec_id = existing_by_name.unwrap_or_else(|| gid.clone());
+                for cid in conv_ids {
+                    let canon_opt = self
+                        .resolve_canonical_session_id("antigravity", cid)
+                        .ok()
+                        .or_else(|| {
+                            self.resolve_canonical_session_id("antigravity-acp", cid)
+                                .ok()
+                        });
+                    if let Some(canon_sid) = canon_opt {
+                        let _ = self.upsert_section_membership(
+                            &eff_sec_id,
+                            gname,
+                            "antigravity",
+                            &canon_sid,
+                            Some(cid),
+                            now_ms,
+                        );
+                    }
+                }
+            }
+        }
+
+        let ag_sum_db = gemini_home
             .join("antigravity")
             .join("conversation_summaries.db");
         if ag_sum_db.is_file() {
@@ -3154,12 +3246,30 @@ impl EventStore {
                         stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                     {
                         for (cid, gid) in rows.flatten() {
+                            let resolved_name = ag_group_names.get(&gid).cloned().or_else(|| {
+                                self.conn
+                                    .query_row(
+                                        "SELECT name FROM section_groups WHERE section_id = ?1 LIMIT 1",
+                                        [&gid],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                                    .filter(|n| !n.trim().is_empty() && !crate::adapters::is_valid_uuid(n.trim()))
+                            });
+                            let Some(human_name) = resolved_name.or_else(|| {
+                                (!crate::adapters::is_valid_uuid(gid.trim())).then_some(gid.clone())
+                            }) else {
+                                // Never promote a bare UUID `group_id` into a section name (`ER-009`)
+                                continue;
+                            };
                             if let Ok(canon_sid) =
                                 self.resolve_canonical_session_id("antigravity", &cid)
                             {
                                 let _ = self.upsert_section_membership(
                                     &gid,
-                                    &gid,
+                                    &human_name,
                                     "antigravity",
                                     &canon_sid,
                                     Some(&cid),
@@ -3173,10 +3283,7 @@ impl EventStore {
         }
 
         // 2c. Antigravity `annotations/*.pbtxt` (`tags:"section:<Name>"` & `conversation_group_id`)
-        let ag_ann_dir = home_root
-            .join(".gemini")
-            .join("antigravity")
-            .join("annotations");
+        let ag_ann_dir = gemini_home.join("antigravity").join("annotations");
         if ag_ann_dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&ag_ann_dir) {
                 for ent in entries.flatten() {
@@ -3197,7 +3304,7 @@ impl EventStore {
                         .iter()
                         .find_map(|t| t.strip_prefix("section:"))
                         .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty() && !crate::adapters::is_valid_uuid(s));
                     let group_ref = ann
                         .conversation_group_id
                         .filter(|s| !s.trim().is_empty())
@@ -3213,10 +3320,30 @@ impl EventStore {
                                 .ok()
                         });
                     if let Some(canon_sid) = canon_opt {
-                        let sec_name = sec_tag_name
-                            .clone()
-                            .or_else(|| group_ref.clone())
-                            .unwrap_or_default();
+                        let resolved_from_group = group_ref.as_deref().and_then(|gid| {
+                            ag_group_names.get(gid).cloned().or_else(|| {
+                                self.conn
+                                    .query_row(
+                                        "SELECT name FROM section_groups WHERE section_id = ?1 LIMIT 1",
+                                        [gid],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                                    .filter(|n| !n.trim().is_empty() && !crate::adapters::is_valid_uuid(n.trim()))
+                            })
+                        });
+                        let Some(sec_name) =
+                            sec_tag_name.clone().or(resolved_from_group).or_else(|| {
+                                group_ref
+                                    .as_deref()
+                                    .filter(|g| !crate::adapters::is_valid_uuid(g.trim()))
+                                    .map(ToString::to_string)
+                            })
+                        else {
+                            continue;
+                        };
                         // Reuse existing canonical `section_id` when a section with the same name
                         // already exists (e.g. "Destruction Era" across Codex and Antigravity)!
                         let existing_by_name: Option<String> = self
@@ -3334,74 +3461,111 @@ impl EventStore {
             })
             .unwrap_or_default();
         if !sec_links.is_empty() {
-            let ag_root = home_root.join(".gemini").join("antigravity");
+            use crate::runtime_guards::{GuiProcessProbe, OsGuiProcessProbe};
+            let gui_probe = OsGuiProcessProbe;
+            let ag_root = gemini_home.join("antigravity");
             let ag_sum_db = ag_root.join("conversation_summaries.db");
-            let cx_state5 = home_root.join(".codex").join("state_5.sqlite");
+            let cx_home = home_root.join(".codex");
+            let cx_state5 = cx_home.join("state_5.sqlite");
+            let ag_gui_busy = ag_sum_db.is_file()
+                && gui_probe.is_gui_running_for_target("antigravity", &ag_sum_db);
+            let cx_gui_busy =
+                cx_state5.is_file() && gui_probe.is_gui_running_for_target("codex", &cx_state5);
+
             for (canon_sid, sec_id, sec_name) in sec_links {
+                if sec_name.trim().is_empty() || crate::adapters::is_valid_uuid(sec_name.trim()) {
+                    continue;
+                }
                 let ag_native_id = self
                     .get_binding(&canon_sid, "antigravity")
                     .ok()
                     .flatten()
                     .map(|b| b.native_session_id)
                     .unwrap_or_else(|| canon_sid.clone());
-                if ag_sum_db.is_file() {
+                if ag_sum_db.is_file() && !ag_gui_busy {
                     if let Ok(rw) = Connection::open_with_flags(
                         &ag_sum_db,
                         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     ) {
                         let _ = rw.busy_timeout(std::time::Duration::from_millis(300));
-                        let updated = rw
-                            .execute(
-                                "UPDATE conversation_summaries SET group_id = ?1
-                                 WHERE conversation_id = ?2 AND COALESCE(group_id, '') = ''",
-                                params![&sec_id, &ag_native_id],
+                        let row_exists = rw
+                            .query_row(
+                                "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
+                                [&ag_native_id],
+                                |_| Ok(true),
                             )
-                            .unwrap_or(0);
-                        let row_exists = updated > 0
-                            || rw
-                                .query_row(
-                                    "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
-                                    [&ag_native_id],
-                                    |_| Ok(true),
-                                )
-                                .optional()
-                                .ok()
-                                .flatten()
-                                .unwrap_or(false);
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
                         if row_exists {
-                            let ann_path = ag_root
-                                .join("annotations")
-                                .join(format!("{ag_native_id}.pbtxt"));
-                            let has_tag = ann_path.is_file()
-                                && crate::antigravity_native::parse_antigravity_annotation_pbtxt(
-                                    &ann_path,
-                                )
-                                .map(|a| a.tags.iter().any(|t| t == &format!("section:{sec_name}")))
-                                .unwrap_or(false);
-                            if !has_tag {
-                                let title = self
-                                    .session_title(&canon_sid)
-                                    .ok()
-                                    .flatten()
-                                    .or_else(|| {
-                                        rw.query_row(
-                                            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
-                                            [&ag_native_id],
-                                            |r| r.get::<_, String>(0),
+                            // P1-6: resolve/upsert `config.json` FIRST so the exact native group UUID
+                            // (`eff_gid`) is written across config.json, conversation_summaries.db, and pbtxt!
+                            match crate::antigravity_native::upsert_antigravity_conversation_group_member(
+                                &gemini_home,
+                                &sec_id,
+                                &sec_name,
+                                &ag_native_id,
+                            ) {
+                                Ok(resolved_opt) => {
+                                    let eff_gid = resolved_opt.unwrap_or_else(|| sec_id.clone());
+                                    if let Err(err) = rw.execute(
+                                        "UPDATE conversation_summaries SET group_id = ?1
+                                         WHERE conversation_id = ?2 AND COALESCE(group_id, '') != ?1",
+                                        params![&eff_gid, &ag_native_id],
+                                    ) {
+                                        eprintln!(
+                                            "[nms] warning: failed updating Antigravity conversation_summaries.group_id for {ag_native_id}: {err}"
+                                        );
+                                    }
+                                    let ann_path = ag_root
+                                        .join("annotations")
+                                        .join(format!("{ag_native_id}.pbtxt"));
+                                    let needs_ann_update = !ann_path.is_file()
+                                        || crate::antigravity_native::parse_antigravity_annotation_pbtxt(
+                                            &ann_path,
                                         )
-                                        .ok()
-                                    })
-                                    .unwrap_or_else(|| ag_native_id.clone());
-                                let _ =
-                                    crate::antigravity_native::write_antigravity_annotation_with_meta(
-                                        &ag_root,
-                                        &ag_native_id,
-                                        &title,
-                                        None,
-                                        Some(&sec_id),
-                                        Some(&sec_name),
-                                        now_ms,
+                                        .map(|a| {
+                                            a.conversation_group_id.as_deref() != Some(eff_gid.as_str())
+                                                || !a.tags.iter().any(|t| t == &format!("section:{sec_name}"))
+                                        })
+                                        .unwrap_or(true);
+                                    if needs_ann_update {
+                                        let title = self
+                                            .session_title(&canon_sid)
+                                            .ok()
+                                            .flatten()
+                                            .or_else(|| {
+                                                rw.query_row(
+                                                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                                                    [&ag_native_id],
+                                                    |r| r.get::<_, String>(0),
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or_else(|| ag_native_id.clone());
+                                        if let Err(err) =
+                                            crate::antigravity_native::write_antigravity_annotation_with_meta(
+                                                &ag_root,
+                                                &ag_native_id,
+                                                &title,
+                                                None,
+                                                Some(&eff_gid),
+                                                Some(&sec_name),
+                                                now_ms,
+                                            )
+                                        {
+                                            eprintln!(
+                                                "[nms] warning: failed updating Antigravity annotation for {ag_native_id}: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[nms] warning: failed updating Antigravity config.json group for {ag_native_id}: {err}"
                                     );
+                                }
                             }
                         }
                     }
@@ -3412,34 +3576,18 @@ impl EventStore {
                     .flatten()
                     .map(|b| b.native_session_id)
                     .unwrap_or_else(|| canon_sid.clone());
-                if cx_state5.is_file() {
-                    if let Ok(rw) = Connection::open_with_flags(
+                if cx_state5.is_file() && !cx_gui_busy {
+                    if let Err(err) = crate::adapters::upsert_codex_state_5_section_membership(
                         &cx_state5,
-                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        &cx_home,
+                        &cx_native_id,
+                        &sec_id,
+                        &sec_name,
+                        now_ms,
                     ) {
-                        let _ = rw.busy_timeout(std::time::Duration::from_millis(300));
-                        let has_sec: bool = rw
-                            .query_row(
-                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_sections'",
-                                [],
-                                |_| Ok(true),
-                            )
-                            .optional()
-                            .unwrap_or(None)
-                            .unwrap_or(false);
-                        if has_sec {
-                            let now_s = now_ms / 1_000;
-                            let _ = rw.execute(
-                                "INSERT OR IGNORE INTO thread_sections(id, name, created_at, updated_at)
-                                 VALUES (?1, ?2, ?3, ?3)",
-                                params![&sec_id, &sec_name, now_s],
-                            );
-                            let _ = rw.execute(
-                                "UPDATE threads SET thread_section_id = ?1
-                                 WHERE id = ?2 AND COALESCE(thread_section_id, '') = ''",
-                                params![&sec_id, &cx_native_id],
-                            );
-                        }
+                        eprintln!(
+                            "[nms] warning: failed syncing Codex section membership for {cx_native_id}: {err}"
+                        );
                     }
                 }
             }
@@ -3471,6 +3619,7 @@ impl EventStore {
         };
 
         let mut upgraded = 0usize;
+        let mut had_rebuild_failure = false;
         for sid in session_ids {
             let events = match self.list_session(&sid) {
                 Ok(e) => e,
@@ -3595,7 +3744,7 @@ impl EventStore {
                         .unwrap_or(false);
 
                 if !is_preserved_target_db {
-                    if let Ok((decoded, _)) =
+                    if let Ok((decoded, max_idx)) =
                         crate::antigravity_native::read_antigravity_conv_db_steps(
                             &src_path, -1, now_ms,
                         )
@@ -3640,11 +3789,58 @@ impl EventStore {
                         if needs_rebuild
                             && (canon_src_msg_cnt == 0 || src_msg_cnt + 2 >= canon_src_msg_cnt)
                         {
+                            // P1-3: Derive monotonic fencing_token and pre-build EVERY Antigravity
+                            // draft read-only BEFORE opening any write transaction!
+                            let max_replayed_tok: u64 = other_events
+                                .iter()
+                                .filter_map(|e| e.fencing_token.parse::<u64>().ok())
+                                .max()
+                                .unwrap_or(1);
+                            let repair_fencing_tok = max_replayed_tok.to_string();
+                            let ag_drafts = crate::adapters_tier1::build_antigravity_conv_db_drafts(
+                                &sid,
+                                &src_b.harness_id,
+                                &src_b.native_session_id,
+                                &src_path,
+                                decoded,
+                                !is_multi_provider,
+                                &repair_fencing_tok,
+                                now_ms,
+                            );
+                            if ag_drafts.is_empty() {
+                                continue;
+                            }
+                            let new_cursor: u64 = if max_idx >= 0 {
+                                (max_idx + 1) as u64
+                            } else {
+                                src_b.ingest_byte_offset
+                            };
                             let prev_meta = self.session_metadata(&sid).ok().flatten();
-                            let cleared = {
+                            let session_bindings_for_inc: Vec<(String, String)> = self
+                                .list_bindings()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|b| b.session_id == sid)
+                                .map(|b| (b.native_session_id, b.native_locator))
+                                .collect();
+                            // P1-3: Perform active-lock check, DELETE, multi-provider replay,
+                            // Antigravity draft append, binding cursor update, and session-scoped
+                            // `inc:` cursor invalidation inside ONE atomic `BEGIN IMMEDIATE` tx!
+                            // On ANY error or active external lease, SQLite rolls back cleanly —
+                            // ZERO empty-history window and ZERO error-swallowing restore path.
+                            let rebuild_res: Result<bool, StoreError> = (|| {
                                 let tx = self.conn.transaction_with_behavior(
                                     rusqlite::TransactionBehavior::Immediate,
                                 )?;
+                                if crate::coordinator::reap_and_promote_in_tx(
+                                    &tx, &sid, now_ms, probe,
+                                )?
+                                .is_some()
+                                {
+                                    // Live external writer holds a lease on this session: skip
+                                    // cleanly without mutating any canonical rows!
+                                    return Ok(false);
+                                }
                                 tx.execute(
                                     "DELETE FROM session_events WHERE session_id = ?1",
                                     [&sid],
@@ -3653,8 +3849,6 @@ impl EventStore {
                                     "DELETE FROM session_events_fts WHERE session_id = ?1",
                                     [&sid],
                                 );
-                                // If multi-provider (e.g. `01a0b8fc` with 6,839 Codex events + ACP DB),
-                                // replay all non-ACP events first while repairing any orphan tool_result!
                                 if is_multi_provider {
                                     let mut replayed_tc: std::collections::HashSet<String> =
                                         std::collections::HashSet::new();
@@ -3709,7 +3903,7 @@ impl EventStore {
                                                             sh.clone(),
                                                         );
                                                     }
-                                                    let _ = Self::append_in_tx(
+                                                    Self::append_in_tx(
                                                         &tx,
                                                         crate::EventDraft {
                                                             event_id: format!(
@@ -3722,7 +3916,7 @@ impl EventStore {
                                                             recorded_at: ev.recorded_at.clone(),
                                                             payload: cp,
                                                         },
-                                                    );
+                                                    )?;
                                                 }
                                                 replayed_tr.insert(cid.to_string());
                                             }
@@ -3738,7 +3932,7 @@ impl EventStore {
                                                 }
                                             }
                                         }
-                                        let _ = Self::append_in_tx(
+                                        Self::append_in_tx(
                                             &tx,
                                             crate::EventDraft {
                                                 event_id: ev.event_id.clone(),
@@ -3749,7 +3943,7 @@ impl EventStore {
                                                 recorded_at: ev.recorded_at.clone(),
                                                 payload: ev.payload.clone(),
                                             },
-                                        );
+                                        )?;
                                     }
                                     // Pair any remaining unmatched tool_call in other_events
                                     for missing_cid in replayed_tc.difference(&replayed_tr) {
@@ -3774,13 +3968,13 @@ impl EventStore {
                                             "source_harness".into(),
                                             serde_json::Value::String("codex".into()),
                                         );
-                                        let _ = Self::append_in_tx(
+                                        Self::append_in_tx(
                                             &tx,
                                             crate::EventDraft {
                                                 event_id: format!("repair-tr-{sid}-{missing_cid}"),
                                                 session_id: sid.clone(),
                                                 actor_id: "ingest:codex".into(),
-                                                fencing_token: "1".into(),
+                                                fencing_token: repair_fencing_tok.clone(),
                                                 event_type: "message.appended".into(),
                                                 recorded_at: crate::time_util::epoch_ms_to_rfc3339(
                                                     now_ms,
@@ -3790,53 +3984,63 @@ impl EventStore {
                                                 }),
                                                 payload: rp,
                                             },
-                                        );
+                                        )?;
                                     }
+                                }
+                                for draft in ag_drafts {
+                                    Self::append_in_tx(&tx, draft)?;
                                 }
                                 tx.execute(
                                     "UPDATE harness_session_bindings
-                                     SET ingest_byte_offset = 0
-                                     WHERE session_id = ?1 AND harness_id = ?2",
-                                    params![&sid, &src_b.harness_id],
+                                     SET ingest_byte_offset = ?1,
+                                         updated_at_ms = ?2
+                                     WHERE session_id = ?3 AND harness_id = ?4",
+                                    params![new_cursor as i64, now_ms, &sid, &src_b.harness_id],
                                 )?;
-                                // Invalidate incremental projection cursors for this session so
-                                // mirrors rebuild cleanly with full recovered history!
-                                let _ = tx.execute(
-                                    "DELETE FROM coordinator_meta WHERE meta_key LIKE 'inc:%'",
-                                    [],
-                                );
-                                tx.commit().is_ok()
-                            };
-                            if cleared
-                                && self
-                                    .ingest_antigravity_conv_db(
-                                        &sid,
-                                        &src_b.harness_id,
-                                        &src_b.native_session_id,
-                                        &src_path,
-                                        None,
-                                        now_ms,
-                                        probe,
-                                    )
-                                    .is_ok()
-                            {
-                                if let Some(pm) = prev_meta {
-                                    if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
-                                        let _ = self.assign_session_project(
-                                            &sid,
-                                            &pid,
-                                            pm.workspace_cwd.as_deref(),
-                                            now_ms,
-                                        );
-                                    }
+                                // Invalidate ONLY this session's incremental projection cursors!
+                                for (nid, loc) in &session_bindings_for_inc {
+                                    let raw_loc = loc.split('#').next().unwrap_or(loc);
+                                    tx.execute(
+                                        "DELETE FROM coordinator_meta
+                                         WHERE meta_key IN (?1, ?2, ?3)",
+                                        params![
+                                            format!("inc:codex:{nid}"),
+                                            format!("inc:ag:{nid}"),
+                                            format!("inc:cc:{raw_loc}"),
+                                        ],
+                                    )?;
+                                }
+                                if let Some(ref pm) = prev_meta {
                                     if !pm.title.trim().is_empty() {
-                                        let _ = self.conn.execute(
+                                        tx.execute(
                                             "UPDATE sessions SET title = ?1 WHERE session_id = ?2",
                                             params![&pm.title, &sid],
-                                        );
+                                        )?;
                                     }
                                 }
-                                rebuilt_source_harness = Some(src_b.harness_id);
+                                tx.commit()?;
+                                Ok(true)
+                            })(
+                            );
+                            match rebuild_res {
+                                Ok(true) => {
+                                    if let Some(pm) = prev_meta {
+                                        if let Some(pid) = pm.project_id.filter(|s| !s.is_empty()) {
+                                            let _ = self.assign_session_project(
+                                                &sid,
+                                                &pid,
+                                                pm.workspace_cwd.as_deref(),
+                                                now_ms,
+                                            );
+                                        }
+                                    }
+                                    rebuilt_source_harness = Some(src_b.harness_id);
+                                }
+                                Ok(false) | Err(_) => {
+                                    // Either skipped due to active live lock or rolled back cleanly:
+                                    // keep `EPOCH_KEY` unset so a subsequent tick can complete it!
+                                    had_rebuild_failure = true;
+                                }
                             }
                         }
                     }
@@ -3899,7 +4103,9 @@ impl EventStore {
             self.shrink_memory();
             upgraded += 1;
         }
-        let _ = self.set_coordinator_meta_text(EPOCH_KEY, "1");
+        if !had_rebuild_failure {
+            let _ = self.set_coordinator_meta_text(EPOCH_KEY, "1");
+        }
         self.shrink_memory();
         Ok(upgraded)
     }
@@ -4085,6 +4291,13 @@ impl EventStore {
                 }
             }
 
+            let session_bindings_for_inc: Vec<(String, String)> = self
+                .list_bindings()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| b.session_id == sid)
+                .map(|b| (b.native_session_id, b.native_locator))
+                .collect();
             let committed = {
                 let tx = self
                     .conn
@@ -4097,10 +4310,17 @@ impl EventStore {
                 for d in clean_drafts {
                     let _ = Self::append_in_tx(&tx, d)?;
                 }
-                let _ = tx.execute(
-                    "DELETE FROM coordinator_meta WHERE meta_key LIKE 'inc:%'",
-                    [],
-                );
+                for (nid, loc) in &session_bindings_for_inc {
+                    let raw_loc = loc.split('#').next().unwrap_or(loc);
+                    tx.execute(
+                        "DELETE FROM coordinator_meta WHERE meta_key IN (?1, ?2, ?3)",
+                        params![
+                            format!("inc:codex:{nid}"),
+                            format!("inc:ag:{nid}"),
+                            format!("inc:cc:{raw_loc}"),
+                        ],
+                    )?;
+                }
                 tx.commit().is_ok()
             };
             if committed {

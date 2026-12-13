@@ -23,7 +23,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessBinding {
@@ -485,17 +485,21 @@ fn strip_windows_verbatim_drive_prefix(raw: &str) -> &str {
     raw
 }
 
-/// If `cwd` is a T3 Code managed git worktree (e.g. `~/.t3/worktrees/<Repo>/<branch>`),
-/// resolve its `.git` pointer (`gitdir: <main_repo>/.git/worktrees/<name>`) back to `<main_repo>`
+/// If `cwd` is a T3 Code or Codex managed git worktree (e.g. `~/.t3/worktrees/<Repo>/<branch>`
+/// or `~/.codex/worktrees/<hash>/<Repo>`), resolve its `.git` pointer
+/// (`gitdir: <main_repo>/.git/worktrees/<name>`) back to `<main_repo>`
 /// so projected sessions land inside the user's real existing project in Codex / Claude / Antigravity
-/// instead of spawning spurious `t3-<hash>` projects!
+/// instead of spawning spurious `t3-<hash>` or worktree projects!
 pub fn resolve_git_worktree_main_root(cwd: &str) -> String {
     let canon = canonicalize_workspace_cwd(cwd);
     if canon.is_empty() {
         return canon;
     }
-    let is_t3_worktree = canon.contains("/.t3/worktrees/") || canon.contains("\\.t3\\worktrees\\");
-    if !is_t3_worktree {
+    let is_managed_worktree = canon.contains("/.t3/worktrees/")
+        || canon.contains("\\.t3\\worktrees\\")
+        || canon.contains("/.codex/worktrees/")
+        || canon.contains("\\.codex\\worktrees\\");
+    if !is_managed_worktree {
         return canon;
     }
     let dot_git = Path::new(&canon).join(".git");
@@ -537,6 +541,54 @@ pub fn resolve_git_worktree_main_root(cwd: &str) -> String {
         }
     }
     canon
+}
+
+/// Normalize workspace path across managed worktrees (`~/.t3/worktrees/`, `~/.codex/worktrees/`),
+/// POSIX symlinks (`~/Documents/NexusHub/...`, `~/PycharmProjects/<symlink>`), and known macOS
+/// renamed-volume aliases (e.g. `/Volumes/ChatGPT/...` -> `/Volumes/NexusHub/...` when target exists)
+/// so Codex & Antigravity project registries never create duplicate or empty-root projects.
+pub fn normalize_workspace_alias_path(cwd: &str) -> String {
+    let mut resolved = resolve_git_worktree_main_root(cwd);
+    if resolved.is_empty() {
+        return resolved;
+    }
+    if !Path::new(&resolved).exists() {
+        if let Some(rest) = resolved.strip_prefix("/Volumes/ChatGPT/") {
+            let candidate = PathBuf::from("/Volumes/NexusHub").join(rest);
+            if candidate.exists() {
+                resolved = canonicalize_workspace_cwd(&candidate.to_string_lossy());
+            }
+        } else if let Some(idx) = resolved.find("/Documents/ChatGPT/") {
+            let rest = &resolved[idx + "/Documents/ChatGPT/".len()..];
+            let candidate = PathBuf::from("/Volumes/NexusHub").join(rest);
+            if candidate.exists() {
+                resolved = canonicalize_workspace_cwd(&candidate.to_string_lossy());
+            }
+        }
+    }
+    resolved
+}
+
+/// Generate a deterministic RFC 9562 UUIDv7 from `(seed, ts_ms)` matching ChatGPT.app / Codex
+/// `app-server` project IDs (48-bit ms timestamp + version 7 + variant 10 + deterministic hash tail).
+pub fn deterministic_uuid_v7(seed: &str, ts_ms: i64) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut b = [0u8; 16];
+    let ts = ts_ms.max(0) as u64;
+    b[0] = ((ts >> 40) & 0xff) as u8;
+    b[1] = ((ts >> 32) & 0xff) as u8;
+    b[2] = ((ts >> 24) & 0xff) as u8;
+    b[3] = ((ts >> 16) & 0xff) as u8;
+    b[4] = ((ts >> 8) & 0xff) as u8;
+    b[5] = (ts & 0xff) as u8;
+    b[6] = (digest[0] & 0x0f) | 0x70;
+    b[7] = digest[1];
+    b[8] = (digest[2] & 0x3f) | 0x80;
+    b[9..16].copy_from_slice(&digest[3..10]);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 /// Check whether `s` is a valid hyphenated 36-character UUID (`8-4-4-4-12` hex).
@@ -1387,16 +1439,22 @@ impl EventStore {
             })
             .and_then(|inc| {
                 let delta = self.list_session_since(session_id, inc.last_seq).ok()?;
-                let first_role = delta.iter().find_map(|e| {
+                let first_raw_role = delta.iter().find_map(|e| {
                     if e.event_type != "message.appended" {
                         return None;
                     }
-                    match e.payload.get("role").and_then(Value::as_str)? {
-                        "user" => Some("user"),
-                        "assistant" | "thinking" | "tool_call" | "tool_result" => Some("assistant"),
-                        _ => None,
-                    }
+                    e.payload.get("role").and_then(Value::as_str)
                 });
+                // P2-4: if delta begins with an orphan `tool_result` while `inc.last_role == "assistant"`,
+                // full render injects a synthetic `assistant` tool_use before it -> fall back to full render!
+                if first_raw_role == Some("tool_result") && inc.last_role == "assistant" {
+                    return None;
+                }
+                let first_role = match first_raw_role {
+                    Some("user" | "tool_result") => Some("user"),
+                    Some("assistant" | "thinking" | "tool_call") => Some("assistant"),
+                    _ => None,
+                };
                 match first_role {
                     Some(r) if r != inc.last_role.as_str() => Some((inc, delta)),
                     None => Some((inc, delta)),
@@ -1623,32 +1681,69 @@ impl EventStore {
                 }
 
                 if !tr_blocks.is_empty() {
-                    *seq_idx += 1;
-                    let tr_uuid = deterministic_uuid_v4(&format!(
-                        "{id_pfx}-toolres:{native_session_id}:{}",
-                        *seq_idx
-                    ));
-                    lines.push(
-                        serde_json::to_string(&json!({
-                            "parentUuid": *parent_uuid,
-                            "isSidechain": false,
-                            "userType": "external",
-                            "cwd": cwd,
-                            "sessionId": native_session_id,
-                            "version": "2.1.335",
-                            "gitBranch": "",
-                            "uuid": tr_uuid,
-                            "timestamp": tr_ts,
-                            "type": "user",
-                            "message": {
-                                "role": "user",
-                                "content": tr_blocks
+                    let merged_tr = if *last_emitted_role == Some("user") {
+                        if let Some(last_str) = lines.last_mut() {
+                            if let Ok(mut last_val) = serde_json::from_str::<Value>(last_str) {
+                                if let Some(mobj) =
+                                    last_val.get_mut("message").and_then(Value::as_object_mut)
+                                {
+                                    match mobj.get_mut("content") {
+                                        Some(Value::Array(arr)) => {
+                                            arr.extend(tr_blocks.iter().cloned());
+                                            *last_str = serde_json::to_string(&last_val).unwrap();
+                                            true
+                                        }
+                                        Some(Value::String(prev_s)) => {
+                                            let mut arr = vec![
+                                                json!({"type": "text", "text": prev_s.clone()}),
+                                            ];
+                                            arr.extend(tr_blocks.iter().cloned());
+                                            mobj.insert("content".into(), Value::Array(arr));
+                                            *last_str = serde_json::to_string(&last_val).unwrap();
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
                             }
-                        }))
-                        .unwrap(),
-                    );
-                    *parent_uuid = Some(tr_uuid);
-                    *last_emitted_role = Some("user");
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !merged_tr {
+                        *seq_idx += 1;
+                        let tr_uuid = deterministic_uuid_v4(&format!(
+                            "{id_pfx}-toolres:{native_session_id}:{}",
+                            *seq_idx
+                        ));
+                        lines.push(
+                            serde_json::to_string(&json!({
+                                "parentUuid": *parent_uuid,
+                                "isSidechain": false,
+                                "userType": "external",
+                                "cwd": cwd,
+                                "sessionId": native_session_id,
+                                "version": "2.1.335",
+                                "gitBranch": "",
+                                "uuid": tr_uuid,
+                                "timestamp": tr_ts,
+                                "type": "user",
+                                "message": {
+                                    "role": "user",
+                                    "content": tr_blocks
+                                }
+                            }))
+                            .unwrap(),
+                        );
+                        *parent_uuid = Some(tr_uuid);
+                        *last_emitted_role = Some("user");
+                    }
                 }
             };
 
@@ -1676,22 +1771,22 @@ impl EventStore {
                     let merged_user = if last_emitted_role == Some("user") {
                         if let Some(last_str) = lines.last_mut() {
                             if let Ok(mut last_val) = serde_json::from_str::<Value>(last_str) {
-                                if let Some(prev_txt) = last_val
-                                    .pointer("/message/content")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string)
+                                if let Some(mobj) =
+                                    last_val.get_mut("message").and_then(Value::as_object_mut)
                                 {
-                                    if let Some(mobj) =
-                                        last_val.get_mut("message").and_then(Value::as_object_mut)
-                                    {
-                                        mobj.insert(
-                                            "content".into(),
-                                            Value::String(format!("{prev_txt}\n\n{txt}")),
-                                        );
-                                        *last_str = serde_json::to_string(&last_val).unwrap();
-                                        true
-                                    } else {
-                                        false
+                                    match mobj.get_mut("content") {
+                                        Some(Value::String(prev_txt)) => {
+                                            let combined = format!("{prev_txt}\n\n{txt}");
+                                            mobj.insert("content".into(), Value::String(combined));
+                                            *last_str = serde_json::to_string(&last_val).unwrap();
+                                            true
+                                        }
+                                        Some(Value::Array(arr)) => {
+                                            arr.push(json!({"type": "text", "text": txt}));
+                                            *last_str = serde_json::to_string(&last_val).unwrap();
+                                            true
+                                        }
+                                        _ => false,
                                     }
                                 } else {
                                     false
@@ -2638,7 +2733,9 @@ impl EventStore {
             }));
 
             let mut items: Vec<CodexHistoryItemRecord> = Vec::new();
+            let mut emitted_first_user_id: Option<String> = None;
             if !rturn.user_text.trim().is_empty() {
+                emitted_first_user_id = Some(user_item_id.clone());
                 let _ = push_line(&json!({
                     "timestamp": rturn.user_ts,
                     "type": "response_item",
@@ -2969,7 +3066,7 @@ impl EventStore {
                 started_at: start_sec,
                 completed_at: end_sec,
                 duration_ms: dur_ms,
-                first_user_item_id: user_item_id,
+                first_user_item_id: emitted_first_user_id,
                 final_agent_item_id: final_agent_id,
                 items,
             });
@@ -3262,19 +3359,6 @@ pub(crate) fn coalesce_turns_from_events(events: &[SessionEvent]) -> (Vec<Coales
             timestamp: ev.recorded_at.clone(),
         });
     }
-    if let Some(first) = turns.first() {
-        if first.role == "assistant" {
-            let ts = first.timestamp.clone();
-            turns.insert(
-                0,
-                CoalescedTurn {
-                    role: "user".into(),
-                    text: "[Nexus Memory synced context opener]".into(),
-                    timestamp: ts,
-                },
-            );
-        }
-    }
     (turns, merged)
 }
 
@@ -3369,15 +3453,19 @@ fn parse_claude_code_lines_inner(
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        // Extract structured `tool_use` and `tool_result` blocks (MCP calls & Skill invocations!)
-        // separately from plain conversational text so Codex / Antigravity / Claude preserve paired tool history!
+        // Extract structured `thinking`, `tool_use`, and `tool_result` blocks in authentic
+        // chronological order (preserving `[thinking, text]` and `[tool_result, text]` rather than
+        // reversing them!) while keeping the canonical `cc-{sid}-{uuid}` event_id for plain text.
         let mut plain_text_parts: Vec<String> = Vec::new();
-        let mut tool_events: Vec<EventDraft> = Vec::new();
+        let mut pre_text_events: Vec<EventDraft> = Vec::new();
+        let mut post_text_events: Vec<EventDraft> = Vec::new();
+        let mut saw_plain_text = false;
         if let Value::Array(blocks) = content {
             for (b_idx, block) in blocks.iter().enumerate() {
                 let Some(bmap) = block.as_object() else {
                     let t = extract_content_text(block);
                     if !t.trim().is_empty() {
+                        saw_plain_text = true;
                         plain_text_parts.push(t);
                     }
                     continue;
@@ -3401,7 +3489,7 @@ fn parse_claude_code_lines_inner(
                                 if let Some(ref c) = cwd_opt {
                                     tp.insert("cwd".into(), Value::String(c.clone()));
                                 }
-                                tool_events.push(EventDraft {
+                                let draft = EventDraft {
                                     event_id: format!("cc-{session_id}-{uuid_str}-th-{b_idx}"),
                                     session_id: session_id.into(),
                                     actor_id: "ingest:claude-code".into(),
@@ -3409,7 +3497,12 @@ fn parse_claude_code_lines_inner(
                                     event_type: "message.appended".into(),
                                     recorded_at: ts.clone(),
                                     payload: tp,
-                                });
+                                };
+                                if saw_plain_text {
+                                    post_text_events.push(draft);
+                                } else {
+                                    pre_text_events.push(draft);
+                                }
                             }
                         }
                     }
@@ -3434,7 +3527,7 @@ fn parse_claude_code_lines_inner(
                         if let Some(ref c) = cwd_opt {
                             tp.insert("cwd".into(), Value::String(c.clone()));
                         }
-                        tool_events.push(EventDraft {
+                        let draft = EventDraft {
                             event_id: format!("cc-{session_id}-{uuid_str}-tu-{b_idx}"),
                             session_id: session_id.into(),
                             actor_id: "ingest:claude-code".into(),
@@ -3442,7 +3535,12 @@ fn parse_claude_code_lines_inner(
                             event_type: "message.appended".into(),
                             recorded_at: ts.clone(),
                             payload: tp,
-                        });
+                        };
+                        if saw_plain_text {
+                            post_text_events.push(draft);
+                        } else {
+                            pre_text_events.push(draft);
+                        }
                     }
                     "tool_result" => {
                         let cid = bmap
@@ -3463,7 +3561,7 @@ fn parse_claude_code_lines_inner(
                         if let Some(ref c) = cwd_opt {
                             tp.insert("cwd".into(), Value::String(c.clone()));
                         }
-                        tool_events.push(EventDraft {
+                        let draft = EventDraft {
                             event_id: format!("cc-{session_id}-{uuid_str}-tr-{b_idx}"),
                             session_id: session_id.into(),
                             actor_id: "ingest:claude-code".into(),
@@ -3471,11 +3569,17 @@ fn parse_claude_code_lines_inner(
                             event_type: "message.appended".into(),
                             recorded_at: ts.clone(),
                             payload: tp,
-                        });
+                        };
+                        if saw_plain_text {
+                            post_text_events.push(draft);
+                        } else {
+                            pre_text_events.push(draft);
+                        }
                     }
                     _ => {
                         let t = extract_content_text(block);
                         if !t.trim().is_empty() {
+                            saw_plain_text = true;
                             plain_text_parts.push(t);
                         }
                     }
@@ -3488,6 +3592,7 @@ fn parse_claude_code_lines_inner(
             }
         }
 
+        drafts.extend(pre_text_events);
         let raw_extracted = plain_text_parts.join("\n");
         let extracted = if role == "user" {
             strip_t3_tool_wrapper_prefix(&raw_extracted)
@@ -3515,7 +3620,7 @@ fn parse_claude_code_lines_inner(
                 payload: p,
             });
         }
-        drafts.extend(tool_events);
+        drafts.extend(post_text_events);
     }
     Ok(drafts)
 }
@@ -3972,7 +4077,10 @@ fn upsert_codex_state_5_thread_with_section(
     let sandbox_policy = "{\"type\":\"danger-full-access\"}";
     let profile = read_codex_runtime_profile(state5_path.parent());
 
-    // Match or auto-register `projects` + `project_roots` by canonical workspace path!
+    // Match or auto-register dual-layer `projects` + `project_roots` + `project_idempotency_keys`
+    // by canonical alias-normalized workspace path (preferring existing ChatGPT.app / idempotency-key
+    // registered projects over orphan duplicates, never creating empty-root projects).
+    let mut synced_project_meta: Option<(String, String, String, String)> = None;
     let matched_project_id: Option<String> = {
         let has_pr: bool = tx
             .query_row(
@@ -3990,50 +4098,125 @@ fn upsert_codex_state_5_thread_with_section(
             )
             .optional()?
             .unwrap_or(false);
+        let has_idemp: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_idempotency_keys'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
         if has_pr {
-            let canon_target = canonicalize_workspace_cwd(cwd);
-            let mut found = None;
-            if let Ok(mut stmt) = tx.prepare("SELECT project_id, path FROM project_roots") {
-                if let Ok(rows) =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                {
-                    for (pid, ppath) in rows.flatten() {
-                        if ppath == cwd || canonicalize_workspace_cwd(&ppath) == canon_target {
-                            found = Some(pid);
-                            break;
-                        }
+            let canon_target = normalize_workspace_alias_path(cwd);
+            let mut idemp_by_proj: HashMap<String, String> = HashMap::new();
+            if has_idemp {
+                let mut stmt =
+                    tx.prepare("SELECT project_id, key FROM project_idempotency_keys")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for (pid, key) in rows.flatten() {
+                    idemp_by_proj.entry(pid).or_insert(key);
+                }
+            }
+            // P2-3: sort by (!has_idempotency_key, root_position, project_position) so primary roots
+            // (`r.position == 0`) always beat secondary roots attached to another project!
+            let mut matched_candidates: Vec<(bool, i64, i64, String, String, String)> = Vec::new();
+            {
+                let sql = if has_proj {
+                    "SELECT r.project_id, r.path, COALESCE(p.name, ''), COALESCE(r.position, 0), COALESCE(p.position, 999999)
+                     FROM project_roots r
+                     LEFT JOIN projects p ON p.id = r.project_id
+                     ORDER BY COALESCE(r.position, 0) ASC, COALESCE(p.position, 999999) ASC"
+                } else {
+                    "SELECT project_id, path, '', COALESCE(position, 0), 0 FROM project_roots ORDER BY position ASC"
+                };
+                let mut stmt = tx.prepare(sql)?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?;
+                for (pid, ppath, pname, rpos, ppos) in rows.flatten() {
+                    if ppath.trim().is_empty() {
+                        continue;
+                    }
+                    if ppath == cwd || normalize_workspace_alias_path(&ppath) == canon_target {
+                        let has_key = idemp_by_proj.contains_key(&pid);
+                        matched_candidates.push((!has_key, rpos, ppos, pid, pname, ppath));
                     }
                 }
             }
+            matched_candidates
+                .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut found = if let Some((_, _, _, pid, pname, ppath)) =
+                matched_candidates.into_iter().next()
+            {
+                let legacy_id = idemp_by_proj
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| codex_legacy_project_id(&canon_target));
+                if has_idemp && !idemp_by_proj.contains_key(&pid) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO project_idempotency_keys(key, project_id, created_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        params![&legacy_id, &pid, created_at_ms],
+                    )?;
+                }
+                let eff_name = if pname.trim().is_empty() {
+                    Path::new(&canon_target)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Workspace")
+                        .to_string()
+                } else {
+                    pname
+                };
+                synced_project_meta = Some((pid.clone(), legacy_id, eff_name, ppath));
+                Some(pid)
+            } else {
+                None
+            };
             if found.is_none()
                 && has_proj
                 && !canon_target.is_empty()
                 && canon_target != "."
                 && canon_target != "/"
             {
-                let pid = deterministic_uuid_v4(&format!("codex-proj:{canon_target}"));
+                let pid =
+                    deterministic_uuid_v7(&format!("codex-proj:{canon_target}"), created_at_ms);
+                let legacy_id = codex_legacy_project_id(&canon_target);
                 let pname = Path::new(&canon_target)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Workspace")
                     .to_string();
-                let next_pos: i64 = tx
-                    .query_row(
-                        "SELECT COALESCE(MAX(position), -1) + 1 FROM projects",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                let _ = tx.execute(
+                let next_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM projects",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
                     "INSERT OR IGNORE INTO projects(id, name, metadata, position, created_at_ms, updated_at_ms)
                      VALUES (?1, ?2, '{}', ?3, ?4, ?5)",
                     params![&pid, &pname, next_pos, created_at_ms, updated_at_ms],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "INSERT OR IGNORE INTO project_roots(project_id, position, path) VALUES (?1, 0, ?2)",
                     params![&pid, &canon_target],
-                );
+                )?;
+                if has_idemp {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO project_idempotency_keys(key, project_id, created_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        params![&legacy_id, &pid, created_at_ms],
+                    )?;
+                }
+                synced_project_meta = Some((pid.clone(), legacy_id, pname, canon_target));
                 found = Some(pid);
             }
             found
@@ -4042,8 +4225,13 @@ fn upsert_codex_state_5_thread_with_section(
         }
     };
 
-    // Upsert canonical section group into `thread_sections` when present in Codex `state_5.sqlite`
-    let matched_section_id: Option<String> = if let Some((sec_id, sec_name)) = section {
+    // Upsert canonical section group into `thread_sections(id, name)` (real 3-column DDL:
+    // id, name, appearance) and propagate SQL errors cleanly (zero silent `let _ =` swallowing).
+    let (matched_section_id, computed_section_pos): (Option<String>, Option<i64>) = if let Some((
+        sec_id,
+        sec_name,
+    )) = section
+    {
         let has_ts: bool = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_sections'",
@@ -4052,18 +4240,44 @@ fn upsert_codex_state_5_thread_with_section(
             )
             .optional()?
             .unwrap_or(false);
-        if has_ts && !sec_id.trim().is_empty() && !sec_name.trim().is_empty() {
-            let _ = tx.execute(
+        if has_ts
+            && !sec_id.trim().is_empty()
+            && !sec_name.trim().is_empty()
+            && !is_valid_uuid(sec_name.trim())
+        {
+            // P2-2: reuse existing native `thread_sections.id` by case-insensitive name match
+            // so canonical UUIDs never duplicate an existing native section or clobber `hostSectionIds.local`!
+            let eff_sec_id: String = tx
+                .query_row(
+                    "SELECT id FROM thread_sections WHERE lower(name) = lower(?1) LIMIT 1",
+                    [sec_name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| sec_id.to_string());
+            tx.execute(
                 "INSERT INTO thread_sections(id, name) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-                params![sec_id, sec_name],
-            );
-            Some(sec_id.to_string())
+                     ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+                params![&eff_sec_id, sec_name],
+            )?;
+            let next_sec_pos: Option<i64> = if cols.contains("section_position") {
+                let cur: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(section_position), 0) FROM threads WHERE thread_section_id = ?1",
+                            [&eff_sec_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                Some(cur.saturating_add(1_000_000))
+            } else {
+                None
+            };
+            (Some(eff_sec_id), next_sec_pos)
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
     // Build dynamic column list so we match Codex 0.154 through Codex 0.173+ schemas cleanly
@@ -4153,8 +4367,20 @@ fn upsert_codex_state_5_thread_with_section(
     if cols.contains("thread_section_id") && matched_section_id.is_some() {
         insert_cols.push("thread_section_id");
         updates.push(
-            "thread_section_id = COALESCE(threads.thread_section_id, excluded.thread_section_id)",
+            "thread_section_id = COALESCE(excluded.thread_section_id, threads.thread_section_id)",
         );
+        if cols.contains("section_position") && computed_section_pos.is_some() {
+            insert_cols.push("section_position");
+            updates.push(
+                "section_position = CASE WHEN threads.thread_section_id = excluded.thread_section_id THEN COALESCE(threads.section_position, excluded.section_position) ELSE excluded.section_position END",
+            );
+        }
+        if cols.contains("section_entered_at_ms") {
+            insert_cols.push("section_entered_at_ms");
+            updates.push(
+                "section_entered_at_ms = CASE WHEN threads.thread_section_id = excluded.thread_section_id THEN COALESCE(threads.section_entered_at_ms, excluded.section_entered_at_ms) ELSE excluded.section_entered_at_ms END",
+            );
+        }
     }
     if cols.contains("originator") {
         insert_cols.push("originator");
@@ -4208,6 +4434,8 @@ fn upsert_codex_state_5_thread_with_section(
             "name" => &title,
             "project_id" => &matched_project_id,
             "thread_section_id" => &matched_section_id,
+            "section_position" => &computed_section_pos,
+            "section_entered_at_ms" => &updated_at_ms,
             "originator" => &orig,
             "creator_user_id" => &profile.creator_user_id,
             "creator_account_id" => &profile.creator_account_id,
@@ -4225,7 +4453,618 @@ fn upsert_codex_state_5_thread_with_section(
     tx.execute(&final_sql, rusqlite::params_from_iter(vals))?;
     tx.commit()?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+    // Dual-layer alignment: synchronize `.codex-global-state.sqlite` so ChatGPT.app sidebar
+    // immediately recognizes newly created projects, thread-project assignments, and custom sections!
+    if let Some(codex_home) = state5_path.parent() {
+        let proj_arg = synced_project_meta
+            .as_ref()
+            .map(|(app_id, leg_id, pname, root_p)| {
+                (
+                    app_id.as_str(),
+                    leg_id.as_str(),
+                    pname.as_str(),
+                    root_p.as_str(),
+                    created_at_ms,
+                    updated_at_ms,
+                )
+            });
+        let sec_arg = matched_section_id.as_deref().and_then(|sid| {
+            section
+                .map(|(_, sname)| (sid, sname))
+                .filter(|(_, sname)| !sname.trim().is_empty() && !is_valid_uuid(sname.trim()))
+        });
+        if proj_arg.is_some() || sec_arg.is_some() {
+            sync_codex_global_state_project_and_section(codex_home, thread_id, proj_arg, sec_arg)?;
+        }
+    }
     Ok(true)
+}
+
+/// Synchronize ChatGPT.app / Codex `.codex-global-state.sqlite` (`settings(scope, key, value)`)
+/// dual-layer project & custom-section registries so projects and sections written to
+/// `state_5.sqlite` are 100% visible in the desktop sidebar (preventing `ER-006`/`ER-007`).
+pub(crate) fn sync_codex_global_state_project_and_section(
+    codex_home: &Path,
+    thread_id: &str,
+    project: Option<(&str, &str, &str, &str, i64, i64)>,
+    section: Option<(&str, &str)>,
+) -> Result<bool, StoreError> {
+    let gs_path = codex_home.join(".codex-global-state.sqlite");
+    if !gs_path.is_file() {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        &gs_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(1_500))?;
+
+    let has_settings: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_settings {
+        return Ok(false);
+    }
+
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            return Err(StoreError::Conflict(format!(
+                "codex .codex-global-state.sqlite busy: {}",
+                gs_path.display()
+            )));
+        }
+        Err(e) => return Err(StoreError::Sql(e)),
+    };
+
+    let read_json = |tx: &rusqlite::Transaction<'_>, scope: &str, key: &str| -> Option<Value> {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE scope = ?1 AND key = ?2",
+                params![scope, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    };
+    let write_json = |tx: &rusqlite::Transaction<'_>,
+                      scope: &str,
+                      key: &str,
+                      val: &Value|
+     -> Result<(), StoreError> {
+        let enc = serde_json::to_string(val)
+            .map_err(|e| StoreError::State(format!("encode global-state {key}: {e}")))?;
+        tx.execute(
+            "INSERT INTO settings(scope, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+            params![scope, key, enc],
+        )?;
+        Ok(())
+    };
+
+    let mut changed = false;
+
+    // 1. Dual-layer Project registration (`local-projects`, `app-server-project-id-by-legacy-project-id-by-host`,
+    //    `project-order`, `unified-sidebar-project-order-v1`, `thread-project-assignments`)
+    if let Some((app_proj_id, default_legacy_id, proj_name, root_path, created_ms, updated_ms)) =
+        project
+    {
+        if !app_proj_id.trim().is_empty() && !root_path.trim().is_empty() {
+            let codex_home_canon = canonicalize_workspace_cwd(&codex_home.to_string_lossy());
+            let default_host_key = format!("local:{codex_home_canon}");
+            let mut host_map = read_json(
+                &tx,
+                "global",
+                "app-server-project-id-by-legacy-project-id-by-host",
+            )
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+
+            let host_key = host_map
+                .as_object()
+                .and_then(|m| {
+                    if m.contains_key(&default_host_key) {
+                        Some(default_host_key.clone())
+                    } else {
+                        m.keys().find(|k| k.starts_with("local:")).cloned()
+                    }
+                })
+                .unwrap_or(default_host_key);
+
+            let mut effective_legacy_id = default_legacy_id.to_string();
+            let mut host_map_changed = false;
+            if let Some(root_obj) = host_map.as_object_mut() {
+                let per_host = root_obj
+                    .entry(host_key)
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(hobj) = per_host.as_object_mut() {
+                    if let Some((existing_leg, _)) =
+                        hobj.iter().find(|(_, v)| v.as_str() == Some(app_proj_id))
+                    {
+                        effective_legacy_id = existing_leg.clone();
+                    } else if hobj.get(&effective_legacy_id).and_then(Value::as_str)
+                        != Some(app_proj_id)
+                    {
+                        hobj.insert(
+                            effective_legacy_id.clone(),
+                            Value::String(app_proj_id.to_string()),
+                        );
+                        host_map_changed = true;
+                    }
+                }
+            }
+            if host_map_changed {
+                write_json(
+                    &tx,
+                    "global",
+                    "app-server-project-id-by-legacy-project-id-by-host",
+                    &host_map,
+                )?;
+                changed = true;
+            }
+
+            // `local-projects`
+            let mut local_projs = read_json(&tx, "global", "local-projects")
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let mut lp_changed = false;
+            if let Some(lp_obj) = local_projs.as_object_mut() {
+                let needs_insert = match lp_obj.get(&effective_legacy_id) {
+                    None => true,
+                    Some(v) => v
+                        .get("rootPaths")
+                        .and_then(Value::as_array)
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true),
+                };
+                if needs_insert {
+                    lp_obj.insert(
+                        effective_legacy_id.clone(),
+                        json!({
+                            "id": effective_legacy_id,
+                            "name": proj_name,
+                            "rootPaths": [root_path],
+                            "createdAt": created_ms,
+                            "updatedAt": updated_ms
+                        }),
+                    );
+                    lp_changed = true;
+                }
+            }
+            if lp_changed {
+                write_json(&tx, "global", "local-projects", &local_projs)?;
+                changed = true;
+            }
+
+            // `project-order`
+            let mut proj_order = read_json(&tx, "global", "project-order")
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+            if let Some(arr) = proj_order.as_array_mut() {
+                if !arr.iter().any(|v| v.as_str() == Some(&effective_legacy_id)) {
+                    arr.push(Value::String(effective_legacy_id.clone()));
+                    write_json(&tx, "global", "project-order", &proj_order)?;
+                    changed = true;
+                }
+            }
+
+            // `unified-sidebar-project-order-v1` across every existing `electron-owner-atoms:*` scope
+            let order_scopes: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT scope FROM settings
+                     WHERE scope LIKE 'electron-owner-atoms:%'
+                       AND key = 'unified-sidebar-project-order-v1'",
+                )?;
+                let out: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(Result::ok)
+                    .collect();
+                out
+            };
+            let sidebar_proj_key = format!("codex:project:{effective_legacy_id}");
+            for sc in order_scopes {
+                if let Some(mut v) = read_json(&tx, &sc, "unified-sidebar-project-order-v1") {
+                    if let Some(arr) = v.as_array_mut() {
+                        if !arr.iter().any(|x| x.as_str() == Some(&sidebar_proj_key)) {
+                            arr.push(Value::String(sidebar_proj_key.clone()));
+                            write_json(&tx, &sc, "unified-sidebar-project-order-v1", &v)?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // `thread-project-assignments` + P2-1 (`projectless-thread-ids` removal & `thread-project-membership-host-ids`)
+            if !thread_id.trim().is_empty() {
+                let mut tpa = read_json(&tx, "global", "thread-project-assignments")
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let mut tpa_changed = false;
+                if let Some(obj) = tpa.as_object_mut() {
+                    let cur = obj
+                        .get(thread_id)
+                        .and_then(|v| v.get("projectId"))
+                        .and_then(Value::as_str);
+                    if cur != Some(effective_legacy_id.as_str()) {
+                        obj.insert(
+                            thread_id.to_string(),
+                            json!({
+                                "projectKind": "local",
+                                "projectId": effective_legacy_id
+                            }),
+                        );
+                        tpa_changed = true;
+                    }
+                }
+                if tpa_changed {
+                    write_json(&tx, "global", "thread-project-assignments", &tpa)?;
+                    changed = true;
+                }
+
+                // Remove `thread_id` from `global::projectless-thread-ids` if present
+                if let Some(mut plist) = read_json(&tx, "global", "projectless-thread-ids") {
+                    if let Some(arr) = plist.as_array_mut() {
+                        let before = arr.len();
+                        arr.retain(|v| v.as_str() != Some(thread_id));
+                        if arr.len() != before {
+                            write_json(&tx, "global", "projectless-thread-ids", &plist)?;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Ensure `global::thread-project-membership-host-ids[thread_id] = "local"`
+                let mut tmh = read_json(&tx, "global", "thread-project-membership-host-ids")
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = tmh.as_object_mut() {
+                    if obj.get(thread_id).and_then(Value::as_str) != Some("local") {
+                        obj.insert(thread_id.to_string(), Value::String("local".into()));
+                        write_json(&tx, "global", "thread-project-membership-host-ids", &tmh)?;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Dual-layer Custom Sections (`sidebar-custom-sections-v3` in `electron-owner-atoms:*`)
+    if let Some((sec_id, sec_name)) = section {
+        if !sec_id.trim().is_empty()
+            && !sec_name.trim().is_empty()
+            && !is_valid_uuid(sec_name.trim())
+            && !thread_id.trim().is_empty()
+        {
+            let item_key = format!("codex:thread:local:{thread_id}");
+            let sec_scopes: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT scope FROM settings
+                     WHERE scope LIKE 'electron-owner-atoms:%'
+                       AND key = 'sidebar-custom-sections-v3'",
+                )?;
+                let out: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(Result::ok)
+                    .collect();
+                out
+            };
+            for sc in sec_scopes {
+                let Some(mut root_val) = read_json(&tx, &sc, "sidebar-custom-sections-v3") else {
+                    continue;
+                };
+                let Some(accounts) = root_val.as_object_mut() else {
+                    continue;
+                };
+                let acct_count = accounts.len();
+                let any_acct_has_sections = accounts.values().any(|v| {
+                    v.get("sections")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                });
+                let mut scope_changed = false;
+                for (acct_idx, (_acct_id, acct_val)) in accounts.iter_mut().enumerate() {
+                    let Some(acct_obj) = acct_val.as_object_mut() else {
+                        continue;
+                    };
+                    let has_existing_sec = acct_obj
+                        .get("sections")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            !arr.is_empty()
+                                && arr.iter().any(|s| {
+                                    s.pointer("/hostSectionIds/local").and_then(Value::as_str)
+                                        == Some(sec_id)
+                                        || s.get("name")
+                                            .and_then(Value::as_str)
+                                            .map(|n| n.eq_ignore_ascii_case(sec_name))
+                                            .unwrap_or(false)
+                                })
+                        })
+                        .unwrap_or(false);
+                    let has_any_sections = acct_obj
+                        .get("sections")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    // P2-3: if another account already owns sections, skip empty accounts; if ALL
+                    // accounts are empty, target only the first account instead of skipping all!
+                    if acct_count > 1
+                        && !has_existing_sec
+                        && !has_any_sections
+                        && (any_acct_has_sections || acct_idx > 0)
+                    {
+                        continue;
+                    }
+                    let sections_arr = acct_obj
+                        .entry("sections")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    let Some(sec_vec) = sections_arr.as_array_mut() else {
+                        continue;
+                    };
+                    let mut target_ui_id: Option<String> = None;
+                    for s in sec_vec.iter_mut() {
+                        let matches_id = s.pointer("/hostSectionIds/local").and_then(Value::as_str)
+                            == Some(sec_id);
+                        let matches_name = s
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(|n| n.eq_ignore_ascii_case(sec_name))
+                            .unwrap_or(false);
+                        if matches_id || matches_name {
+                            if let Some(sobj) = s.as_object_mut() {
+                                let ui_id = sobj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| {
+                                        deterministic_uuid_v4(&format!("codex-ui-sec:{sec_id}"))
+                                    });
+                                target_ui_id = Some(ui_id);
+                                let hmap =
+                                    sobj.entry("hostSectionIds").or_insert_with(|| json!({}));
+                                if let Some(hm) = hmap.as_object_mut() {
+                                    // Preserve an existing authentic native `hostSectionIds.local` when matched by name!
+                                    let existing_local = hm
+                                        .get("local")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty());
+                                    if existing_local.is_none() {
+                                        hm.insert(
+                                            "local".into(),
+                                            Value::String(sec_id.to_string()),
+                                        );
+                                        scope_changed = true;
+                                    }
+                                }
+                                let ikeys = sobj
+                                    .entry("itemKeys")
+                                    .or_insert_with(|| Value::Array(Vec::new()));
+                                if let Some(ik_arr) = ikeys.as_array_mut() {
+                                    if !ik_arr.iter().any(|x| x.as_str() == Some(&item_key)) {
+                                        ik_arr.push(Value::String(item_key.clone()));
+                                        scope_changed = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if target_ui_id.is_none() {
+                        let ui_id = deterministic_uuid_v4(&format!("codex-ui-sec:{sec_id}"));
+                        sec_vec.push(json!({
+                            "id": ui_id,
+                            "name": sec_name,
+                            "appearance": Value::Null,
+                            "hostSectionIds": { "local": sec_id },
+                            "itemKeys": [item_key]
+                        }));
+                        target_ui_id = Some(ui_id);
+                        scope_changed = true;
+                    }
+                    // P2-2: when moving a thread between sections, remove `item_key` from any OTHER section!
+                    if let Some(ref active_ui_id) = target_ui_id {
+                        for other_sec in sec_vec.iter_mut() {
+                            if other_sec.get("id").and_then(Value::as_str)
+                                == Some(active_ui_id.as_str())
+                            {
+                                continue;
+                            }
+                            if let Some(arr) =
+                                other_sec.get_mut("itemKeys").and_then(Value::as_array_mut)
+                            {
+                                let before = arr.len();
+                                arr.retain(|x| x.as_str() != Some(item_key.as_str()));
+                                if arr.len() != before {
+                                    scope_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    // P0-1: Real ChatGPT/Codex `sectionOrder` MUST use `"custom:{ui_id}"` prefix!
+                    if let Some(ui_id) = target_ui_id {
+                        let order_key = format!("custom:{ui_id}");
+                        let order = acct_obj
+                            .entry("sectionOrder")
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(ord_arr) = order.as_array_mut() {
+                            let before = ord_arr.len();
+                            // Clean up any legacy bare `ui_id` lacking the `"custom:"` prefix
+                            ord_arr.retain(|x| x.as_str() != Some(&ui_id));
+                            if ord_arr.len() != before {
+                                scope_changed = true;
+                            }
+                            if !ord_arr.iter().any(|x| x.as_str() == Some(&order_key)) {
+                                ord_arr.push(Value::String(order_key));
+                                scope_changed = true;
+                            }
+                        }
+                    }
+                    // P1-3: Keep `threadHostIds[thread_id] = "local"` synchronized for every section thread!
+                    let thids = acct_obj.entry("threadHostIds").or_insert_with(|| json!({}));
+                    if let Some(th_obj) = thids.as_object_mut() {
+                        if th_obj.get(thread_id).and_then(Value::as_str) != Some("local") {
+                            th_obj.insert(thread_id.to_string(), Value::String("local".into()));
+                            scope_changed = true;
+                        }
+                    }
+                }
+                if scope_changed {
+                    write_json(&tx, &sc, "sidebar-custom-sections-v3", &root_val)?;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(changed)
+}
+
+/// Propagate a canonical section membership into BOTH Codex `state_5.sqlite`
+/// (`thread_sections(id, name)` + `threads.(thread_section_id, section_position, section_entered_at_ms)`)
+/// AND `.codex-global-state.sqlite` (`sidebar-custom-sections-v3`), with zero silent SQL swallowing.
+pub(crate) fn upsert_codex_state_5_section_membership(
+    state5_path: &Path,
+    codex_home: &Path,
+    thread_id: &str,
+    sec_id: &str,
+    sec_name: &str,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    if !state5_path.is_file()
+        || sec_id.trim().is_empty()
+        || sec_name.trim().is_empty()
+        || is_valid_uuid(sec_name.trim())
+    {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        state5_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(800))?;
+    let has_sec: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_sections'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_sec {
+        return Ok(false);
+    }
+    let cols: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+        let out: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        out
+    };
+    if !cols.contains("thread_section_id") {
+        return Ok(false);
+    }
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            return Err(StoreError::Conflict(format!(
+                "codex state_5.sqlite busy during section sync: {}",
+                state5_path.display()
+            )));
+        }
+        Err(e) => return Err(StoreError::Sql(e)),
+    };
+    // P2-2: reuse existing native `thread_sections.id` by case-insensitive name match
+    let eff_sec_id: String = tx
+        .query_row(
+            "SELECT id FROM thread_sections WHERE lower(name) = lower(?1) LIMIT 1",
+            [sec_name],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| sec_id.to_string());
+    tx.execute(
+        "INSERT INTO thread_sections(id, name) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![&eff_sec_id, sec_name],
+    )?;
+    let thread_exists: bool = tx
+        .query_row("SELECT 1 FROM threads WHERE id = ?1", [thread_id], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if !thread_exists {
+        tx.commit()?;
+        return Ok(false);
+    }
+    let next_pos: i64 = if cols.contains("section_position") {
+        tx.query_row(
+            "SELECT COALESCE(MAX(section_position), 0) + 1000000 FROM threads WHERE thread_section_id = ?1",
+            [&eff_sec_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1_000_000)
+    } else {
+        1_000_000
+    };
+    if cols.contains("section_position") && cols.contains("section_entered_at_ms") {
+        tx.execute(
+            "UPDATE threads
+             SET thread_section_id = ?1,
+                 section_position = CASE WHEN thread_section_id = ?1 THEN COALESCE(section_position, ?2) ELSE ?2 END,
+                 section_entered_at_ms = CASE WHEN thread_section_id = ?1 THEN COALESCE(section_entered_at_ms, ?3) ELSE ?3 END
+             WHERE id = ?4 AND COALESCE(thread_section_id, '') != ?1",
+            params![&eff_sec_id, next_pos, now_ms, thread_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE threads SET thread_section_id = ?1
+             WHERE id = ?2 AND COALESCE(thread_section_id, '') != ?1",
+            params![&eff_sec_id, thread_id],
+        )?;
+    }
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    let _ = sync_codex_global_state_project_and_section(
+        codex_home,
+        thread_id,
+        None,
+        Some((&eff_sec_id, sec_name)),
+    )?;
+    Ok(true)
+}
+
+/// Single shared Codex legacy project ID generator (`P0-2`) used identically across
+/// `state_5.sqlite::project_idempotency_keys.key` and `.codex-global-state.sqlite`
+/// (`local-projects`, `app-server-project-id-by-legacy-project-id-by-host`, `project-order`,
+/// `unified-sidebar-project-order-v1`, `thread-project-assignments`).
+pub fn codex_legacy_project_id(canon_root: &str) -> String {
+    format!(
+        "local-{}",
+        &sha256_hex(format!("codex-local-proj:{canon_root}").as_bytes())[..32]
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -4249,7 +5088,7 @@ pub(crate) struct CodexHistoryTurnRecord {
     pub started_at: i64,
     pub completed_at: i64,
     pub duration_ms: i64,
-    pub first_user_item_id: String,
+    pub first_user_item_id: Option<String>,
     pub final_agent_item_id: Option<String>,
     pub items: Vec<CodexHistoryItemRecord>,
 }

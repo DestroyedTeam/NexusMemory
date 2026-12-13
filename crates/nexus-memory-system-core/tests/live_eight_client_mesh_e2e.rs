@@ -377,7 +377,7 @@ fn eight_clients_live_nexusd_auto_discovery_skills_mcp_rules_projects_and_sessio
             .ok()
             .map(|mut rd| rd.next().is_some())
             .unwrap_or(false);
-        let wb_ready = fake_home.join(".workbuddy/workbuddy.db").is_file();
+        let wb_ready = find_first_jsonl(fake_home.join(".workbuddy/projects")).is_some();
         let t3_db = fake_home.join(".t3/userdata/statev2.sqlite");
         let t3_ready = t3_db.is_file()
             && Connection::open_with_flags(&t3_db, OpenFlags::SQLITE_OPEN_READ_ONLY)

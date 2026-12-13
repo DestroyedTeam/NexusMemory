@@ -198,8 +198,10 @@ pub fn harness_rules_rel_paths(harness: &str) -> Option<(&'static str, &'static 
 
 /// Discover existing T3-embedded Antigravity ACP profile directories under
 /// `<home>/.t3/userdata/providers/antigravity/<profile_hash>` (sorted deterministically).
-/// Never creates synthetic profile hashes.
-pub(crate) fn t3_embedded_antigravity_profile_dirs(home_root: &Path) -> Vec<PathBuf> {
+/// Pure read-only discovery (`P0-3`): NEVER gated by write fences so read-only `antigravity-acp`
+/// session discovery/watching/scanning continues working on live `$HOME`. Write/delete callers
+/// MUST explicitly guard with `is_live_t3_userdata_resource_write_allowed(...)`.
+pub fn t3_embedded_antigravity_profile_dirs(home_root: &Path) -> Vec<PathBuf> {
     let base = home_root
         .join(".t3")
         .join("userdata")
@@ -1505,8 +1507,11 @@ impl EventStore {
             self.sync_skills_into_dir(&skills, &target_skills_root, now_ms)?;
 
         // Also mirror user-scope skills into any existing T3-embedded Antigravity ACP profile
-        // (`~/.t3/userdata/providers/antigravity/<hash>/config/skills`) using CoW / physical copy!
-        if target_harness == "antigravity" && scope == "user" {
+        // (`~/.t3/userdata/providers/antigravity/<hash>/config/skills`) when write-allowed (`V1` / `P0-3`)!
+        if target_harness == "antigravity"
+            && scope == "user"
+            && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(target_base_root)
+        {
             for profile_dir in t3_embedded_antigravity_profile_dirs(target_base_root) {
                 let cfg_dir = profile_dir.join("config");
                 if cfg_dir.is_dir() {
@@ -1748,6 +1753,10 @@ impl EventStore {
         config_path: &Path,
         now_ms: i64,
     ) -> Result<McpSyncReport, StoreError> {
+        // P0-1 (`V1`): enforce live `~/.t3/userdata/` fence on every MCP config write (including direct IPC calls!)
+        if !crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(config_path) {
+            crate::runtime_guards::reject_live_t3_userdata_write(config_path)?;
+        }
         let servers: Vec<McpRegistryEntry> = self
             .list_mcp_servers(Some(scope), Some(project_id))?
             .into_iter()
@@ -2293,7 +2302,10 @@ impl EventStore {
             params![locator, digest, now_ms, out_bytes.len() as i64],
         )?;
         let mut any_changed = !already_same;
-        if target_harness == "antigravity" && scope == "user" {
+        if target_harness == "antigravity"
+            && scope == "user"
+            && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(target_base_root)
+        {
             for profile_dir in t3_embedded_antigravity_profile_dirs(target_base_root) {
                 let p_rule = profile_dir.join("GEMINI.md");
                 let same = p_rule
@@ -2481,7 +2493,10 @@ impl EventStore {
                         }
                     }
                 }
-                if !is_proj && h == "antigravity" {
+                if !is_proj
+                    && h == "antigravity"
+                    && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(&base)
+                {
                     for profile_dir in t3_embedded_antigravity_profile_dirs(&base) {
                         let psroot = profile_dir.join("config").join("skills");
                         if psroot.is_dir() {
@@ -2537,7 +2552,10 @@ impl EventStore {
                     continue;
                 };
                 let mut cfg_paths = vec![base.join(if is_proj { p_rel } else { u_rel })];
-                if !is_proj && h == "antigravity" {
+                if !is_proj
+                    && h == "antigravity"
+                    && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(&base)
+                {
                     for profile_dir in t3_embedded_antigravity_profile_dirs(&base) {
                         cfg_paths.push(profile_dir.join("config").join("mcp_config.json"));
                     }
@@ -2621,7 +2639,10 @@ impl EventStore {
                         removed_files.push(rp.to_string_lossy().into_owned());
                     }
                 }
-                if !is_proj && h == "antigravity" {
+                if !is_proj
+                    && h == "antigravity"
+                    && crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(&base)
+                {
                     for profile_dir in t3_embedded_antigravity_profile_dirs(&base) {
                         let prp = profile_dir.join("GEMINI.md");
                         if prp.is_file() && fs::remove_file(&prp).is_ok() {

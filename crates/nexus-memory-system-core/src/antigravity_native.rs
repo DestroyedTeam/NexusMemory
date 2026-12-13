@@ -11,9 +11,7 @@
 //! - Project-to-conversation binding lives in `~/.gemini/config/projects/<project_uuid>.json`
 //!   (`projectResources.resources[*].folderUri` + `projectConversations.conversations[*]`).
 
-use crate::adapters::{
-    atomic_write_private, canonicalize_workspace_cwd, deterministic_uuid_v4, is_valid_uuid,
-};
+use crate::adapters::{atomic_write_private, deterministic_uuid_v4, is_valid_uuid};
 use crate::store::StoreError;
 use crate::time_util::{epoch_ms_to_rfc3339, now_rfc3339_utc, rfc3339_to_epoch_ms};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -1470,7 +1468,9 @@ pub fn resolve_or_register_antigravity_project(
     now_ms: i64,
 ) -> Result<(String, String), StoreError> {
     let projects_dir = gemini_home.join("config").join("projects");
-    let canon_ws = canonicalize_workspace_cwd(ws_cwd);
+    // Normalize workspace path across worktrees, symlinks, and renamed macOS volume aliases
+    // so Antigravity never registers two project JSONs for the same canonical folder!
+    let canon_ws = crate::adapters::normalize_workspace_alias_path(ws_cwd);
     let effective_ws = if canon_ws.is_empty() {
         ws_cwd.to_string()
     } else {
@@ -1529,33 +1529,57 @@ pub fn resolve_or_register_antigravity_project(
                 return Ok((pid, pname));
             }
         }
+        // Prefer projects that already have conversations or exist in `projectsOrder` when
+        // deduplicating same-URI candidates.
+        let mut matched_projects: Vec<(bool, bool, usize, PathBuf, Value)> = Vec::new();
         for pfile in candidates {
             let Ok(raw) = fs::read_to_string(&pfile) else {
                 continue;
             };
-            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let matches_ws = val
+            let matched_root_idx = val
                 .get("projectResources")
                 .and_then(|pr| pr.get("resources"))
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().any(|r| {
+                .and_then(|arr| {
+                    arr.iter().position(|r| {
                         r.get("folderUri")
                             .and_then(Value::as_str)
                             .and_then(decode_antigravity_file_uri)
                             .map(|decoded| {
-                                let d_canon = canonicalize_workspace_cwd(&decoded);
+                                let d_canon =
+                                    crate::adapters::normalize_workspace_alias_path(&decoded);
                                 d_canon == effective_ws || decoded == effective_ws
                             })
                             .unwrap_or(false)
                     })
-                })
-                .unwrap_or(false);
-            if !matches_ws {
+                });
+            let Some(root_idx) = matched_root_idx else {
                 continue;
-            }
+            };
+            let conv_len = val
+                .pointer("/projectConversations/conversations")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            // P2-2: primary-root (`root_idx == 0`) matches strictly outrank secondary-root matches!
+            matched_projects.push((
+                root_idx > 0,
+                conv_len == 0,
+                usize::MAX - conv_len,
+                pfile,
+                val,
+            ));
+        }
+        matched_projects.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
+        if let Some((_, _, _, pfile, mut val)) = matched_projects.into_iter().next() {
             let pid = val
                 .get("id")
                 .and_then(Value::as_str)
@@ -1638,14 +1662,12 @@ pub fn resolve_or_register_antigravity_project(
     bytes.push(b'\n');
     atomic_write_private(&proj_file, &bytes)?;
 
-    // Also append `pid` into Antigravity's `app_storage.json` (`projectsOrder`) if present!
+    // Also append `pid` into Antigravity's platform `app_storage.json` (`projectsOrder`) if present! (`P2-2`)
     if let Some(home_dir) = gemini_home.parent() {
-        let app_storage = home_dir
-            .join("Library")
-            .join("Application Support")
-            .join("Antigravity")
-            .join("app_storage.json");
-        if app_storage.is_file() {
+        for app_storage in antigravity_app_storage_candidates(home_dir) {
+            if !app_storage.is_file() {
+                continue;
+            }
             if let Ok(raw) = fs::read_to_string(&app_storage) {
                 if let Ok(mut storage_val) = serde_json::from_str::<Value>(&raw) {
                     if let Some(obj) = storage_val.as_object_mut() {
@@ -1660,7 +1682,7 @@ pub fn resolve_or_register_antigravity_project(
                                 obj.insert("projectsOrder".into(), Value::String(encoded_order));
                                 let mut sbytes = serde_json::to_vec_pretty(&storage_val).unwrap();
                                 sbytes.push(b'\n');
-                                let _ = atomic_write_private(&app_storage, &sbytes);
+                                atomic_write_private(&app_storage, &sbytes)?;
                             }
                         }
                     }
@@ -2105,16 +2127,16 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
     if has_fts {
         let (chunk_idx, chunk_first_step) = if let Some(base_max) = preserve_base_max_idx {
             // Preserve all original native FTS chunks (< 1000) and upsert continuation chunk 1000!
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM conversations_fts WHERE conversation_id = ?1 AND chunk_index >= 1000",
                 [conv_id],
-            );
+            )?;
             (1000i64, base_max + 1)
         } else {
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM conversations_fts WHERE conversation_id = ?1",
                 [conv_id],
-            );
+            )?;
             (0i64, 0i64)
         };
         let mut user_body = String::new();
@@ -2140,7 +2162,7 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
         let u_off_bytes = serde_json::to_vec(&user_offsets).unwrap_or_else(|_| b"[]".to_vec());
         let a_off_bytes = serde_json::to_vec(&agent_offsets).unwrap_or_else(|_| b"[]".to_vec());
         let last_step = (step_count - 1).max(chunk_first_step);
-        let _ = tx.execute(
+        tx.execute(
             "INSERT INTO conversations_fts (
                 conversation_id, chunk_index, chunk_first_step, chunk_last_step,
                 last_modified_time, step_count, last_step_created_at, archived,
@@ -2162,7 +2184,7 @@ pub fn upsert_antigravity_summary_and_fts_with_preserve(
                 user_body,
                 agent_body
             ],
-        );
+        )?;
     }
 
     tx.commit()?;
@@ -2177,6 +2199,8 @@ pub struct AntigravityAnnotationMeta {
     pub group_id: Option<String>,
     pub conversation_group_id: Option<String>,
     pub tags: Vec<String>,
+    pub pinned: bool,
+    pub starred: bool,
 }
 
 fn unescape_pbtxt_str(s: &str) -> String {
@@ -2310,6 +2334,12 @@ pub fn parse_antigravity_annotation_pbtxt(path: &Path) -> Option<AntigravityAnno
             "tags" if !unquoted.trim().is_empty() => {
                 meta.tags.push(unquoted);
             }
+            "pinned" => {
+                meta.pinned = unquoted.eq_ignore_ascii_case("true") || unquoted == "1";
+            }
+            "starred" => {
+                meta.starred = unquoted.eq_ignore_ascii_case("true") || unquoted == "1";
+            }
             _ => {}
         }
     }
@@ -2369,7 +2399,35 @@ pub fn write_antigravity_annotation_with_meta(
         let es = escape_pbtxt_str(sid);
         upsert_single(&mut entries, "conversation_group_id", format!("\"{es}\""));
     }
-    if let Some(sname) = section_name.map(str::trim).filter(|s| !s.is_empty()) {
+    // Strip any previously polluted UUID pseudo-tags (`tags:"section:<uuid>"`, ER-009)
+    // AND when a new valid `section_name` is supplied, strip stale old `tags:"section:<OldName>"`
+    // so moving a conversation between sections never leaves duplicate section tags (`P1-6`).
+    let new_sec_name_opt = section_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_valid_uuid(s));
+    entries.retain(|(k, v)| {
+        if k != "tags" {
+            return true;
+        }
+        let unquoted = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(unescape_pbtxt_str)
+            .unwrap_or_else(|| v.clone());
+        if let Some(sec_val) = unquoted.strip_prefix("section:") {
+            let trimmed = sec_val.trim();
+            if is_valid_uuid(trimmed) {
+                return false;
+            }
+            if let Some(target_sname) = new_sec_name_opt {
+                return trimmed.eq_ignore_ascii_case(target_sname);
+            }
+            true
+        } else {
+            true
+        }
+    });
+    if let Some(sname) = new_sec_name_opt {
         let sec_tag_val = format!("\"section:{}\"", escape_pbtxt_str(sname));
         let already = entries
             .iter()
@@ -2386,6 +2444,199 @@ pub fn write_antigravity_annotation_with_meta(
         .join("  ");
     atomic_write_private(&ann_path, body.as_bytes())?;
     Ok(())
+}
+
+/// Read native Antigravity 2.39+ `~/.gemini/config/config.json::conversationGroups.groups`
+/// returning `group_id -> (name, conversationIds)`.
+pub fn read_antigravity_conversation_groups(
+    gemini_home: &Path,
+) -> std::collections::BTreeMap<String, (String, Vec<String>)> {
+    let mut out = std::collections::BTreeMap::new();
+    let cfg_path = gemini_home.join("config").join("config.json");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return out;
+    };
+    let Some(groups) = val
+        .pointer("/conversationGroups/groups")
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (gid, gval) in groups {
+        let name = gval
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if gid.trim().is_empty() || name.is_empty() || is_valid_uuid(&name) {
+            continue;
+        }
+        let conv_ids: Vec<String> = gval
+            .get("conversationIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(gid.clone(), (name, conv_ids));
+    }
+    out
+}
+
+/// Platform candidate paths for Antigravity's real `app_storage.json` (`projectsOrder`).
+pub fn antigravity_app_storage_candidates(home_root: &Path) -> Vec<PathBuf> {
+    vec![
+        home_root
+            .join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("app_storage.json"),
+        home_root
+            .join(".config")
+            .join("Antigravity")
+            .join("app_storage.json"),
+        home_root
+            .join("AppData")
+            .join("Roaming")
+            .join("Antigravity")
+            .join("app_storage.json"),
+    ]
+}
+
+/// Atomically read-modify-write `~/.gemini/config/config.json::conversationGroups.groups`
+/// so Antigravity 2.39+ sidebar groups stay 100% consistent with `conversation_summaries.db::group_id`
+/// and `annotations/<uuid>.pbtxt` (preserving all sibling keys like `plugins`, `sidecars`, `userSettings`).
+/// Returns `Ok(Some(resolved_group_key))` — the actual matched or created group UUID in `config.json`
+/// — so callers write the exact same `group_id` into `conversation_summaries.db` and `annotations/*.pbtxt`
+/// (`P1-6`). Also removes `conv_id` from any other group when reassigned.
+pub fn upsert_antigravity_conversation_group_member(
+    gemini_home: &Path,
+    group_id: &str,
+    group_name: &str,
+    conv_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let gid_trim = group_id.trim();
+    let gname_trim = group_name.trim();
+    let cid_trim = conv_id.trim();
+    if gid_trim.is_empty()
+        || gname_trim.is_empty()
+        || is_valid_uuid(gname_trim)
+        || cid_trim.is_empty()
+    {
+        return Ok(None);
+    }
+    let cfg_path = gemini_home.join("config").join("config.json");
+    let mut root = if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path)?;
+        serde_json::from_str::<Value>(&raw).map_err(|e| {
+            StoreError::State(format!(
+                "invalid Antigravity config.json {}: {e}",
+                cfg_path.display()
+            ))
+        })?
+    } else {
+        json!({})
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return Ok(None);
+    };
+    let cg = root_obj
+        .entry("conversationGroups")
+        .or_insert_with(|| json!({"groups": {}}));
+    let Some(cg_obj) = cg.as_object_mut() else {
+        return Ok(None);
+    };
+    let groups = cg_obj.entry("groups").or_insert_with(|| json!({}));
+    let Some(groups_obj) = groups.as_object_mut() else {
+        return Ok(None);
+    };
+
+    // Match by exact group_id first, else case-insensitive name to avoid duplicate sidebar groups
+    let matched_key = if groups_obj.contains_key(gid_trim) {
+        Some(gid_trim.to_string())
+    } else {
+        groups_obj
+            .iter()
+            .find(|(_, v)| {
+                v.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| n.eq_ignore_ascii_case(gname_trim))
+                    .unwrap_or(false)
+            })
+            .map(|(k, _)| k.clone())
+    };
+    let target_key = matched_key.unwrap_or_else(|| gid_trim.to_string());
+    let next_order = groups_obj
+        .values()
+        .filter_map(|v| v.get("sortOrder").and_then(Value::as_i64))
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    let mut changed = false;
+    // P1-6: remove `cid_trim` from any OTHER group so moving a conversation leaves zero stale copies
+    for (other_key, other_val) in groups_obj.iter_mut() {
+        if other_key == &target_key {
+            continue;
+        }
+        if let Some(arr) = other_val
+            .get_mut("conversationIds")
+            .and_then(Value::as_array_mut)
+        {
+            let before = arr.len();
+            arr.retain(|v| v.as_str() != Some(cid_trim));
+            if arr.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    let entry = groups_obj.entry(target_key.clone()).or_insert_with(|| {
+        changed = true;
+        json!({
+            "conversationIds": [],
+            "name": gname_trim,
+            "sortMode": "CONVERSATION_GROUP_SORT_MODE_LAST_UPDATED",
+            "sortOrder": next_order
+        })
+    });
+    if let Some(eobj) = entry.as_object_mut() {
+        if eobj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            eobj.insert("name".into(), Value::String(gname_trim.to_string()));
+            changed = true;
+        }
+        let ids = eobj
+            .entry("conversationIds")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = ids.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(cid_trim)) {
+                arr.push(Value::String(cid_trim.to_string()));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let mut bytes = serde_json::to_vec_pretty(&root)
+            .map_err(|e| StoreError::State(format!("encode Antigravity config.json: {e}")))?;
+        bytes.push(b'\n');
+        atomic_write_private(&cfg_path, &bytes)?;
+    }
+    Ok(Some(target_key))
 }
 
 /// Write Antigravity `annotations/<uuid>.pbtxt` (preserving any existing annotation fields).
@@ -2552,10 +2803,11 @@ pub fn remove_antigravity_project_conversation(
                 }
             }
             if changed {
-                if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
-                    let _ = atomic_write_private(&p, pretty.as_bytes());
-                    touched += 1;
-                }
+                let pretty = serde_json::to_string_pretty(&doc).map_err(|e| {
+                    StoreError::State(format!("encode Antigravity project json: {e}"))
+                })?;
+                atomic_write_private(&p, pretty.as_bytes())?;
+                touched += 1;
             }
         }
     }

@@ -13,7 +13,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
@@ -88,13 +89,15 @@ impl GuiProcessProbe for NoGuiRunningProbe {
     }
 }
 
-fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
+pub fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
     match harness_id {
         "cursor" => &["Cursor"],
         "warp-oz" | "warp" => &["Warp", "stable"],
         "workbuddy" => &["WorkBuddy"],
         "trae" => &["Trae"],
-        "claude-desktop-3p"
+        "codex" | "codex-cli" | "codex-app" => &["ChatGPT", "Codex"],
+        "claude-desktop"
+        | "claude-desktop-3p"
         | "claude-desktop-3p-chat"
         | "claude-desktop-3p-cowork"
         | "claude-desktop-3p-code" => &["Claude"],
@@ -103,6 +106,279 @@ fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
         "windsurf" => &["Windsurf"],
         _ => &[],
     }
+}
+
+/// Resolve the host user's live home directory across Unix (`HOME`) and Windows (`USERPROFILE`).
+fn resolve_live_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\server\share` -> `\\server\share`)
+/// so comparisons between `fs::canonicalize` output and non-verbatim paths are always symmetric (`P0-2`).
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Hardened POSIX left-to-right component-by-component path resolver for security fences (`V1` / `V7`, `P0-2`):
+/// - Resolves relative paths via `std::env::current_dir()`.
+/// - Walks components strictly left-to-right, probing every pushed component with `fs::symlink_metadata`
+///   BEFORE processing any subsequent `..` (`Component::ParentDir`)!
+///   - Defeats intermediate symlink + `..` traversal (`/tmp/esc/link/../../statev2.sqlite`).
+///   - Defeats dangling symlinks (`/tmp/dangling -> $HOME/.t3/userdata/new.sqlite`) because
+///     `symlink_metadata` succeeds even when the symlink target does not exist yet!
+/// - Strips Windows `\\?\` verbatim prefixes symmetrically.
+pub(crate) fn canonicalize_for_security_fence(path: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let clean_in = strip_windows_verbatim_prefix(path);
+    let abs = if clean_in.is_absolute() {
+        clean_in
+    } else if let Ok(cwd) = std::env::current_dir() {
+        strip_windows_verbatim_prefix(&cwd).join(clean_in)
+    } else {
+        clean_in
+    };
+
+    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => {
+                resolved = PathBuf::from(p.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back(std::ffi::OsString::from("..")),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
+        }
+    }
+
+    let mut symlink_hops = 0usize;
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    while let Some(seg) = queue.pop_front() {
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            // Only pop after all preceding symlinks have ALREADY been expanded!
+            let _ = resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&seg);
+        if symlink_hops < MAX_SYMLINK_HOPS {
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(raw_target) = fs::read_link(&candidate) {
+                        symlink_hops += 1;
+                        let link_target = strip_windows_verbatim_prefix(&raw_target);
+                        let mut prepend: Vec<std::ffi::OsString> = Vec::new();
+                        if link_target.is_absolute() {
+                            resolved = PathBuf::new();
+                            for c in link_target.components() {
+                                match c {
+                                    Component::Prefix(p) => {
+                                        resolved = PathBuf::from(p.as_os_str());
+                                    }
+                                    Component::RootDir => {
+                                        resolved.push(c.as_os_str());
+                                    }
+                                    Component::CurDir => {}
+                                    Component::ParentDir => {
+                                        prepend.push(std::ffi::OsString::from(".."))
+                                    }
+                                    Component::Normal(s) => prepend.push(s.to_os_string()),
+                                }
+                            }
+                        } else {
+                            for c in link_target.components() {
+                                match c {
+                                    Component::CurDir => {}
+                                    Component::ParentDir => {
+                                        prepend.push(std::ffi::OsString::from(".."))
+                                    }
+                                    Component::Normal(s) => prepend.push(s.to_os_string()),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        for item in prepend.into_iter().rev() {
+                            queue.push_front(item);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        resolved = candidate;
+    }
+
+    strip_windows_verbatim_prefix(&resolved)
+}
+
+/// Component-wise path prefix check that folds case on case-insensitive filesystems
+/// (macOS APFS/HFS+ and Windows NTFS) and strips Windows verbatim prefixes so `/.T3/UserData/`
+/// and `\\?\C:\...` can NEVER bypass security fences.
+fn path_has_prefix_fence(target_norm: &Path, root_norm: &Path) -> bool {
+    let t_clean = strip_windows_verbatim_prefix(target_norm);
+    let r_clean = strip_windows_verbatim_prefix(root_norm);
+    let norm_comps = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    s.to_lowercase()
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    s.into_owned()
+                }
+            })
+            .collect()
+    };
+    let t_comps = norm_comps(&t_clean);
+    let r_comps = norm_comps(&r_clean);
+    if r_comps.is_empty() || t_comps.len() < r_comps.len() {
+        return false;
+    }
+    t_comps[..r_comps.len()] == r_comps[..]
+}
+
+/// Returns `true` ONLY when `norm_target` resides inside a genuine OS temp directory AND that
+/// temp directory is strictly NOT `$HOME` itself, NOT an ancestor of `$HOME` (e.g. `TMPDIR=$HOME`
+/// or `TMPDIR=/`), and NOT filesystem root (`P0-2`)!
+fn is_resolved_safe_temp_sandbox(norm_target: &Path, norm_home: Option<&Path>) -> bool {
+    #[cfg(unix)]
+    let temp_roots = [
+        canonicalize_for_security_fence(&std::env::temp_dir()),
+        // On macOS `std::env::temp_dir()` is `/var/folders/.../T` while `/tmp` resolves to
+        // `/private/tmp`; both are genuine OS temp roots (subject to the same `$HOME`/root guards).
+        canonicalize_for_security_fence(Path::new("/tmp")),
+    ];
+    #[cfg(not(unix))]
+    let temp_roots = [canonicalize_for_security_fence(&std::env::temp_dir())];
+    for norm_temp in temp_roots {
+        // Reject root `/` or bare drive root `C:\` as a temp whitelist
+        if norm_temp.components().count() <= 1 {
+            continue;
+        }
+        if let Some(nh) = norm_home {
+            // Reject when temp_dir == $HOME OR temp_dir is an ancestor of $HOME (e.g. TMPDIR=$HOME or Windows GetTempPathW fallback)
+            if path_has_prefix_fence(nh, &norm_temp) {
+                continue;
+            }
+        }
+        if path_has_prefix_fence(norm_target, &norm_temp) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hard red-line write fence (`V1`): unconditionally refuse ANY write targeting the host user's
+/// live `~/.t3/userdata/` directory (especially `statev2.sqlite` and embedded `antigravity-acp`
+/// conversation DBs). Isolated temporary test sandboxes (outside the real `$HOME/.t3/userdata`)
+/// remain allowed for E2E regression tests.
+/// Fail-closed when `HOME`/`USERPROFILE` is unset and target touches any `.t3/userdata` segment.
+pub fn reject_live_t3_userdata_write(target: &Path) -> Result<(), StoreError> {
+    let target_norm = canonicalize_for_security_fence(target);
+    let Some(home) = resolve_live_user_home() else {
+        // Fail-closed when HOME/USERPROFILE is unset: reject any `.t3/userdata` target outside genuine temp.
+        let lowered = target_norm
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        if lowered.contains("/.t3/userdata/") || lowered.ends_with("/.t3/userdata") {
+            return Err(StoreError::Conflict(format!(
+                "V1 hard fence: HOME unset; refusing write to T3 Code userdata path '{}'",
+                target.display()
+            )));
+        }
+        return Ok(());
+    };
+    let live_t3_userdata = canonicalize_for_security_fence(&home.join(".t3").join("userdata"));
+    if path_has_prefix_fence(&target_norm, &live_t3_userdata) {
+        return Err(StoreError::Conflict(format!(
+            "V1 hard fence: refusing write to live T3 Code userdata path '{}'",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Gate resource writes (skills/rules/MCP) into live `~/.t3/userdata/providers/antigravity/*/config`
+/// behind explicit opt-in (`NMS_ALLOW_T3_AG_RESOURCE_SYNC=1`) so host `~/.t3/userdata/` stays
+/// strictly read-only by default while isolated temp test sandboxes continue working.
+/// Always resolves symlinks left-to-right FIRST and enforces bounded `temp_dir()` validation (`P0-2`).
+pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
+    let opted_in = std::env::var("NMS_ALLOW_T3_AG_RESOURCE_SYNC")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    if opted_in {
+        return true;
+    }
+    let root_norm = canonicalize_for_security_fence(home_root);
+    let Some(live_home) = resolve_live_user_home() else {
+        // When HOME is unset, allow only genuine OS temp sandboxes without `.t3/userdata` prefix
+        let lowered = root_norm
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        if lowered.contains("/.t3/userdata") {
+            return false;
+        }
+        return is_resolved_safe_temp_sandbox(&root_norm, None);
+    };
+    let live_home_norm = canonicalize_for_security_fence(&live_home);
+    let live_t3_norm = canonicalize_for_security_fence(&live_home.join(".t3").join("userdata"));
+    let root_t3_norm = canonicalize_for_security_fence(&home_root.join(".t3").join("userdata"));
+    if path_has_prefix_fence(&root_norm, &live_t3_norm)
+        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm)
+    {
+        return false;
+    }
+    if is_resolved_safe_temp_sandbox(&root_norm, Some(&live_home_norm)) {
+        return true;
+    }
+    !path_has_prefix_fence(&root_norm, &live_home_norm)
+}
+
+/// Whether experimental Tier-C synthetic JSON writes (`windsurf`, `trae`, `warp-oz`, `kiro`,
+/// `amp`, `zed`, `goose`) are permitted for `target_or_home`.
+/// On the live host `$HOME` / `%USERPROFILE%`, these degrade to read-only by default unless
+/// `NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1` is explicitly set; bounded resolved OS temp sandboxes
+/// remain testable while `TMPDIR=$HOME`, symlinks + `..`, and dangling symlinks are all blocked (`P0-2`).
+pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
+    if std::env::var("NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    let norm_target = canonicalize_for_security_fence(target_or_home);
+    let Some(live_home) = resolve_live_user_home() else {
+        return is_resolved_safe_temp_sandbox(&norm_target, None);
+    };
+    let norm_home = canonicalize_for_security_fence(&live_home);
+    if is_resolved_safe_temp_sandbox(&norm_target, Some(&norm_home)) {
+        return true;
+    }
+    !path_has_prefix_fence(&norm_target, &norm_home)
 }
 
 impl GuiProcessProbe for OsGuiProcessProbe {
@@ -172,13 +448,9 @@ impl GuiProcessProbe for OsGuiProcessProbe {
         }
     }
     fn is_gui_running_for_target(&self, harness_id: &str, target_path: &Path) -> bool {
-        let s = target_path.to_string_lossy();
-        if s.starts_with("/tmp/")
-            || s.starts_with("/private/tmp/")
-            || s.starts_with("/var/folders/")
-            || s.starts_with("/private/var/folders/")
-            || target_path.starts_with(std::env::temp_dir())
-        {
+        let norm_target = canonicalize_for_security_fence(target_path);
+        let live_home_norm = resolve_live_user_home().map(|h| canonicalize_for_security_fence(&h));
+        if is_resolved_safe_temp_sandbox(&norm_target, live_home_norm.as_deref()) {
             return false;
         }
         self.is_gui_running(harness_id)
@@ -287,7 +559,7 @@ pub fn verify_external_sqlite_schema(
                 );
                 check_req(
                     "session_part",
-                    &["id", "message_id", "session_id", "data"],
+                    &["message_id", "session_id", "ordinal", "data"],
                     &mut missing_tables,
                     &mut missing_columns,
                 );
