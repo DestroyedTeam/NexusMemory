@@ -366,6 +366,7 @@ pub mod ipc;
 pub mod mcp_broker;
 pub mod mesh_sync;
 pub mod onboarding;
+pub mod registry_repair;
 pub mod resources;
 pub mod runtime_guards;
 pub mod scheduler;

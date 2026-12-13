@@ -244,7 +244,11 @@ fn tier1_matrix_antigravity_pi_dag_gemini_opencode_workbuddy_t3code_round_trip()
             now_ms + 400,
         )
         .unwrap();
-    assert!(wb_home.join("workbuddy.db").is_file());
+    assert!(wb_jsonl.is_file());
+    assert!(
+        !wb_home.join("workbuddy.db").exists(),
+        "must NOT fabricate a guessed 21-column workbuddy.db when no authentic DB exists"
+    );
 
     // Append a `<system-reminder>` + `<user_query>` wrapped WorkBuddy message and ingest delta!
     {

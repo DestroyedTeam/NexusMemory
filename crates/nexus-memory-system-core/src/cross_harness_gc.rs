@@ -349,11 +349,31 @@ fn collect_codex_orphan_rollouts(
             continue;
         }
         let stem = fname.trim_end_matches(".jsonl");
-        if stem.len() >= 36 {
-            let candidate_id = &stem[stem.len() - 36..];
-            if !known_ids.contains(candidate_id) {
+        let candidate_id = if stem.len() >= 73 && stem.as_bytes()[stem.len() - 37] == b'_' {
+            let left = &stem[stem.len() - 73..stem.len() - 37];
+            let right = &stem[stem.len() - 36..];
+            if crate::adapters::is_valid_uuid(left) && crate::adapters::is_valid_uuid(right) {
+                // Segmented Codex rollout `<thread_id>_<segment_id>.jsonl` -> thread owner is `left`!
+                Some(left)
+            } else if crate::adapters::is_valid_uuid(right) {
+                Some(right)
+            } else {
+                None
+            }
+        } else if stem.len() >= 36 {
+            let tail = &stem[stem.len() - 36..];
+            if crate::adapters::is_valid_uuid(tail) {
+                Some(tail)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cid) = candidate_id {
+            if !known_ids.contains(cid) {
                 let sz = path_disk_bytes(&p);
-                out.push((candidate_id.to_string(), p, sz));
+                out.push((cid.to_string(), p, sz));
             }
         }
     }
@@ -520,13 +540,27 @@ fn inventory_claude_desktop_sessions(
             .join("Claude")
             .join("claude-code-sessions"),
         home_root
+            .join("Library")
+            .join("Application Support")
+            .join("Claude-3p")
+            .join("claude-code-sessions"),
+        home_root
             .join(".config")
             .join("Claude")
+            .join("claude-code-sessions"),
+        home_root
+            .join(".config")
+            .join("Claude-3p")
             .join("claude-code-sessions"),
         home_root
             .join("AppData")
             .join("Roaming")
             .join("Claude")
+            .join("claude-code-sessions"),
+        home_root
+            .join("AppData")
+            .join("Roaming")
+            .join("Claude-3p")
             .join("claude-code-sessions"),
     ];
     for base in roots {
@@ -591,7 +625,16 @@ fn inventory_claude_desktop_sessions(
                         .and_then(Value::as_i64)
                         .filter(|&v| v > 0)
                         .unwrap_or_else(|| file_mtime_ms(&p));
-                    if !cli_sid.is_empty()
+                    let session_mode = doc
+                        .get("sessionMode")
+                        .or_else(|| doc.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("code");
+                    let has_local_audit = p.with_extension("").join("audit.jsonl").is_file();
+                    let is_code_mode =
+                        session_mode.eq_ignore_ascii_case("code") && !has_local_audit;
+                    if is_code_mode
+                        && !cli_sid.is_empty()
                         && !known_claude_code_ids.is_empty()
                         && !known_claude_code_ids.contains(&cli_sid)
                     {
@@ -647,7 +690,15 @@ fn inventory_gemini_cli_sessions(home_root: &Path) -> Vec<NativeSessionEntry> {
                 .unwrap_or(fname)
                 .to_string();
             if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let parsed_opt = if fname.ends_with(".jsonl") {
+                    raw.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .and_then(|first| serde_json::from_str::<Value>(first).ok())
+                } else {
+                    serde_json::from_str::<Value>(&raw).ok()
+                };
+                if let Some(v) = parsed_opt {
                     if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
                         if !s.trim().is_empty() {
                             sid = s.to_string();
@@ -1125,6 +1176,7 @@ fn run_cross_harness_resource_gc(
     }
 
     // 4. Clean stale/missing Plugins from Nexus `plugins_registry` (disabled/unapproved + missing path in metadata_json)
+    //    Strictly respects `magpie_protected` (advisory-only when external manager owns plugins).
     let dead_plugins: Vec<(String, String)> = {
         let mut stmt = store.conn.prepare(
             "SELECT plugin_id, COALESCE(metadata_json, '{}') FROM plugins_registry WHERE enabled = 0",
@@ -1137,6 +1189,8 @@ fn run_cross_harness_resource_gc(
                 let sp = v
                     .get("source_path")
                     .or_else(|| v.get("manifest_path"))
+                    .or_else(|| v.get("install_path"))
+                    .or_else(|| v.get("plugin_dir"))
                     .and_then(Value::as_str)?
                     .trim()
                     .to_string();
@@ -1150,10 +1204,21 @@ fn run_cross_harness_resource_gc(
         out
     };
     for (pid, sp) in dead_plugins {
+        if magpie_protected {
+            res.externally_managed_advisory.push(ResourceAdvisory {
+                kind: "plugin".into(),
+                harness_id: "nexus-canonical".into(),
+                name: pid,
+                path: sp,
+                reason: "missing_plugin_path".into(),
+                managed_by: ext_mgr.clone().unwrap_or_else(|| "magpie".into()),
+            });
+            continue;
+        }
         if !policy.dry_run {
-            let _ = store
+            store
                 .conn
-                .execute("DELETE FROM plugins_registry WHERE plugin_id = ?1", [&pid]);
+                .execute("DELETE FROM plugins_registry WHERE plugin_id = ?1", [&pid])?;
         }
         res.stale_plugins_removed += 1;
         res.removed_items.push(format!("stale_plugin:{pid}:{sp}"));
@@ -1246,6 +1311,82 @@ pub fn run_cross_harness_gc_with_probe(
             }
         }
     }
+    // Protect ALL sessions explicitly placed in a canonical section (plus their native bindings)
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT m.session_id, COALESCE(b.native_session_id, '')
+         FROM section_memberships m
+         LEFT JOIN harness_session_bindings b ON b.session_id = m.session_id",
+    ) {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (sid, nid) in rows.flatten() {
+                protected_ids.insert(sid);
+                if !nid.is_empty() {
+                    protected_ids.insert(nid);
+                }
+            }
+        }
+    }
+    // Protect Codex pinned threads and threads in any section (`state_5.sqlite`)
+    let cx_state5 = home_root.join(".codex").join("state_5.sqlite");
+    if cx_state5.is_file() {
+        if let Ok(ro) = Connection::open_with_flags(
+            &cx_state5,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = ro.busy_timeout(std::time::Duration::from_millis(250));
+            let sql_pinned_sec = "SELECT id FROM threads
+                 WHERE COALESCE(is_pinned, 0) != 0 OR COALESCE(thread_section_id, '') != ''";
+            let sql_sec_only = "SELECT id FROM threads WHERE COALESCE(thread_section_id, '') != ''";
+            if let Ok(mut stmt) = ro
+                .prepare(sql_pinned_sec)
+                .or_else(|_| ro.prepare(sql_sec_only))
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for tid in rows.flatten() {
+                        protected_ids.insert(tid);
+                    }
+                }
+            }
+        }
+    }
+    // Protect Antigravity pinned / starred / grouped conversations (`annotations/*.pbtxt`)
+    let ag_ann_dir = home_root
+        .join(".gemini")
+        .join("antigravity")
+        .join("annotations");
+    if ag_ann_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&ag_ann_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("pbtxt") {
+                    continue;
+                }
+                let Some(cid) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some(ann) = crate::antigravity_native::parse_antigravity_annotation_pbtxt(&p)
+                {
+                    if ann.pinned
+                        || ann.starred
+                        || ann
+                            .conversation_group_id
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                        || ann
+                            .group_id
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                    {
+                        protected_ids.insert(cid.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     // 3. Step A — Clean leaked T3 settled / archived / deleted / subagent / scheduled-ephemeral sessions
     if policy.clean_t3_ephemeral_leaks {
@@ -1257,6 +1398,9 @@ pub fn run_cross_harness_gc_with_probe(
         let mut sids: Vec<String> = by_session.keys().cloned().collect();
         sids.sort();
         for canon_sid in sids {
+            if protected_ids.contains(&canon_sid) {
+                continue;
+            }
             let Some(bindings) = by_session.get(&canon_sid) else {
                 continue;
             };
@@ -1277,13 +1421,20 @@ pub fn run_cross_harness_gc_with_probe(
                 ) {
                     continue;
                 }
+                // P0-3 safety: NEVER delete a native session while its GUI app is running,
+                // OR when it is protected (pinned/sectioned/active), OR solely because
+                // `preserve:*` is absent on a native-origin (`projected_sequence == 0`) binding!
+                let gui_active = gui_probe.is_gui_running(&b.harness_id);
+                let is_protected = protected_ids.contains(&b.native_session_id);
+                let is_nexus_projected_mirror =
+                    b.projected_sequence > 0 && b.sync_mode != "read_only_source";
                 let had_native = has_preexisting_native_history(
                     store,
                     &b.harness_id,
                     &b.native_session_id,
                     &b.native_locator,
                 );
-                if had_native {
+                if gui_active || is_protected || had_native || !is_nexus_projected_mirror {
                     any_preexisting = true;
                 } else if let Ok(out) = apply_native_session_lifecycle(
                     store,

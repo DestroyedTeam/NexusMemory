@@ -47,6 +47,15 @@ pub(crate) fn is_tier2_harness(harness_id: &str) -> bool {
     )
 }
 
+/// Harnesses whose current Tier-2 writer emits a synthetic JSON/JSONL interchange format
+/// not yet verified to be opened directly by the official upstream GUI app.
+pub fn is_experimental_tier_c_write_harness(harness_id: &str) -> bool {
+    matches!(
+        canonical_tier2_name(harness_id),
+        "windsurf" | "trae" | "warp-oz" | "kiro" | "amp" | "zed" | "goose"
+    )
+}
+
 fn canonical_tier2_name(harness_id: &str) -> &'static str {
     match harness_id {
         "cursor" => "cursor",
@@ -844,6 +853,13 @@ impl EventStore {
         now_ms: i64,
     ) -> Result<ProjectionReport, StoreError> {
         let canon_h = canonical_tier2_name(target_harness);
+        if is_experimental_tier_c_write_harness(canon_h)
+            && !crate::runtime_guards::is_experimental_tier_c_write_allowed(target_path)
+        {
+            return Err(StoreError::Conflict(format!(
+                "experimental Tier-C synthetic writer for `{canon_h}` is disabled by default on live $HOME (read-only degradation per V7); set NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1 to opt in"
+            )));
+        }
         let events = self.list_session(session_id)?;
         let head_seq = events.last().map(|e| e.sequence).unwrap_or(0);
         let meta = self.session_metadata(session_id)?;
@@ -869,7 +885,8 @@ impl EventStore {
             #[cfg(unix)]
             crate::store::tighten_unix_db_permissions(target_path)?;
             cur_conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);",
+                "CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
             )?;
             let mut headers = Vec::with_capacity(turns.len());
             let mut bubbles = Vec::with_capacity(turns.len());
@@ -912,6 +929,50 @@ impl EventStore {
                     params![bkey, bval],
                 )?;
             }
+            // Keep Cursor sidebar composer index (`ItemTable['composer.composerData']`) in sync!
+            let mut index_root: Value = tx
+                .query_row(
+                    "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({"allComposers": []}));
+            if let Some(root_obj) = index_root.as_object_mut() {
+                let arr_val = root_obj
+                    .entry("allComposers".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !arr_val.is_array() {
+                    *arr_val = Value::Array(Vec::new());
+                }
+                if let Some(arr) = arr_val.as_array_mut() {
+                    if let Some(existing) = arr.iter_mut().find(|item| {
+                        item.get("composerId").and_then(Value::as_str) == Some(native_session_id)
+                    }) {
+                        if let Some(obj) = existing.as_object_mut() {
+                            obj.insert("name".into(), Value::String(title.clone()));
+                            obj.insert("lastUpdatedAt".into(), json!(now_ms));
+                            obj.entry("type".to_string())
+                                .or_insert_with(|| Value::String("head".into()));
+                        }
+                    } else {
+                        arr.push(json!({
+                            "composerId": native_session_id,
+                            "name": title,
+                            "createdAt": now_ms,
+                            "lastUpdatedAt": now_ms,
+                            "type": "head"
+                        }));
+                    }
+                }
+            }
+            let index_str = serde_json::to_string(&index_root).unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO ItemTable(key, value) VALUES ('composer.composerData', ?1)",
+                params![index_str],
+            )?;
             tx.commit()?;
 
             let locator = format!("{}#composer={native_session_id}", target_path.display());

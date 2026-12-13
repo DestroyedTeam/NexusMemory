@@ -675,7 +675,7 @@ fn enrich_from_workbuddy_db(
                 if let Ok(Some((title, cwd, proj_id, group_id, group_title))) = ro
                     .query_row::<WbRow, _, _>(
                         "SELECT COALESCE(custom_title, title), cwd, COALESCE(project_id, space_id), group_id, group_title
-                         FROM sessions WHERE id = ?1",
+                         FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                         [native_sid],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
@@ -947,61 +947,97 @@ fn upsert_workbuddy_sqlite_row(
     group_title: Option<&str>,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    // NEVER fabricate a guessed 21-column `workbuddy.db` when WorkBuddy hasn't initialized its
+    // authentic 42-column Electron SQLite database yet; JSONL projection remains valid on its own.
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(1_000))?;
+
+    let mut cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows {
+            cols.insert(col?);
         }
     }
-    let conn = Connection::open(db_path)?;
-    #[cfg(unix)]
-    crate::store::tighten_unix_db_permissions(db_path)?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sessions (
-            id TEXT PRIMARY KEY,
-            cwd TEXT NOT NULL,
-            user_id TEXT NOT NULL DEFAULT 'local-user',
-            title TEXT,
-            custom_title TEXT,
-            status TEXT NOT NULL DEFAULT 'completed',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            last_activity_at INTEGER,
-            deleted_at INTEGER,
-            is_playground INTEGER NOT NULL DEFAULT 0,
-            source_mode TEXT,
-            mode TEXT,
-            model TEXT,
-            permission_mode TEXT,
-            project_id TEXT,
-            transport TEXT NOT NULL DEFAULT 'local',
-            group_id TEXT,
-            group_title TEXT,
-            unread INTEGER NOT NULL DEFAULT 0,
-            space_id TEXT
-        );
-        CREATE TABLE IF NOT EXISTS workspaces (
-            path TEXT PRIMARY KEY,
-            last_opened_at INTEGER NOT NULL
-        );",
-    )?;
+    for req in ["id", "cwd", "title", "created_at", "updated_at"] {
+        if !cols.contains(req) {
+            return Err(StoreError::State(format!(
+                "workbuddy.db sessions table missing required column `{req}`: {}",
+                db_path.display()
+            )));
+        }
+    }
+
+    // Preserve the authentic logged-in WorkBuddy user_id when inserting new rows into an existing DB.
+    let existing_user_id: String = if cols.contains("user_id") {
+        conn.query_row(
+            "SELECT user_id FROM sessions WHERE COALESCE(user_id, '') != '' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "local-user".to_string())
+    } else {
+        "local-user".to_string()
+    };
+
+    // Respect soft-deleted rows: never resurrect a row the user explicitly soft-deleted!
+    if cols.contains("deleted_at") {
+        let is_deleted: bool = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NOT NULL",
+                [native_sid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if is_deleted {
+            return Ok(());
+        }
+    }
+
     conn.execute(
         "INSERT INTO sessions (
             id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at,
             deleted_at, is_playground, source_mode, mode, model, permission_mode, project_id,
             transport, group_id, group_title, unread
-         ) VALUES (?1, ?2, 'local-user', ?3, ?3, 'completed', ?4, ?4, ?4, NULL, 0, 'craft', 'craft', 'auto', 'fullAccess', ?5, 'local', ?6, ?7, 0)
+         ) VALUES (?1, ?2, ?8, ?3, ?3, 'completed', ?4, ?4, ?4, NULL, 0, 'craft', 'craft', 'auto', 'fullAccess', ?5, 'local', ?6, ?7, 0)
          ON CONFLICT(id) DO UPDATE SET
             cwd = excluded.cwd,
             title = excluded.title,
-            custom_title = excluded.custom_title,
-            updated_at = excluded.updated_at,
-            last_activity_at = excluded.last_activity_at,
+            custom_title = COALESCE(NULLIF(sessions.custom_title, ''), excluded.custom_title),
+            updated_at = MAX(sessions.updated_at, excluded.updated_at),
+            last_activity_at = MAX(COALESCE(sessions.last_activity_at, 0), excluded.last_activity_at),
             project_id = COALESCE(excluded.project_id, sessions.project_id),
             group_id = COALESCE(excluded.group_id, sessions.group_id),
             group_title = COALESCE(excluded.group_title, sessions.group_title)",
-        params![native_sid, cwd, title, now_ms, project_id, group_id, group_title],
+        params![
+            native_sid,
+            cwd,
+            title,
+            now_ms,
+            project_id,
+            group_id,
+            group_title,
+            existing_user_id
+        ],
     )?;
-    if !cwd.trim().is_empty() {
+    let has_workspaces: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_workspaces && !cwd.trim().is_empty() {
         conn.execute(
             "INSERT OR REPLACE INTO workspaces (path, last_opened_at) VALUES (?1, ?2)",
             params![cwd, now_ms],
@@ -4371,8 +4407,7 @@ impl EventStore {
                 &ws,
                 native_conv_id,
                 now_ms,
-            )
-            .unwrap_or_else(|_| (String::new(), String::new()))
+            )?
         } else {
             (
                 meta.as_ref()
@@ -4443,7 +4478,7 @@ impl EventStore {
                     now_ms,
                     preserve_max_idx_opt,
                 )?;
-            let _ = crate::antigravity_native::write_antigravity_annotation_with_meta(
+            crate::antigravity_native::write_antigravity_annotation_with_meta(
                 ag_root,
                 native_conv_id,
                 &effective_title,
@@ -4451,7 +4486,20 @@ impl EventStore {
                 first_sec.map(|(id, _)| id.as_str()),
                 first_sec.map(|(_, name)| name.as_str()),
                 now_ms,
-            );
+            )?;
+            if let (Some(ref gh), Some((sec_id, sec_name))) = (&gemini_home_opt, first_sec) {
+                if !sec_id.trim().is_empty()
+                    && !sec_name.trim().is_empty()
+                    && !crate::adapters::is_valid_uuid(sec_name.trim())
+                {
+                    crate::antigravity_native::upsert_antigravity_conversation_group_member(
+                        gh,
+                        sec_id,
+                        sec_name,
+                        native_conv_id,
+                    )?;
+                }
+            }
 
             if let Some(ref db_path) = ag_summaries_db {
                 let raw_summary = crate::antigravity_native::encode_raw_summary_blob(
@@ -4470,7 +4518,7 @@ impl EventStore {
                     .and_then(|m| m.parent_session_id.as_deref())
                     .unwrap_or("");
                 let group_id_str = first_sec.map(|(id, _)| id.as_str()).unwrap_or("");
-                let _ = crate::antigravity_native::upsert_antigravity_summary_and_fts_with_preserve(
+                crate::antigravity_native::upsert_antigravity_summary_and_fts_with_preserve(
                     db_path,
                     native_conv_id,
                     &effective_title,
@@ -4487,12 +4535,12 @@ impl EventStore {
                     now_ms,
                     &raw_summary,
                     preserve_max_idx_opt,
-                );
-                let _ = crate::antigravity_native::upsert_agyhub_summaries_proto(
+                )?;
+                crate::antigravity_native::upsert_agyhub_summaries_proto(
                     ag_root,
                     native_conv_id,
                     &raw_summary,
-                );
+                )?;
             }
             if let Some(ref ik) = inc_key_opt {
                 if total_step_count > 0 {
@@ -4821,6 +4869,8 @@ impl EventStore {
             let mut lines = vec![serde_json::to_string(&json!({
                 "sessionId": native_session_id,
                 "projectHash": project_hash,
+                "projectPath": ws,
+                "title": title,
                 "startTime": start_iso,
                 "lastUpdated": now_iso,
                 "kind": "main"
@@ -5251,6 +5301,7 @@ impl EventStore {
         } else {
             db_or_dir.join("userdata").join("statev2.sqlite")
         };
+        crate::runtime_guards::reject_live_t3_userdata_write(&db_path)?;
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -5984,16 +6035,20 @@ impl EventStore {
             .and_then(|e| e.to_str())
             == Some("json")
         {
-            // `target_path` is `local_<sid>.json` index; `extra_home` is `.claude` dir (or inferred)
+            // `target_path` is `local_<sid>.json` index; `extra_home` may be `.claude`, `projects`, or `home_root`
             let cc_projects = extra_home
-                    .map(|h| {
-                        if h.file_name().and_then(|n| n.to_str()) == Some("projects") {
-                            h.to_path_buf()
-                        } else {
-                            h.join("projects")
-                        }
-                    })
-                    .or_else(|| infer_claude_projects_dir_from_3p_index(target_path))
+                .map(|h| {
+                    if h.file_name().and_then(|n| n.to_str()) == Some("projects") {
+                        h.to_path_buf()
+                    } else if h.file_name().and_then(|n| n.to_str()) == Some(".claude") {
+                        h.join("projects")
+                    } else if h.join(".claude").is_dir() {
+                        h.join(".claude").join("projects")
+                    } else {
+                        h.join("projects")
+                    }
+                })
+                .or_else(|| infer_claude_projects_dir_from_3p_index(target_path))
                     .ok_or_else(|| {
                         StoreError::State(
                             "claude_dir (`extra_home`) required when target_path is Claude Desktop code index JSON"
@@ -6386,11 +6441,58 @@ pub fn upsert_opencode_v2_db_session(
         .optional()?
         .unwrap_or(false);
     if !proj_exists {
-        let _ = tx.execute(
-            "INSERT OR IGNORE INTO project(id, worktree, vcs, name, time_created, time_updated, sandboxes)
-             VALUES (?1, ?2, 'git', ?3, ?4, ?4, '[]')",
-            params![project_id, dir_val, "nexus-project", now_ms],
-        );
+        let mut pcols = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(project)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                pcols.insert(col?);
+            }
+        }
+        let proj_name = Path::new(&dir_val)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("nexus-project");
+        if pcols.contains("sandboxes") && pcols.contains("vcs") && pcols.contains("name") {
+            tx.execute(
+                "INSERT INTO project(id, worktree, vcs, name, time_created, time_updated, sandboxes)
+                 VALUES (?1, ?2, 'git', ?3, ?4, ?4, '[]')
+                 ON CONFLICT(id) DO NOTHING",
+                params![project_id, dir_val, proj_name, now_ms],
+            )?;
+        } else if pcols.contains("name") {
+            tx.execute(
+                "INSERT INTO project(id, worktree, name, time_created, time_updated)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(id) DO NOTHING",
+                params![project_id, dir_val, proj_name, now_ms],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO project(id, worktree, time_created, time_updated)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(id) DO NOTHING",
+                params![project_id, dir_val, now_ms],
+            )?;
+        }
+    }
+
+    // Keep OpenCode v2 `project_directory` table synchronized when present
+    let has_proj_dir: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_directory'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_proj_dir && !dir_val.trim().is_empty() {
+        tx.execute(
+            "INSERT OR IGNORE INTO project_directory(project_id, directory, type, strategy, time_created)
+             VALUES (?1, ?2, 'primary', 'worktree', ?3)",
+            params![project_id, dir_val, now_ms],
+        )?;
     }
 
     let oc_sid = if native_session_id.starts_with("ses_") {
@@ -6428,6 +6530,24 @@ pub fn upsert_opencode_v2_db_session(
                 "INSERT OR REPLACE INTO session_part(message_id, session_id, ordinal, type, time_created, time_updated, data)
                  VALUES (?1, ?2, 0, 'text', ?3, ?3, ?4)",
                 params![mid, oc_sid, ts, part_data],
+            )?;
+        }
+
+        // Advance `event_sequence` when present so OpenCode's v2 event log stays monotonic
+        let has_ev_seq: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_sequence'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_ev_seq {
+            let seq_val = (turns.len() as i64).max(1);
+            tx.execute(
+                "INSERT INTO event_sequence(aggregate_id, seq) VALUES (?1, ?2)
+                 ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequence.seq, excluded.seq)",
+                params![oc_sid, seq_val],
             )?;
         }
     } else {

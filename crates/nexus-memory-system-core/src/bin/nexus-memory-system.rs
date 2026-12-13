@@ -23,6 +23,7 @@ use nexus_memory_system_core::onboarding::{
     execute_lossless_detach, execute_zero_downtime_onboard, list_pristine_snapshots, DetachOptions,
     OnboardOptions,
 };
+use nexus_memory_system_core::registry_repair::{repair_registries, RegistryRepairOptions};
 use nexus_memory_system_core::runtime_guards::OsGuiProcessProbe;
 use nexus_memory_system_core::scheduler::ScheduleDefinition;
 use nexus_memory_system_core::service_dashboard::{
@@ -49,6 +50,8 @@ Subcommands:
      [--max-per-project 100] [--max-archived 50] [--archived-days 90] [--cold-action archive|delete]
      [--no-resources] [--include-external-managed] [--no-vacuum] [--home <dir>] [--db <canonical.sqlite>]
   converge                                                  Run non-append authoritative lifecycle convergence pass
+  repair-registries [--apply] [--force] [--home <dir>] [--db <canonical.sqlite>]
+                                                            Dry-run (default) or apply Codex & Antigravity registry repairs
   locks                                                     List all active exclusive session locks
   sessions [limit]                                          List canonical sessions (newest updated first)
   search <query> [--project-id <id>] [--limit <N>]          FTS5 full-text search (English & CJK) across sessions
@@ -1677,6 +1680,59 @@ fn main() -> ExitCode {
                     "usage: nexus-memory-system feedback <status|config|report|resolve> [options]"
                 );
                 return ExitCode::from(64);
+            }
+        }
+    }
+
+    if cmd == "repair-registries" {
+        let mut opts = RegistryRepairOptions::default();
+        let mut home_root = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let mut db_path_override: Option<PathBuf> = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--apply" => {
+                    opts.apply = true;
+                    idx += 1;
+                }
+                "--dry-run" => {
+                    opts.apply = false;
+                    idx += 1;
+                }
+                "--force" => {
+                    opts.force = true;
+                    idx += 1;
+                }
+                "--home" if idx + 1 < args.len() => {
+                    home_root = PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                "--db" if idx + 1 < args.len() => {
+                    db_path_override = Some(PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                }
+                other => {
+                    eprintln!("unknown repair-registries flag: {other}");
+                    return ExitCode::from(64);
+                }
+            }
+        }
+        let db_path = db_path_override.unwrap_or_else(default_db_path);
+        let store_opt = if db_path.is_file() {
+            EventStore::open(&db_path).ok()
+        } else {
+            None
+        };
+        match repair_registries(&home_root, store_opt.as_ref(), &opts, now_epoch_ms()) {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("repair-registries error: {e}");
+                return ExitCode::from(1);
             }
         }
     }

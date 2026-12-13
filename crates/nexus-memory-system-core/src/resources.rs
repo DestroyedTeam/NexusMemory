@@ -198,8 +198,12 @@ pub fn harness_rules_rel_paths(harness: &str) -> Option<(&'static str, &'static 
 
 /// Discover existing T3-embedded Antigravity ACP profile directories under
 /// `<home>/.t3/userdata/providers/antigravity/<profile_hash>` (sorted deterministically).
-/// Never creates synthetic profile hashes.
+/// Never creates synthetic profile hashes; returns empty for host live `$HOME` unless
+/// `NMS_ALLOW_T3_AG_RESOURCE_SYNC=1` is explicitly opted in (preserving `V1` zero-write default).
 pub(crate) fn t3_embedded_antigravity_profile_dirs(home_root: &Path) -> Vec<PathBuf> {
+    if !crate::runtime_guards::is_live_t3_userdata_resource_write_allowed(home_root) {
+        return Vec::new();
+    }
     let base = home_root
         .join(".t3")
         .join("userdata")

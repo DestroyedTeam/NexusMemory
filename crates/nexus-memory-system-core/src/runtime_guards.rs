@@ -13,7 +13,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
@@ -88,13 +89,15 @@ impl GuiProcessProbe for NoGuiRunningProbe {
     }
 }
 
-fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
+pub fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
     match harness_id {
         "cursor" => &["Cursor"],
         "warp-oz" | "warp" => &["Warp", "stable"],
         "workbuddy" => &["WorkBuddy"],
         "trae" => &["Trae"],
-        "claude-desktop-3p"
+        "codex" | "codex-cli" | "codex-app" => &["ChatGPT", "Codex"],
+        "claude-desktop"
+        | "claude-desktop-3p"
         | "claude-desktop-3p-chat"
         | "claude-desktop-3p-cowork"
         | "claude-desktop-3p-code" => &["Claude"],
@@ -103,6 +106,118 @@ fn gui_process_tokens(harness_id: &str) -> &'static [&'static str] {
         "windsurf" => &["Windsurf"],
         _ => &[],
     }
+}
+
+/// Hard red-line write fence (`V1`): unconditionally refuse ANY write targeting the host user's
+/// live `~/.t3/userdata/` directory (especially `statev2.sqlite` and embedded `antigravity-acp`
+/// conversation DBs). Isolated temporary test sandboxes (outside the real `$HOME/.t3/userdata`)
+/// remain allowed for E2E regression tests.
+pub fn reject_live_t3_userdata_write(target: &Path) -> Result<(), StoreError> {
+    let home_opt = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let Some(home) = home_opt else {
+        return Ok(());
+    };
+    let live_t3_userdata = home.join(".t3").join("userdata");
+    let live_canon = fs::canonicalize(&live_t3_userdata).unwrap_or(live_t3_userdata.clone());
+
+    let target_canon = if target.exists() {
+        fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+    } else if let Some(parent) = target.parent() {
+        if parent.exists() {
+            let p_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            if let Some(fname) = target.file_name() {
+                p_canon.join(fname)
+            } else {
+                p_canon
+            }
+        } else {
+            target.to_path_buf()
+        }
+    } else {
+        target.to_path_buf()
+    };
+
+    if target_canon.starts_with(&live_canon) || target.starts_with(&live_t3_userdata) {
+        return Err(StoreError::Conflict(format!(
+            "V1 hard fence: refusing write to live T3 Code userdata path '{}'",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Gate resource writes (skills/rules/MCP) into live `~/.t3/userdata/providers/antigravity/*/config`
+/// behind explicit opt-in (`NMS_ALLOW_T3_AG_RESOURCE_SYNC=1`) so host `~/.t3/userdata/` stays
+/// strictly read-only by default while isolated temp test sandboxes continue working.
+pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
+    let is_temp = {
+        let s = home_root.to_string_lossy();
+        s.starts_with("/tmp/")
+            || s.starts_with("/private/tmp/")
+            || s.starts_with("/var/folders/")
+            || s.starts_with("/private/var/folders/")
+            || home_root.starts_with(std::env::temp_dir())
+    };
+    if is_temp {
+        return true;
+    }
+    let home_opt = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(live_home) = home_opt {
+        let live_canon = fs::canonicalize(&live_home).unwrap_or(live_home);
+        let root_canon = fs::canonicalize(home_root).unwrap_or_else(|_| home_root.to_path_buf());
+        if root_canon == live_canon {
+            return std::env::var("NMS_ALLOW_T3_AG_RESOURCE_SYNC")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false);
+        }
+    }
+    true
+}
+
+/// Whether experimental Tier-C synthetic JSON writes (`windsurf`, `trae`, `warp-oz`, `kiro`,
+/// `amp`, `zed`, `goose`) are permitted for `target_or_home`.
+/// On the live host `$HOME`, these degrade to read-only by default unless
+/// `NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES=1` is explicitly set; isolated temp sandboxes
+/// (unit/E2E tests) remain testable.
+pub fn is_experimental_tier_c_write_allowed(target_or_home: &Path) -> bool {
+    if std::env::var("NMS_ALLOW_EXPERIMENTAL_TIER_C_WRITES")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    if let Ok(real_home) = std::env::var("HOME") {
+        let rh = PathBuf::from(&real_home);
+        let norm_home = fs::canonicalize(&rh).unwrap_or(rh);
+        let norm_target = fs::canonicalize(target_or_home).unwrap_or_else(|_| {
+            // Walk up to nearest existing ancestor to resolve symlinks on macOS (`/var` -> `/private/var`)
+            let mut cur = target_or_home.to_path_buf();
+            let mut tail = Vec::new();
+            while !cur.exists() {
+                let Some(fname) = cur.file_name() else {
+                    return target_or_home.to_path_buf();
+                };
+                tail.push(fname.to_os_string());
+                if !cur.pop() {
+                    return target_or_home.to_path_buf();
+                }
+            }
+            let mut base = fs::canonicalize(&cur).unwrap_or(cur);
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            base
+        });
+        if norm_target == norm_home || norm_target.starts_with(&norm_home) {
+            return false;
+        }
+    }
+    true
 }
 
 impl GuiProcessProbe for OsGuiProcessProbe {
@@ -287,7 +402,7 @@ pub fn verify_external_sqlite_schema(
                 );
                 check_req(
                     "session_part",
-                    &["id", "message_id", "session_id", "data"],
+                    &["message_id", "session_id", "ordinal", "data"],
                     &mut missing_tables,
                     &mut missing_columns,
                 );
