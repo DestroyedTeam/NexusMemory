@@ -1943,3 +1943,261 @@ fn streaming_preserve_projections_backups_and_fast_chain_keep_rss_bounded() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue23_unfenced_sibling_ingest_must_not_poison_active_lease_fencing_token() {
+    use nexus_memory_system_core::coordinator::AcquireOutcome;
+    use nexus_memory_system_core::store::StoreError;
+    use nexus_memory_system_core::vfs::NexusVfsBackend;
+    use std::io::Write;
+
+    let dir = fresh_tmp_dir("issue23-active-lease-fencing");
+    let db_path = dir.join("canonical.sqlite");
+    let mut store = EventStore::open(&db_path).unwrap();
+    let now = 1_797_010_568_000_i64;
+    let sid = "11111111-2222-4333-8444-555555555523";
+
+    // 1. Claude Code acquires an active exclusive lease and binds its JSONL transcript
+    let lease = match store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: sid.into(),
+                actor_id: "harness:claude-code:pid:4242".into(),
+                harness_id: "claude-code".into(),
+                owner_pid: Some(4242),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: 30_000,
+                wait_timeout_ms: 5_000,
+                now_ms: now,
+            },
+            &AlwaysAliveProbe,
+        )
+        .unwrap()
+    {
+        AcquireOutcome::Granted {
+            lease,
+            reentrant_renewed,
+        } => {
+            assert!(!reentrant_renewed);
+            lease
+        }
+        other => panic!("expected initial lease grant, got {other:?}"),
+    };
+
+    let cc_path = dir.join("claude").join(format!("{sid}.jsonl"));
+    fs::create_dir_all(cc_path.parent().unwrap()).unwrap();
+    let turn1 = format!(
+        "{}\n",
+        json!({
+            "type": "user",
+            "uuid": "cc-turn-1",
+            "sessionId": sid,
+            "timestamp": "2026-12-11T17:36:08.100Z",
+            "message": {"role": "user", "content": "Initial Claude turn under active lease"}
+        })
+    );
+    fs::write(&cc_path, turn1.as_bytes()).unwrap();
+
+    store
+        .bind_harness_session(
+            sid,
+            "claude-code",
+            sid,
+            &cc_path.to_string_lossy(),
+            "cow_mirror",
+            now,
+        )
+        .unwrap();
+
+    let tick1 = store
+        .run_watch_tick_with_discovery(false, false, now + 1_000, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(tick1.binding_errors, 0);
+    assert!(tick1.binding_error_samples.is_empty());
+    assert!(tick1.events_appended >= 1);
+
+    // 2. While Claude Code STILL holds `lease`, mesh discovery performs an unfenced
+    // sibling backfill (`lease_id = None`) from a linked Codex transcript.
+    let codex_path = dir.join("codex").join(format!("rollout-{sid}.jsonl"));
+    fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    let codex_lines = format!(
+        "{}\n{}\n",
+        json!({
+            "timestamp": "2026-12-11T17:33:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Historical Codex sibling turn"}]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-11T17:33:01.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Historical Codex sibling reply"}]
+            }
+        })
+    );
+    fs::write(&codex_path, codex_lines.as_bytes()).unwrap();
+
+    let sibling_ing = store
+        .ingest_jsonl_delta(
+            sid,
+            "codex",
+            sid,
+            &codex_path,
+            None,
+            now + 2_000,
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert_eq!(sibling_ing.events_appended, 2);
+
+    // The unfenced sibling backfill must reuse the live lease's fencing token so it does
+    // not advance `session_events.fencing_token` past `lease.fencing_token`.
+    let events_after_sibling = store.list_session(sid).unwrap();
+    assert_eq!(
+        events_after_sibling.last().unwrap().fencing_token,
+        lease.fencing_token
+    );
+
+    // 3. Re-entrant lease renewal + VFS write-back by the active lock holder must also
+    // keep the active lease's fencing token unpoisoned.
+    let renewed = store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: sid.into(),
+                actor_id: "harness:claude-code:pid:4242".into(),
+                harness_id: "claude-code".into(),
+                owner_pid: Some(4242),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: 30_000,
+                wait_timeout_ms: 5_000,
+                now_ms: now + 5_000,
+            },
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert!(matches!(
+        renewed,
+        AcquireOutcome::Granted {
+            reentrant_renewed: true,
+            ..
+        }
+    ));
+
+    let mut vfs = NexusVfsBackend::default();
+    let vfs_payload = serde_json::to_vec(&json!({
+        "messages": [
+            {"role": "user", "text": "Initial Claude turn under active lease"},
+            {"role": "user", "text": "Historical Codex sibling turn"},
+            {"role": "assistant", "text": "Historical Codex sibling reply"},
+            {"role": "assistant", "text": "VFS write-back turn while lock held"}
+        ]
+    }))
+    .unwrap();
+    let vfs_rep = vfs
+        .write_virtual_session(
+            &mut store,
+            std::path::Path::new("/sessions/portable.json"),
+            sid,
+            "portable",
+            "claude-code",
+            Some(4242),
+            &vfs_payload,
+            now + 6_000,
+            &AlwaysAliveProbe,
+        )
+        .unwrap();
+    assert_eq!(vfs_rep.events_appended, 1);
+    assert_eq!(
+        store
+            .list_session(sid)
+            .unwrap()
+            .last()
+            .unwrap()
+            .fencing_token,
+        lease.fencing_token
+    );
+
+    // 4. Claude Code appends a new turn while STILL holding the same re-entrant lease.
+    // Previously this failed on every watch tick with `ProtocolError("stale fencing_token")`!
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&cc_path).unwrap();
+        let turn2 = format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "uuid": "cc-turn-2",
+                "sessionId": sid,
+                "timestamp": "2026-12-11T17:36:22.672Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Follow-up turn under same active lease"}]}
+            })
+        );
+        f.write_all(turn2.as_bytes()).unwrap();
+    }
+
+    let tick2 = store
+        .run_watch_tick_with_discovery(false, false, now + 10_000, &AlwaysAliveProbe)
+        .unwrap();
+    assert_eq!(
+        tick2.binding_errors, 0,
+        "active lease holder must not fail with stale fencing_token after sibling backfill: {:?}",
+        tick2.binding_error_samples
+    );
+    assert!(tick2.binding_error_samples.is_empty());
+    assert!(tick2.events_appended >= 1);
+
+    // 5. Fencing security invariant preserved: once `lease` expires and a new lease is granted
+    // with a strictly higher fencing token, writes using the old lease are still rejected.
+    let lease2 = match store
+        .acquire_session_lock(
+            AcquireRequest {
+                session_id: sid.into(),
+                actor_id: "harness:codex:pid:9999".into(),
+                harness_id: "codex".into(),
+                owner_pid: Some(9999),
+                proc_start_tag: None,
+                mode: AcquireMode::InteractiveFailFast,
+                lease_ttl_ms: 30_000,
+                wait_timeout_ms: 5_000,
+                now_ms: now + 60_000,
+            },
+            &AlwaysAliveProbe,
+        )
+        .unwrap()
+    {
+        AcquireOutcome::Granted { lease, .. } => lease,
+        other => panic!("expected post-expiry lease grant, got {other:?}"),
+    };
+    assert!(
+        lease2.fencing_token.parse::<u64>().unwrap() > lease.fencing_token.parse::<u64>().unwrap()
+    );
+    let mut zombie_payload = BTreeMap::new();
+    zombie_payload.insert("role".into(), Value::String("user".into()));
+    zombie_payload.insert("text".into(), Value::String("stale write".into()));
+    let zombie_err = store
+        .append_fenced(
+            &lease.lease_id,
+            EventDraft {
+                event_id: format!("zombie-{sid}"),
+                session_id: sid.into(),
+                actor_id: lease.actor_id.clone(),
+                fencing_token: lease.fencing_token.clone(),
+                event_type: "message.appended".into(),
+                recorded_at: "2026-12-11T17:37:08.000Z".into(),
+                payload: zombie_payload,
+            },
+            now + 61_000,
+            &AlwaysAliveProbe,
+        )
+        .unwrap_err();
+    assert!(matches!(zombie_err, StoreError::FencedOut(_)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
