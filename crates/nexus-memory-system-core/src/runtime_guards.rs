@@ -252,13 +252,9 @@ pub fn is_live_t3_userdata_resource_write_allowed(home_root: &Path) -> bool {
     let live_t3_norm = canonicalize_for_security_fence(&live_home.join(".t3").join("userdata"));
     let root_norm = canonicalize_for_security_fence(home_root);
     let root_t3_norm = canonicalize_for_security_fence(&home_root.join(".t3").join("userdata"));
-    if path_has_prefix_fence(&root_norm, &live_home_norm)
+    !(path_has_prefix_fence(&root_norm, &live_home_norm)
         || path_has_prefix_fence(&root_norm, &live_t3_norm)
-        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm)
-    {
-        return false;
-    }
-    true
+        || path_has_prefix_fence(&root_t3_norm, &live_t3_norm))
 }
 
 /// Whether experimental Tier-C synthetic JSON writes (`windsurf`, `trae`, `warp-oz`, `kiro`,
