@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import time
@@ -82,6 +83,8 @@ def _normalize_workspace_path(raw: str | None) -> str | None:
         return s.rstrip("/") or s
     if s in {"/", "."}:
         return s
+    if s.startswith("/") and "\\" not in s:
+        return posixpath.normpath(s)
     return os.path.normpath(s)
 
 

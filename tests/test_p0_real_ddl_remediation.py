@@ -1831,7 +1831,7 @@ def test_pr26_r1_p1_codex_antigravity_tx_atomic_and_renames(tmp_path: Path, monk
     assert tx_3p_ren["post_write_verification"]["verified_code_joins"] >= 1
 
     # ── P2-3: SQLite URI encoding for `#?%` paths + corrupt SQLite DB does NOT silently return [] ──
-    weird_dir = tmp_path / "dir#1?2%3"
+    weird_dir = tmp_path / ("dir#1%2 3" if os.name == "nt" else "dir#1?2%3")
     weird_dir.mkdir()
     weird_db = weird_dir / "test.sqlite"
     with _open_db(weird_db) as c:
