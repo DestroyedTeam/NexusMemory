@@ -49,7 +49,7 @@ from .lifecycle import (
 )
 from .matrix import build_matrix_data
 from .resources import scan_resources
-from .security import redact_text
+from .security import assert_not_live_t3_userdata_path, redact_text, safe_expanduser
 from .transaction import apply_bundle, rollback_transaction, verify_bundle, verify_transaction
 from .viewer import _node_display_text, make_viewer_handler
 
@@ -2255,7 +2255,7 @@ updateProgressUI();
 
 
 def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
-    default_out = str((Path.home() / "Desktop" / "nexus-memory-bundle").expanduser())
+    default_out = str(safe_expanduser("~") / "Desktop" / "nexus-memory-bundle")
     default_cwd = str(Path.cwd())
     target_roots_json = json.dumps(_default_target_roots(), ensure_ascii=False)
     rendered_html = (
@@ -2291,7 +2291,7 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
         if not p:
             return
         try:
-            rp = str(Path(p).expanduser().resolve())
+            rp = str(safe_expanduser(p).resolve())
         except OSError:
             return
         with tracked_lock:
@@ -2391,7 +2391,7 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
             graphs = graphs[:limit]
         res_bundle = scan_resources(project_dir=cwd) if body.get("include_resources") else None
         out = str(body.get("out") or default_out).strip()
-        out_p = Path(out).expanduser()
+        out_p = safe_expanduser(out)
         if out_p.exists():
             stamp = secrets.token_hex(3)
             out_p = out_p.with_name(f"{out_p.name}-{stamp}")
@@ -2636,7 +2636,7 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/verify":
-                    tp = Path(str(body.get("target") or "")).expanduser()
+                    tp = safe_expanduser(str(body.get("target") or ""))
                     res = (
                         verify_transaction(tp)
                         if ((tp / "transaction.json").is_file() or tp.name == "transaction.json")
@@ -2708,7 +2708,7 @@ def make_desktop_handler(token: str) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/open-viewer":
-                    bdir = Path(str(body.get("bundle") or "")).expanduser()
+                    bdir = safe_expanduser(str(body.get("bundle") or ""))
                     if not (bdir / "manifest.json").is_file():
                         raise ValueError("该目录还不是有效迁移包（缺少 manifest.json），请先执行第 3 步生成迁移包")
                     # Close any previous viewer server cleanly so threads & RAM never accumulate
@@ -2825,7 +2825,9 @@ def _open_standalone_window(url: str) -> None:
 def _safe_emit(text: str, *, out_file: str | None = None) -> None:
     """Safely emit output even in Windows GUI (`console=False`) mode where `sys.stdout` can be None."""
     if out_file:
-        Path(out_file).expanduser().write_text(text + "\n", encoding="utf-8")
+        out_p = safe_expanduser(out_file)
+        assert_not_live_t3_userdata_path(out_p)
+        out_p.write_text(text + "\n", encoding="utf-8")
     if sys.stdout is not None:
         try:
             print(text, flush=True)

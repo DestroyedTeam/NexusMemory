@@ -796,10 +796,15 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
     top_fields = decode_pb_fields(agyhub_pb.read_bytes())
     assert any(f == 99 and k == "varint" and v == 42 for f, k, v in top_fields)
 
-    # config.json::conversationGroups updated cleanly + unrelated key preserved
+    # config.json::conversationGroups updated cleanly with valid UUID key + unrelated key preserved
+    from nexus_memory.antigravity_native import _is_uuid_like
+
+    gid_de = res["group_id"]
+    assert _is_uuid_like(gid_de) and gid_de != "grp-de-1"
     cfg_after = json.loads(cfg_json.read_text(encoding="utf-8"))
     assert cfg_after["theme"] == "obsidian"
-    g_obj = cfg_after["conversationGroups"]["groups"]["grp-de-1"]
+    assert "grp-de-1" not in cfg_after["conversationGroups"]["groups"]
+    g_obj = cfg_after["conversationGroups"]["groups"][gid_de]
     assert g_obj["name"] == "Destruction Era"
     assert conv_id in g_obj["conversationIds"]
     assert g_obj["sortMode"] == "CONVERSATION_GROUP_SORT_MODE_LAST_UPDATED"
@@ -821,7 +826,7 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
     assert len(list((cfg_dir / "projects").glob("*.json"))) == 1
 
     # Moving conv_id to a new group removes it from the old group & replaces old section tag
-    write_antigravity_native_conversation(
+    res_moved = write_antigravity_native_conversation(
         ag_root,
         conv_id=conv_id,
         title="Clean AG Title",
@@ -831,9 +836,11 @@ def test_p0_3_antigravity_three_layer_agyhub_config_groups_pbtxt_and_rollback(tm
         group_id="grp-moved-2",
         section_name="Moved Section",
     )
+    gid_moved = res_moved["group_id"]
+    assert _is_uuid_like(gid_moved) and gid_moved != "grp-moved-2" and gid_moved != gid_de
     cfg_moved = json.loads(cfg_json.read_text(encoding="utf-8"))
-    assert conv_id not in cfg_moved["conversationGroups"]["groups"]["grp-de-1"]["conversationIds"]
-    assert conv_id in cfg_moved["conversationGroups"]["groups"]["grp-moved-2"]["conversationIds"]
+    assert conv_id not in cfg_moved["conversationGroups"]["groups"][gid_de]["conversationIds"]
+    assert conv_id in cfg_moved["conversationGroups"]["groups"][gid_moved]["conversationIds"]
     ann_moved = ann_file.read_text(encoding="utf-8")
     assert 'tags:"section:Moved Section"' in ann_moved and 'tags:"section:Destruction Era"' not in ann_moved
 
@@ -1969,3 +1976,368 @@ def test_pr26_r2_v1_v7_opencode_3p_and_ag_ghost_group(tmp_path: Path, monkeypatc
                 "SELECT group_id FROM conversation_summaries WHERE conversation_id = 'conv-orphan-r2'"
             ).fetchone()
             assert grow is not None and not grow[0]
+
+
+def test_pr26_r3_adversarial_fences_ag_isolation_opencode_and_3p_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #26 Round 3 adversarial regressions:
+    - P0-1: `~//...`, `HOME='/tmp/..'`, POSIX `//` & `TMPDIR='//Users/...'` cannot bypass V1/V7
+    - P0-2: V1 fences on `desktop_ui._safe_emit`, `lifecycle` cleanup/delete, `rollback_transaction`, `codex` DB symlinks + P2-2 `~/` rollout
+    - P0-3: Non-`.gemini` Antigravity target never escapes to `../config` or touches/overwrites host `app_storage.json`
+    - P1-1: OpenCode `on_collision='rename'` preserves `prt_NNNN_` ordinal sort order on multi-part responses
+    - P1-2: OpenCode `storage/`-only collision produces clean synced rename + multi-session `parentID` sync
+    - P1-3: Antigravity `_upsert_antigravity_conversation_group_with_name` converts non-UUID `group_id` to UUID
+    - P1-4: Claude Desktop 3P Chat & Cowork `on_collision='rename'` keeps paired `local_<uuid>.json` + `local_<uuid>/audit.jsonl`
+    """
+    import re
+    import shutil
+    import sys
+    import tempfile
+
+    from nexus_memory.antigravity_native import (
+        _is_uuid_like,
+        resolve_antigravity_app_storage_path,
+        write_antigravity_native_conversation,
+    )
+    from nexus_memory.claude_desktop_3p import parse_claude_desktop_3p_root
+    from nexus_memory.codex import merge_codex_state5_and_history_batch
+    from nexus_memory.desktop_ui import _safe_emit
+    from nexus_memory.lifecycle import cleanup_transaction_backup, delete_bundle_dir
+    from nexus_memory.security import (
+        _path_is_within_guard,
+        _valid_os_temp_roots,
+        assert_not_live_t3_userdata_path,
+        assert_tier_c_live_guard,
+        get_real_user_home_dirs,
+        safe_expanduser,
+    )
+    from nexus_memory.transaction import _resolve_antigravity_app_storage_file
+
+    ws = tmp_path / "ws-r3"
+    ws.mkdir()
+
+    # ── P0-1: ~//..., HOME="/tmp/..", POSIX // & TMPDIR="//Users/..." MUST NEVER bypass V1/V7 ──
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        assert_not_live_t3_userdata_path("~//.t3/userdata/statev2.sqlite")
+    if os.name != "nt":
+        real_home = get_real_user_home_dirs()[0]
+        assert _path_is_within_guard(real_home, Path("//")) is True
+        assert _path_is_within_guard(Path(f"/{real_home}/.t3/userdata/statev2.sqlite"), real_home / ".t3" / "userdata") is True
+
+        for poisoned_home in ("", "   ", "/", "/tmp/.."):
+            monkeypatch.setenv("HOME", poisoned_home)
+            exp_t3 = safe_expanduser("~//.t3/userdata/statev2.sqlite")
+            assert exp_t3 == real_home / ".t3" / "userdata" / "statev2.sqlite"
+            with pytest.raises(PermissionError, match="V1 hard fence"):
+                assert_not_live_t3_userdata_path("~//.t3/userdata/statev2.sqlite")
+            with pytest.raises(PermissionError, match="V1 hard fence"):
+                assert_not_live_t3_userdata_path("~/.t3/userdata/statev2.sqlite")
+            with pytest.raises(PermissionError, match="Tier-C"):
+                assert_tier_c_live_guard("windsurf", "~//.codeium/windsurf", allow_experimental=False)
+            with pytest.raises(PermissionError, match="Tier-C"):
+                assert_tier_c_live_guard("windsurf", "~/.codeium/windsurf", allow_experimental=False)
+        monkeypatch.setenv("HOME", str(real_home))
+
+        # Poisoned TMPDIR="//Users/<user>" or "//" MUST NOT enter _valid_os_temp_roots()!
+        double_slash_home = "/" + str(real_home)
+        for bad_tmp in ("//", double_slash_home):
+            monkeypatch.setenv("TMPDIR", bad_tmp)
+            monkeypatch.setattr(tempfile, "tempdir", None)
+            t_roots = _valid_os_temp_roots()
+            assert all(not _path_is_within_guard(real_home, tr) for tr in t_roots), f"Poisoned TMPDIR leaked: {bad_tmp} -> {t_roots}"
+            with pytest.raises(PermissionError, match="Tier-C"):
+                assert_tier_c_live_guard("windsurf", real_home / ".codeium" / "windsurf", allow_experimental=False)
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(tempfile, "tempdir", None)
+
+    # ── P0-2 & P2-2: V1 fences on _safe_emit, lifecycle, rollback_transaction, codex DB symlinks + ~/ rollout ──
+    fake_home = tmp_path / "fake-home-p02"
+    fake_t3 = fake_home / ".t3" / "userdata"
+    fake_t3.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        _safe_emit("blocked", out_file=str(fake_t3 / "emit-out.json"))
+    assert not (fake_t3 / "emit-out.json").exists()
+
+    # Fake verified bundle & transaction sitting inside fake_t3 MUST be blocked by lifecycle & rollback_transaction!
+    fake_t3_bundle = fake_t3 / "fake-bundle"
+    fake_t3_bundle.mkdir(parents=True)
+    (fake_t3_bundle / "manifest.json").write_text(json.dumps({"schema": "nexus-memory.bundle-manifest.v1"}), encoding="utf-8")
+    (fake_t3_bundle / "portable.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        delete_bundle_dir(fake_t3_bundle, dry_run=False)
+    assert fake_t3_bundle.is_dir()
+
+    fake_t3_tx = fake_t3 / "fake-tx"
+    fake_t3_tx.mkdir(parents=True)
+    (fake_t3_tx / "transaction.json").write_text(
+        json.dumps({"schema": "nexus-memory.transaction.v2", "transaction_id": "tx-fake", "target_root": str(tmp_path / "other")}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        cleanup_transaction_backup(fake_t3_tx, dry_run=False)
+    with pytest.raises(PermissionError, match="V1 hard fence"):
+        rollback_transaction(fake_t3_tx)
+
+    if os.name != "nt":
+        cx_symlink_home = tmp_path / "codex-symlink-sb"
+        cx_symlink_home.mkdir()
+        (cx_symlink_home / "state_5.sqlite").symlink_to(fake_t3 / "statev2.sqlite")
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            merge_codex_state5_and_history_batch(cx_symlink_home, [])
+        (cx_symlink_home / "state_5.sqlite").unlink()
+        (cx_symlink_home / ".codex-global-state.sqlite").symlink_to(fake_t3 / "statev2.sqlite")
+        with pytest.raises(PermissionError, match="V1 hard fence"):
+            merge_codex_state5_and_history_batch(cx_symlink_home, [])
+
+    # P2-2: ~/... rollout_path passed to merge_codex_state5_and_history_batch MUST expand cleanly
+    cx_tilde_home = fake_home / "codex-tilde-sb"
+    cx_tilde_home.mkdir()
+    with _open_db(cx_tilde_home / "state_5.sqlite") as c:
+        c.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT)")
+    tilde_rollout = fake_home / "codex-tilde-rollout.jsonl"
+    tilde_rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "tid-tilde-1", "cwd": str(ws), "title": "Tilde Rollout"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Hello tilde"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    res_tilde = merge_codex_state5_and_history_batch(cx_tilde_home, [Path("~/codex-tilde-rollout.jsonl")])
+    assert res_tilde["state5_upserted"] == 1
+    assert json.loads(tilde_rollout.read_text(encoding="utf-8").splitlines()[0]).get("ordinal") == 0
+
+    # ── P0-3: Non-.gemini Antigravity target NEVER escapes to ../config or touches/overwrites host app_storage.json ──
+    if sys.platform == "darwin":
+        host_app_storage = fake_home / "Library" / "Application Support" / "Antigravity" / "app_storage.json"
+    elif sys.platform == "win32":
+        host_app_storage = fake_home / "AppData" / "Roaming" / "Antigravity" / "app_storage.json"
+    else:
+        host_app_storage = fake_home / ".config" / "Antigravity" / "app_storage.json"
+    host_app_storage.parent.mkdir(parents=True, exist_ok=True)
+    orig_as_bytes = json.dumps({"projectsOrder": '["live-proj-keep"]'}).encode("utf-8")
+    host_app_storage.write_bytes(orig_as_bytes)
+
+    standalone_sb = fake_home / "Desktop" / "ag-sandbox"
+    standalone_sb.mkdir(parents=True)
+    assert resolve_antigravity_app_storage_path(standalone_sb) is None
+    assert _resolve_antigravity_app_storage_file(standalone_sb) is None
+
+    b_ag_sb = tmp_path / "bundle-ag-p03"
+    write_bundle(
+        [_rich_graph(ws, source_id="ag-p03-iso", section_id="sec-9", section_name="Release Stream")],
+        target="antigravity",
+        cwd=ws,
+        out=b_ag_sb,
+    )
+    tx_ag_sb = apply_bundle(b_ag_sb, target_root=standalone_sb, apply=True)
+    assert tx_ag_sb["post_write_verification"]["ok"] is True
+    assert tx_ag_sb["antigravity_config_backup"] is None
+    assert tx_ag_sb["antigravity_app_storage_backup"] is None
+    assert not (fake_home / "Desktop" / "config").exists(), "Non-.gemini Antigravity escaped to ../config!"
+    assert host_app_storage.read_bytes() == orig_as_bytes
+    ann_files = list((standalone_sb / "annotations").glob("*.pbtxt"))
+    assert len(ann_files) == 1
+    ann_sb_txt = ann_files[0].read_text(encoding="utf-8")
+    assert 'tags:"section:Release Stream"' in ann_sb_txt
+    assert "conversation_group_id" not in ann_sb_txt
+
+    # Simulate live host app_storage mutation before rollback -> rollback MUST NOT touch host app_storage.json!
+    mutated_as_bytes = json.dumps({"projectsOrder": '["live-proj-keep","new-user-proj"]'}).encode("utf-8")
+    host_app_storage.write_bytes(mutated_as_bytes)
+    rb_ag_sb = rollback_transaction(tx_ag_sb["journal_dir"])
+    assert rb_ag_sb["ok"] is True
+    assert rb_ag_sb["antigravity_app_storage_restore"] is None
+    assert host_app_storage.read_bytes() == mutated_as_bytes
+
+    # ── P1-3: Non-UUID group_id under canonical .gemini/antigravity MUST normalize to valid UUID ──
+    canon_ag = tmp_path / "p13-home" / ".gemini" / "antigravity"
+    canon_ag.mkdir(parents=True)
+    res_p13 = write_antigravity_native_conversation(
+        canon_ag,
+        conv_id="conv-p13-uuid",
+        title="P1-3 UUID Group",
+        workspace=str(ws),
+        turns=[("user", "hi", "2026-12-13T10:00:00Z")],
+        now_ms=1700000000000,
+        group_id="sec-9",
+        section_name="Release Stream",
+    )
+    p13_gid = res_p13["group_id"]
+    assert _is_uuid_like(p13_gid) and p13_gid != "sec-9"
+    p13_cfg = json.loads((canon_ag.parent / "config" / "config.json").read_text(encoding="utf-8"))
+    assert "sec-9" not in p13_cfg["conversationGroups"]["groups"]
+    assert p13_cfg["conversationGroups"]["groups"][p13_gid]["name"] == "Release Stream"
+    p13_ann = (canon_ag / "annotations" / "conv-p13-uuid.pbtxt").read_text(encoding="utf-8")
+    assert f'conversation_group_id:"{p13_gid}"' in p13_ann
+    assert "sec-9" not in p13_ann
+
+    # ── P1-1: OpenCode multi-part response preserves prt_NNNN_ ordinal order on collision rename ──
+    multi_nodes = (
+        MessageNode("u1", None, ("r1",), "user", "Run three tools", "2026-12-13T10:00:00Z", "Run three tools", {}),
+        MessageNode("r1", "u1", ("tc1",), "thinking", "Step 1 think", "2026-12-13T10:00:01Z", {"type": "thinking", "thinking": "Step 1 think"}, {}),
+        MessageNode("tc1", "r1", ("tr1",), "tool_call", "tool:shell", "2026-12-13T10:00:02Z", {"call_id": "c1", "name": "shell", "arguments": {"cmd": "echo 1"}}, {}, event_type="tool_use"),
+        MessageNode("tr1", "tc1", ("a1",), "tool_result", "1", "2026-12-13T10:00:03Z", {"call_id": "c1", "tool_name": "shell", "output": "1"}, {}, event_type="tool_result"),
+        MessageNode("a1", "tr1", ("tc2",), "assistant", "Middle text", "2026-12-13T10:00:04Z", "Middle text", {}),
+        MessageNode("tc2", "a1", ("tr2",), "tool_call", "tool:shell", "2026-12-13T10:00:05Z", {"call_id": "c2", "name": "shell", "arguments": {"cmd": "echo 2"}}, {}, event_type="tool_use"),
+        MessageNode("tr2", "tc2", ("tc3",), "tool_result", "2", "2026-12-13T10:00:06Z", {"call_id": "c2", "tool_name": "shell", "output": "2"}, {}, event_type="tool_result"),
+        MessageNode("tc3", "tr2", ("tr3",), "tool_call", "tool:shell", "2026-12-13T10:00:07Z", {"call_id": "c3", "name": "shell", "arguments": {"cmd": "echo 3"}}, {}, event_type="tool_use"),
+        MessageNode("tr3", "tc3", ("a2",), "tool_result", "3", "2026-12-13T10:00:08Z", {"call_id": "c3", "tool_name": "shell", "output": "3"}, {}, event_type="tool_result"),
+        MessageNode("a2", "tr3", (), "assistant", "Final text", "2026-12-13T10:00:09Z", "Final text", {}),
+    )
+    multi_graph = ConversationGraph(
+        source_format="claude_code",
+        source_id="oc-multipart-p11",
+        title="OpenCode 6-part Order",
+        workspace=str(ws),
+        nodes=multi_nodes,
+        root_ids=("u1",),
+        active_node_id="a2",
+        metadata={},
+        raw_source={},
+    )
+    b_oc_ord = tmp_path / "bundle-oc-p11"
+    write_bundle([multi_graph], target="opencode", cwd=ws, out=b_oc_ord)
+    oc_ord_root = tmp_path / "oc-p11-target"
+    apply_bundle(b_oc_ord, target_root=oc_ord_root, apply=True)
+    tx_oc_ord2 = apply_bundle(b_oc_ord, target_root=oc_ord_root, apply=True, on_collision="rename")
+    assert tx_oc_ord2["post_write_verification"]["ok"] is True
+    new_ord_sid = [wf["opencode_session_id"] for wf in tx_oc_ord2["written_files"] if wf.get("opencode_session_id")][0]
+    with _open_db(oc_ord_root / "opencode.db") as c:
+        asst_mid = c.execute(
+            "SELECT id FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
+            (new_ord_sid,),
+        ).fetchone()[0]
+        db_part_types = [
+            r[0]
+            for r in c.execute(
+                "SELECT type FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal",
+                (new_ord_sid, asst_mid),
+            )
+        ]
+    part_files = sorted((oc_ord_root / "storage" / "part" / asst_mid).glob("*.json"))
+    assert len(part_files) == 6
+    assert [re.match(r"^(prt_\d+_)", pf.stem).group(1) for pf in part_files] == [f"prt_{i:04d}_" for i in range(6)]
+    storage_part_types = [json.loads(pf.read_text(encoding="utf-8"))["type"] for pf in part_files]
+    assert storage_part_types == db_part_types == ["reasoning", "tool", "text", "tool", "tool", "text"]
+
+    # ── P1-2(a): OpenCode storage/-only collision (opencode.db deleted) cleanly renames BOTH DB & storage/ ──
+    for db_junk in ("opencode.db", "opencode.db-wal", "opencode.db-shm"):
+        (oc_ord_root / db_junk).unlink(missing_ok=True)
+    orig_storage_sids = sorted(p.stem for p in (oc_ord_root / "storage" / "session").rglob("*.json"))
+    orig_msg_counts = {sid: len(list((oc_ord_root / "storage" / "message" / sid).glob("*.json"))) for sid in orig_storage_sids}
+    tx_oc_asym = apply_bundle(b_oc_ord, target_root=oc_ord_root, apply=True, on_collision="rename")
+    assert tx_oc_asym["post_write_verification"]["ok"] is True
+    asym_sid = [wf["opencode_session_id"] for wf in tx_oc_asym["written_files"] if wf.get("opencode_session_id")][0]
+    assert asym_sid not in orig_storage_sids
+    assert not list((oc_ord_root / "storage").rglob("*-nexus-*.json")), "Stale *-nexus-*.json leaked in OpenCode storage!"
+    asym_sess_files = list((oc_ord_root / "storage" / "session").rglob(f"{asym_sid}.json"))
+    assert len(asym_sess_files) == 1
+    assert json.loads(asym_sess_files[0].read_text(encoding="utf-8"))["id"] == asym_sid
+    for sid, cnt in orig_msg_counts.items():
+        assert len(list((oc_ord_root / "storage" / "message" / sid).glob("*.json"))) == cnt
+    rb_asym = rollback_transaction(tx_oc_asym["journal_dir"])
+    assert rb_asym["ok"] is True
+    assert not (oc_ord_root / "opencode.db").exists()
+
+    # ── P1-2(b): Multi-session OpenCode parent+child rename updates parentID in BOTH DB & storage/session ──
+    g_parent = _rich_graph(ws, source_id="oc-parent-p12")
+    g_child = ConversationGraph(
+        source_format="claude_code",
+        source_id="oc-child-p12",
+        title="Child Session",
+        workspace=str(ws),
+        nodes=g_parent.nodes,
+        root_ids=g_parent.root_ids,
+        active_node_id=g_parent.active_node_id,
+        metadata={"parent_session_id": "oc-parent-p12"},
+        raw_source={},
+    )
+    b_oc_pc = tmp_path / "bundle-oc-pc"
+    write_bundle([g_parent, g_child], target="opencode", cwd=ws, out=b_oc_pc)
+    # Wire child's parentID explicitly to the parent's staged OpenCode session ID in both payload & split session JSON
+    pc_manifest = json.loads((b_oc_pc / "manifest.json").read_text(encoding="utf-8"))
+    p_meta, c_meta = pc_manifest["target_sessions"][0], pc_manifest["target_sessions"][1]
+    p_orig_sid = p_meta["session_id"]
+    c_orig_sid = c_meta["session_id"]
+    c_pld_path = b_oc_pc / c_meta["target_relative_path"]
+    c_pld_obj = json.loads(c_pld_path.read_text(encoding="utf-8"))
+    c_pld_obj["info"]["parentID"] = p_orig_sid
+    c_pld_path.write_text(json.dumps(c_pld_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    for sp_rel in c_meta.get("split_relative_paths", []):
+        if "/storage/session/" in sp_rel or sp_rel.startswith("opencode_sessions/storage/session/"):
+            sp_p = b_oc_pc / sp_rel
+            sp_obj = json.loads(sp_p.read_text(encoding="utf-8"))
+            sp_obj["parentID"] = p_orig_sid
+            sp_p.write_text(json.dumps(sp_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    oc_pc_root = tmp_path / "oc-pc-target"
+    apply_bundle(b_oc_pc, target_root=oc_pc_root, apply=True)
+    tx_oc_pc2 = apply_bundle(b_oc_pc, target_root=oc_pc_root, apply=True, on_collision="rename")
+    assert tx_oc_pc2["post_write_verification"]["ok"] is True
+    pc_new_sids = [wf["opencode_session_id"] for wf in tx_oc_pc2["written_files"] if wf.get("opencode_session_id")]
+    assert len(pc_new_sids) == 2
+    p_new_sid, c_new_sid = pc_new_sids[0], pc_new_sids[1]
+    assert p_new_sid != p_orig_sid and c_new_sid != c_orig_sid
+    with _open_db(oc_pc_root / "opencode.db") as c:
+        db_parent = c.execute("SELECT parent_id FROM session_v2 WHERE id = ?", (c_new_sid,)).fetchone()[0]
+    assert db_parent == p_new_sid
+    c_new_sess_file = list((oc_pc_root / "storage" / "session").rglob(f"{c_new_sid}.json"))[0]
+    assert json.loads(c_new_sess_file.read_text(encoding="utf-8")).get("parentID") == p_new_sid
+    # Asymmetric parent-only collision: remove child from DB & storage so ONLY parent collides -> child's parentID MUST still update!
+    with _open_db(oc_pc_root / "opencode.db") as c:
+        c.execute("DELETE FROM session_v2 WHERE id = ?", (c_orig_sid,))
+        c.commit()
+    for stale_c in list((oc_pc_root / "storage" / "session").rglob(f"{c_orig_sid}.json")):
+        stale_c.unlink()
+    shutil.rmtree(oc_pc_root / "storage" / "message" / c_orig_sid, ignore_errors=True)
+    tx_oc_pc3 = apply_bundle(b_oc_pc, target_root=oc_pc_root, apply=True, on_collision="rename")
+    assert tx_oc_pc3["post_write_verification"]["ok"] is True
+    pc3_sids = [wf["opencode_session_id"] for wf in tx_oc_pc3["written_files"] if wf.get("opencode_session_id")]
+    p3_new_sid, c3_kept_sid = pc3_sids[0], pc3_sids[1]
+    assert p3_new_sid != p_orig_sid and c3_kept_sid == c_orig_sid
+    c3_sess_file = list((oc_pc_root / "storage" / "session").rglob(f"{c_orig_sid}.json"))[0]
+    assert json.loads(c3_sess_file.read_text(encoding="utf-8")).get("parentID") == p3_new_sid
+
+    # ── P1-4: Claude Desktop 3P Chat & Cowork on_collision="rename" preserves paired local_<uuid> layout ──
+    for lane_3p, expect_key in (("claude-desktop-3p-chat", "chat"), ("claude-desktop-3p-cowork", "cowork")):
+        b_lam = tmp_path / f"bundle-{lane_3p}-p14"
+        write_bundle([_rich_graph(ws, source_id=f"src-{lane_3p}")], target=lane_3p, cwd=ws, out=b_lam)
+        lam_root = tmp_path / f"target-{lane_3p}-p14"
+        tx_lam1 = apply_bundle(b_lam, target_root=lam_root, apply=True)
+        assert tx_lam1["post_write_verification"]["ok"] is True
+        lam_base = lam_root / "local-agent-mode-sessions"
+        orig_sidecar = list(lam_base.rglob("local_*.json"))[0]
+        orig_sid_dir = orig_sidecar.with_suffix("")
+        assert (orig_sid_dir / "audit.jsonl").is_file()
+
+        tx_lam2 = apply_bundle(b_lam, target_root=lam_root, apply=True, on_collision="rename")
+        assert tx_lam2["post_write_verification"]["ok"] is True
+        assert not [p for p in lam_base.rglob("*") if p.is_file() and "-nexus-" in p.name], (
+            f"Broken generic rename artifact leaked for {lane_3p}!"
+        )
+        sidecars = sorted(lam_base.rglob("local_*.json"))
+        assert len(sidecars) == 2
+        seen_sids: set[str] = set()
+        for sc in sidecars:
+            sdoc = json.loads(sc.read_text(encoding="utf-8"))
+            assert sdoc["sessionId"] == sc.stem, f"Sidecar sessionId mismatch in {sc.name}: {sdoc['sessionId']}"
+            seen_sids.add(sdoc["sessionId"])
+            s_audit = sc.with_suffix("") / "audit.jsonl"
+            assert s_audit.is_file(), f"Missing paired audit.jsonl for {sc.name}"
+            assert list(sc.with_suffix("").glob("*.jsonl")) == [s_audit], f"Old session dir polluted in {sc.with_suffix('')}"
+            audit_sids = {
+                json.loads(ln).get("session_id")
+                for ln in s_audit.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and json.loads(ln).get("session_id")
+            }
+            assert audit_sids == {sc.stem}, f"Stale session_id inside {s_audit}: {audit_sids}"
+        assert len(seen_sids) == 2
+        parsed_3p = parse_claude_desktop_3p_root(lam_root, lanes=(expect_key,))
+        assert len(parsed_3p[expect_key]) == 2
+        assert all(len(g.nodes) >= 2 for g in parsed_3p[expect_key])
+        rb_lam2 = rollback_transaction(tx_lam2["journal_dir"])
+        assert rb_lam2["ok"] is True
+        assert len(list(lam_base.rglob("local_*.json"))) == 1

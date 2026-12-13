@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -67,7 +68,7 @@ def _read_first_nonempty_line(path: Path) -> str:
 
 def compute_tree_sha256(root: str | Path) -> tuple[int, str]:
     """Compute deterministic `(file_count, sha256_hex)` over all regular files in `root` using streaming I/O."""
-    base = Path(root).expanduser()
+    base = safe_expanduser(root)
     h = hashlib.sha256()
     if not base.exists():
         return 0, h.hexdigest()
@@ -80,7 +81,7 @@ def compute_tree_sha256(root: str | Path) -> tuple[int, str]:
 
 def verify_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     """Verify canonical bundle integrity: manifest, portable graph, asset SHA-256s, secret redaction, staged sessions."""
-    root = Path(bundle_dir).expanduser().resolve()
+    root = safe_expanduser(bundle_dir).resolve()
     errors: list[str] = []
     checks: dict[str, Any] = {}
 
@@ -227,8 +228,10 @@ _assert_tier_c_live_guard = assert_tier_c_live_guard
 
 
 def _resolve_antigravity_app_storage_file(ag_root: Path) -> Path | None:
-    """Locate existing platform `app_storage.json` relative to `ag_root.parent.parent` (user home)."""
+    """Locate existing platform `app_storage.json` relative to `ag_root.parent.parent` ONLY for canonical `.gemini/antigravity` roots."""
     gemini_home = ag_root.parent
+    if gemini_home.name != ".gemini":
+        return None
     try:
         from .antigravity_native import resolve_antigravity_app_storage_path  # type: ignore[attr-defined]
 
@@ -811,6 +814,20 @@ def apply_bundle(
     collisions: list[str] = []
     ag_cid_collisions_checked: dict[str, list[str]] = {}
     ag_cid_remap: dict[str, str] = {}
+    d3p_lam_collisions_checked: dict[tuple[Path, str], list[str]] = {}
+    d3p_lam_remap: dict[tuple[Path, str], str] = {}
+    pre_existing_oc_storage_sids: set[str] = set()
+    if lane == "opencode":
+        oc_sess_dir = troot / "storage" / "session"
+        if oc_sess_dir.is_dir():
+            for sf in oc_sess_dir.rglob("*.json"):
+                if sf.is_file():
+                    pre_existing_oc_storage_sids.add(sf.stem)
+        oc_msg_dir = troot / "storage" / "message"
+        if oc_msg_dir.is_dir():
+            for md in oc_msg_dir.iterdir():
+                if md.is_dir():
+                    pre_existing_oc_storage_sids.add(md.name)
 
     for src, dst, kind in ops:
         final_dst = dst
@@ -838,6 +855,50 @@ def apply_bundle(
                     action = "skip_existing"
                 elif on_collision == "rename":
                     final_dst = ensure_within_root(brain_root / ag_cid_remap[orig_cid] / sub_rel, troot)
+                    action = "create_renamed"
+        elif kind in {"desktop-3p-audit", "desktop-3p-sidecar"}:
+            if kind == "desktop-3p-audit":
+                scope_dir = dst.parent.parent
+                orig_local_sid = dst.parent.name
+            else:
+                scope_dir = dst.parent
+                orig_local_sid = dst.stem
+            lam_key = (scope_dir, orig_local_sid)
+            if lam_key not in d3p_lam_collisions_checked:
+                lam_cols: list[str] = []
+                cand_side = scope_dir / f"{orig_local_sid}.json"
+                cand_dir = scope_dir / orig_local_sid
+                cand_audit = cand_dir / "audit.jsonl"
+                if cand_side.exists():
+                    lam_cols.append(str(cand_side))
+                if cand_audit.exists():
+                    lam_cols.append(str(cand_audit))
+                elif cand_dir.exists():
+                    lam_cols.append(str(cand_dir))
+                d3p_lam_collisions_checked[lam_key] = lam_cols
+                for col_entry in lam_cols:
+                    if col_entry not in collisions:
+                        collisions.append(col_entry)
+                if lam_cols and on_collision == "rename":
+                    new_local_sid = f"local_{uuid.uuid4()}"
+                    while (
+                        (scope_dir / f"{new_local_sid}.json").exists()
+                        or (scope_dir / new_local_sid).exists()
+                        or new_local_sid in d3p_lam_remap.values()
+                    ):
+                        new_local_sid = f"local_{uuid.uuid4()}"
+                    d3p_lam_remap[lam_key] = new_local_sid
+            if d3p_lam_collisions_checked[lam_key]:
+                if on_collision == "refuse":
+                    action = "collision_refused"
+                elif on_collision == "skip":
+                    action = "skip_existing"
+                elif on_collision == "rename":
+                    new_local_sid = d3p_lam_remap[lam_key]
+                    if kind == "desktop-3p-audit":
+                        final_dst = ensure_within_root(scope_dir / new_local_sid / dst.name, troot)
+                    else:
+                        final_dst = ensure_within_root(scope_dir / f"{new_local_sid}{dst.suffix}", troot)
                     action = "create_renamed"
         elif dst.exists():
             if kind == "mcp-json-merge":
@@ -972,7 +1033,7 @@ def apply_bundle(
     ag_app_storage_backup: dict[str, Any] | None = None
     ag_cfg_pre_files: set[str] = set()
     ag_cfg_root = troot.parent / "config"
-    if lane == "antigravity":
+    if lane == "antigravity" and troot.parent.name == ".gemini":
         ag_cfg_touched: list[Path] = []
         if ag_cfg_root.is_dir():
             cfg_cand = ag_cfg_root / "config.json"
@@ -1325,6 +1386,42 @@ def apply_bundle(
                         atomic_write_json(dst, meta_ag_obj, mode=0o600)
                     else:
                         atomic_copy_file(src, dst, mode=0o600)
+                elif op["kind"] == "desktop-3p-sidecar" and op["action"] == "create_renamed":
+                    orig_local_sid = Path(op.get("original_dst") or dst).stem
+                    new_local_sid = dst.stem
+                    try:
+                        side_obj = json.loads(src.read_text(encoding="utf-8-sig"))
+                    except json.JSONDecodeError:
+                        side_obj = None
+                    if isinstance(side_obj, dict):
+                        side_obj["sessionId"] = new_local_sid
+                        if (
+                            isinstance(side_obj.get("cliSessionId"), str)
+                            and side_obj["cliSessionId"] == orig_local_sid.removeprefix("local_")
+                        ):
+                            side_obj["cliSessionId"] = new_local_sid.removeprefix("local_")
+                        atomic_write_json(dst, side_obj, mode=0o600)
+                    else:
+                        atomic_copy_file(src, dst, mode=0o600)
+                elif op["kind"] == "desktop-3p-audit" and op["action"] == "create_renamed":
+                    orig_local_sid = Path(op.get("original_dst") or dst).parent.name
+                    new_local_sid = dst.parent.name
+                    rewritten_audit: list[str] = []
+                    for ln_a in src.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not ln_a.strip():
+                            continue
+                        try:
+                            obj_a = json.loads(ln_a)
+                            if isinstance(obj_a, dict):
+                                if obj_a.get("session_id") == orig_local_sid:
+                                    obj_a["session_id"] = new_local_sid
+                                if obj_a.get("sessionId") == orig_local_sid:
+                                    obj_a["sessionId"] = new_local_sid
+                            rewritten_audit.append(json.dumps(obj_a, ensure_ascii=False))
+                        except json.JSONDecodeError:
+                            rewritten_audit.append(ln_a)
+                    out_audit = ("\n".join(rewritten_audit) + "\n") if rewritten_audit else ""
+                    atomic_write_bytes(dst, out_audit.encode("utf-8"), mode=0o600)
                 else:
                     atomic_copy_file(src, dst, mode=0o600)
             written_files.append({**op, "written_sha256": sha256_file(dst)})
@@ -1536,7 +1633,12 @@ def apply_bundle(
                 assert_not_live_t3_userdata_path(dst)
                 ensure_private_dir(dst.parent)
                 payloads = [json.loads(Path(op["src"]).read_text(encoding="utf-8-sig")) for op in group_ops]
-                oc_metas = merge_opencode_sessions_batch(dst, payloads, on_collision=on_collision)
+                oc_metas = merge_opencode_sessions_batch(
+                    dst,
+                    payloads,
+                    on_collision=on_collision,
+                    extra_existing_sids=pre_existing_oc_storage_sids,
+                )
                 renamed_oc: dict[str, str] = {}
                 mid_remap_oc: dict[tuple[str, str], str] = {}
                 for meta in oc_metas:
@@ -1582,6 +1684,7 @@ def apply_bundle(
                         new_oc_dst: Path | None = None
                         if wf.get("kind") == "opencode-session":
                             old_sid_oc = Path(orig_rel.name).stem
+                            changed_oc_doc = False
                             if old_sid_oc in renamed_oc:
                                 new_sid_oc = renamed_oc[old_sid_oc]
                                 if isinstance(oc_doc.get("info"), dict):
@@ -1595,14 +1698,35 @@ def apply_bundle(
                                             if (old_sid_oc, om) in mid_remap_oc:
                                                 m_entry["id"] = mid_remap_oc[(old_sid_oc, om)]
                                 new_oc_dst = orig_p.with_name(f"{new_sid_oc}{orig_p.suffix}")
+                                changed_oc_doc = True
+                            for pkey in ("parentID", "parent_id", "parentId"):
+                                if isinstance(oc_doc.get(pkey), str) and oc_doc[pkey] in renamed_oc:
+                                    oc_doc[pkey] = renamed_oc[oc_doc[pkey]]
+                                    changed_oc_doc = True
+                                if isinstance(oc_doc.get("info"), dict) and isinstance(oc_doc["info"].get(pkey), str) and oc_doc["info"][pkey] in renamed_oc:
+                                    oc_doc["info"][pkey] = renamed_oc[oc_doc["info"][pkey]]
+                                    changed_oc_doc = True
+                            if changed_oc_doc and new_oc_dst is None:
+                                new_oc_dst = cur_p
                         elif len(orig_rel.parts) >= 3 and orig_rel.parts[:2] == ("storage", "session"):
                             old_sid_oc = Path(orig_rel.name).stem
+                            changed_oc_doc = False
                             if old_sid_oc in renamed_oc:
                                 new_sid_oc = renamed_oc[old_sid_oc]
                                 oc_doc["id"] = new_sid_oc
                                 if isinstance(oc_doc.get("info"), dict):
                                     oc_doc["info"]["id"] = new_sid_oc
                                 new_oc_dst = troot.joinpath(*orig_rel.parts[:-1], f"{new_sid_oc}{orig_p.suffix}")
+                                changed_oc_doc = True
+                            for pkey in ("parentID", "parent_id", "parentId"):
+                                if isinstance(oc_doc.get(pkey), str) and oc_doc[pkey] in renamed_oc:
+                                    oc_doc[pkey] = renamed_oc[oc_doc[pkey]]
+                                    changed_oc_doc = True
+                                if isinstance(oc_doc.get("info"), dict) and isinstance(oc_doc["info"].get(pkey), str) and oc_doc["info"][pkey] in renamed_oc:
+                                    oc_doc["info"][pkey] = renamed_oc[oc_doc["info"][pkey]]
+                                    changed_oc_doc = True
+                            if changed_oc_doc and new_oc_dst is None:
+                                new_oc_dst = cur_p
                         elif len(orig_rel.parts) >= 4 and orig_rel.parts[:2] == ("storage", "message"):
                             old_sid_oc = orig_rel.parts[2]
                             old_mid_oc = Path(orig_rel.parts[3]).stem
@@ -1619,11 +1743,14 @@ def apply_bundle(
                             if doc_sid_oc in renamed_oc:
                                 new_sid_oc = renamed_oc[doc_sid_oc]
                                 new_mid_oc = mid_remap_oc.get((doc_sid_oc, old_mid_oc), old_mid_oc)
-                                new_prt_oc = (
-                                    f"prt_{uuid.uuid4().hex[:16]}"
-                                    if (new_mid_oc != old_mid_oc or cur_p != orig_p)
-                                    else old_prt_oc
-                                )
+                                if new_mid_oc != old_mid_oc or cur_p != orig_p:
+                                    ord_match = re.match(r"^(prt_\d+_)", old_prt_oc)
+                                    if ord_match:
+                                        new_prt_oc = f"{ord_match.group(1)}{uuid.uuid4().hex[:16]}"
+                                    else:
+                                        new_prt_oc = f"{old_prt_oc}_{uuid.uuid4().hex[:8]}"
+                                else:
+                                    new_prt_oc = old_prt_oc
                                 oc_doc["sessionID"] = new_sid_oc
                                 oc_doc["messageID"] = new_mid_oc
                                 oc_doc["id"] = new_prt_oc
@@ -1855,7 +1982,7 @@ def apply_bundle(
 
 def verify_transaction(tx_dir: str | Path) -> dict[str, Any]:
     """Readback-verify every file written in a transaction (hashes, parse validity, and dual-key 3P Code join)."""
-    jroot = Path(tx_dir).expanduser().resolve()
+    jroot = safe_expanduser(tx_dir).resolve()
     tx_file = jroot / "transaction.json" if jroot.is_dir() else jroot
     tx = json.loads(tx_file.read_text(encoding="utf-8"))
     errors: list[str] = []
@@ -2033,6 +2160,8 @@ def rollback_transaction(tx_dir: str | Path, *, cleanup_backup: bool = False) ->
     """Restore target directory (and optional claude_dir / Antigravity config & app_storage) to exact pre-apply pristine SHA-256."""
     jroot = safe_expanduser(tx_dir).resolve()
     tx_file = jroot / "transaction.json" if jroot.is_dir() else jroot
+    assert_not_live_t3_userdata_path(jroot)
+    assert_not_live_t3_userdata_path(tx_file)
     tx = json.loads(tx_file.read_text(encoding="utf-8"))
 
     # Pre-validate ALL backup archives and target roots BEFORE mutating any file on disk

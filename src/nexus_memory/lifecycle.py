@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .security import atomic_write_json, ensure_within_root, safe_expanduser
+from .security import assert_not_live_t3_userdata_path, atomic_write_json, ensure_within_root, safe_expanduser
 
 DEFAULT_MAX_KEEP_TRANSACTIONS = 3
 DEFAULT_MAX_AGE_DAYS = 7.0
@@ -314,7 +314,7 @@ def scan_reclaimable_storage(
                     candidate_dirs.append(child)
     if extra_roots:
         for raw in extra_roots:
-            p = Path(raw).expanduser()
+            p = safe_expanduser(raw)
             if not p.exists() or p.is_symlink():
                 continue
             if p.is_dir():
@@ -440,17 +440,25 @@ def cleanup_transaction_backup(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Delete pristine `.tar.gz` backup archives for a verified/confirmed transaction (and optionally its staged bundle)."""
-    loaded = _load_tx_record(Path(tx_dir).expanduser())
+    tx_path = safe_expanduser(tx_dir)
+    assert_not_live_t3_userdata_path(tx_path)
+    loaded = _load_tx_record(tx_path)
     if loaded is None:
         raise ValueError(f"not a valid Nexus Memory transaction directory: {tx_dir}")
     jroot, tx = loaded
+    assert_not_live_t3_userdata_path(jroot)
+    assert_not_live_t3_userdata_path(jroot / "transaction.json")
     backup_files = _collect_tx_backup_files(jroot, tx)
+    for bf in backup_files:
+        assert_not_live_t3_userdata_path(bf)
     reclaimed = 0
     removed: list[str] = []
 
     if remove_bundle:
         bundle_raw = tx.get("bundle")
-        bundle_p = Path(str(bundle_raw)).expanduser().resolve() if bundle_raw else None
+        bundle_p = safe_expanduser(str(bundle_raw)).resolve() if bundle_raw else None
+        if bundle_p is not None:
+            assert_not_live_t3_userdata_path(bundle_p)
         if bundle_p is None or not _is_verified_bundle_dir(bundle_p):
             raise ValueError(f"refusing remove_bundle: not a verified Nexus Memory bundle directory ({bundle_raw})")
         bsize = _dir_size_bytes(bundle_p)
@@ -517,7 +525,8 @@ def cleanup_transaction_backup(
 
 def delete_bundle_dir(bundle_dir: str | Path, *, dry_run: bool = False) -> dict[str, Any]:
     """Safely delete a verified Nexus Memory staged bundle directory (checks `manifest.json` schema first)."""
-    broot = Path(bundle_dir).expanduser().resolve()
+    broot = safe_expanduser(bundle_dir).resolve()
+    assert_not_live_t3_userdata_path(broot)
     if not _is_verified_bundle_dir(broot):
         raise ValueError(f"refusing to delete non-Nexus directory (missing valid manifest.json): {broot}")
     size = _dir_size_bytes(broot)
@@ -600,8 +609,9 @@ def prune_reclaimable_storage(
     if clean_sandboxes:
         for sb in inv["sandboxes"]:
             if sandbox_max_age_hours <= 0 or sb["age_hours"] >= sandbox_max_age_hours:
-                sbp = Path(sb["path"]).resolve()
+                sbp = safe_expanduser(sb["path"]).resolve()
                 if _is_verified_temp_dir(sbp):
+                    assert_not_live_t3_userdata_path(sbp)
                     sz = sb["size_bytes"]
                     if not dry_run:
                         shutil.rmtree(sbp, ignore_errors=True)
@@ -612,8 +622,9 @@ def prune_reclaimable_storage(
     if clean_bundles:
         for idx, b in enumerate(inv["bundles"]):
             if idx >= max(0, bundle_max_keep):
-                bp = Path(b["path"]).resolve()
+                bp = safe_expanduser(b["path"]).resolve()
                 if bp.is_dir() and _is_verified_bundle_dir(bp):
+                    assert_not_live_t3_userdata_path(bp)
                     sz = _dir_size_bytes(bp)
                     if not dry_run:
                         shutil.rmtree(bp, ignore_errors=True)

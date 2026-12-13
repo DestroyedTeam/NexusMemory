@@ -1644,10 +1644,15 @@ def merge_codex_state5_and_history_batch(
     (`thread_turns`, `thread_items`, `thread_history_projection_state`)."""
     home = safe_expanduser(codex_home)
     assert_not_live_t3_userdata_path(home)
+    rollout_paths = [safe_expanduser(rp) for rp in rollout_paths]
     for rp in rollout_paths:
         assert_not_live_t3_userdata_path(rp)
     state5 = home / "state_5.sqlite"
     hist1 = home / "thread_history_1.sqlite"
+    desktop_db = home / ".codex-global-state.sqlite"
+    assert_not_live_t3_userdata_path(state5)
+    assert_not_live_t3_userdata_path(hist1)
+    assert_not_live_t3_userdata_path(desktop_db)
     profile = read_codex_runtime_profile(home)
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
 

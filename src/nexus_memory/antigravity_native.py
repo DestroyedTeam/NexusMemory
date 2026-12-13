@@ -846,6 +846,8 @@ def upsert_agyhub_summaries_proto(ag_root: Path, conv_id: str, raw_summary_blob:
 
 
 def _group_config(ag_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    if ag_root.parent.name != ".gemini":
+        return {}, {}
     path = ag_root.parent / "config" / "config.json"
     config = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
     if not isinstance(config, dict) or not isinstance(config.setdefault("conversationGroups", {}), dict):
@@ -879,11 +881,13 @@ def _upsert_antigravity_conversation_group_with_name(
 ) -> tuple[str, str, bool]:
     ag_root = safe_expanduser(ag_root)
     assert_not_live_t3_userdata_path(ag_root)
-    assert_not_live_t3_userdata_path(ag_root.parent)
-    config, groups = _group_config(ag_root)
     group_id = (group_id or "").strip()
     name = (section_name or "").strip()
     readable_name = name if (name and not _is_uuid_like(name)) else ""
+    if ag_root.parent.name != ".gemini":
+        return "", readable_name, False
+    assert_not_live_t3_userdata_path(ag_root.parent)
+    config, groups = _group_config(ag_root)
 
     existing_grp = groups.get(group_id) if group_id else None
     existing_gname_raw = str(existing_grp.get("name") or "").strip() if isinstance(existing_grp, dict) else ""
@@ -907,8 +911,10 @@ def _upsert_antigravity_conversation_group_with_name(
         if matched_gid is not None:
             group_id = matched_gid
         else:
-            if not group_id:
-                group_id = str(uuid.uuid4())
+            if not group_id or not _is_uuid_like(group_id):
+                group_id = deterministic_uuid_v4(f"ag-group:{readable_name.lower()}")
+                while group_id in groups:
+                    group_id = str(uuid.uuid4())
             next_sort_order = (
                 max((_safe_group_sort_order(g) for g in groups.values() if isinstance(g, dict)), default=-1) + 1
             )
@@ -984,14 +990,18 @@ def read_antigravity_summaries(ag_root: Path) -> dict[str, dict[str, Any]]:
 
 
 def resolve_antigravity_app_storage_path(gemini_home: Path) -> Path | None:
-    """Resolve platform-specific Antigravity `app_storage.json` relative to `gemini_home.parent`.
+    """Resolve platform-specific Antigravity `app_storage.json` relative to canonical `.gemini` parent ONLY.
 
-    Checks the host OS location first (`Library/Application Support/Antigravity/app_storage.json` on macOS,
-    `.config/Antigravity/app_storage.json` on Linux, `AppData/Roaming/Antigravity/app_storage.json` on Windows),
-    and falls back to whichever of those 3 exists under `gemini_home.parent` for cross-platform test fixtures.
+    Strictly requires `gemini_home` to be `.gemini` (or `.gemini/antigravity`) so standalone non-`.gemini`
+    sandboxes under `$HOME` can NEVER walk up and touch the host's live `app_storage.json`.
     """
     gh = safe_expanduser(gemini_home)
-    base_home = gh.parent.parent if (gh.name == "antigravity" and gh.parent.name == ".gemini") else gh.parent
+    if gh.name == "antigravity" and gh.parent.name == ".gemini":
+        base_home = gh.parent.parent
+    elif gh.name == ".gemini":
+        base_home = gh.parent
+    else:
+        return None
     mac_rel = Path("Library") / "Application Support" / "Antigravity" / "app_storage.json"
     linux_rel = Path(".config") / "Antigravity" / "app_storage.json"
     win_rel = Path("AppData") / "Roaming" / "Antigravity" / "app_storage.json"
@@ -1003,7 +1013,7 @@ def resolve_antigravity_app_storage_path(gemini_home: Path) -> Path | None:
         ordered_rels = (linux_rel, mac_rel, win_rel)
     for rel in ordered_rels:
         cand = base_home / rel
-        if cand.is_file():
+        if cand.is_file() and not cand.is_symlink():
             return cand
     return None
 

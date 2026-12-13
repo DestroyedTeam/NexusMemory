@@ -163,8 +163,8 @@ def sanitize_single_segment(name: str, *, fallback: str = "unnamed", max_len: in
 
 def ensure_within_root(target: str | Path, root: str | Path, *, allow_root: bool = False) -> Path:
     """Verify `target` resolves strictly inside `root` without traversal or symlink escape."""
-    root_resolved = Path(root).expanduser().resolve()
-    target_path = Path(target).expanduser()
+    root_resolved = safe_expanduser(root).resolve()
+    target_path = safe_expanduser(target)
     # Reject raw null bytes or unnormalized '..' escapes before and after resolution
     if "\x00" in str(target_path):
         raise ValueError("path contains NUL byte")
@@ -341,12 +341,22 @@ TIER_C_EXPERIMENTAL_LANES: frozenset[str] = frozenset({"warp-oz", "windsurf", "t
 
 
 def _normalize_guard_path(path: Path) -> str:
-    return os.path.normpath(str(path)).lower()
+    norm = os.path.normpath(str(path))
+    if os.name != "nt" and norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm.lower()
 
 
 def _is_filesystem_root(path: Path) -> bool:
     try:
-        return path.parent == path
+        abs_norm = os.path.normpath(os.path.abspath(str(path)))
+        if os.name != "nt" and abs_norm.startswith("//"):
+            abs_norm = "/" + abs_norm.lstrip("/")
+        p_abs = Path(abs_norm)
+        if p_abs.parent == p_abs:
+            return True
+        p_res = p_abs.resolve()
+        return p_res.parent == p_res
     except Exception:
         return False
 
@@ -443,17 +453,20 @@ def _get_os_passwd_homes() -> list[Path]:
 
 
 def safe_expanduser(path: str | Path) -> Path:
-    """Expand `~` safely even when `HOME` is unset or empty (POSIX `HOME=""` returns `/` otherwise)."""
+    """Expand `~` safely even when `HOME` is unset, empty, or resolves to a filesystem root."""
     raw = str(path)
     if raw == "~" or raw.startswith("~/") or raw.startswith("~\\"):
-        suffix = raw[2:] if len(raw) > 1 else ""
+        suffix = raw[1:].lstrip("/\\")
         home_env_blank = os.name != "nt" and ("HOME" in os.environ) and not os.environ.get("HOME", "").strip()
         if not home_env_blank:
             try:
-                expanded = Path(raw).expanduser()
                 expanded_home = Path("~").expanduser()
                 if not _is_filesystem_root(expanded_home):
-                    return expanded
+                    base_norm = os.path.normpath(os.path.abspath(str(expanded_home)))
+                    if os.name != "nt" and base_norm.startswith("//"):
+                        base_norm = "/" + base_norm.lstrip("/")
+                    base = Path(base_norm)
+                    return base / suffix if suffix else base
             except RuntimeError:
                 pass
         homes = get_real_user_home_dirs()
@@ -508,8 +521,8 @@ def _valid_os_temp_roots() -> list[Path]:
             except OSError:
                 res = cand
             for item in (cand, res):
-                # Reject poisoned TMPDIR pointing at / or at/above an OS user home directory
-                if any(_path_is_within_guard(h, item) for h in os_homes):
+                # Reject filesystem roots or poisoned TMPDIR pointing at/above an OS user home directory
+                if _is_filesystem_root(item) or any(_path_is_within_guard(h, item) for h in os_homes):
                     continue
                 k = _normalize_guard_path(item)
                 if k not in seen:

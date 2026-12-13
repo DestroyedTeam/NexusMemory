@@ -90,14 +90,14 @@ def test_live_bridge_preserves_tool_and_section_metadata(tmp_path: Path) -> None
 
 
 def test_antigravity_streaming_barrier_and_annotation_preserve(tmp_path: Path) -> None:
-    from nexus_memory.antigravity_native import encode_planner_step_blobs_rich
+    from nexus_memory.antigravity_native import _is_uuid_like, encode_planner_step_blobs_rich
 
-    root = tmp_path / "antigravity"
+    root = tmp_path / ".gemini" / "antigravity"
     ann_dir = root / "annotations"
     ann_dir.mkdir(parents=True)
     (ann_dir / "conv-stream.pbtxt").write_text('title:"Old"  starred:true  tags:"keep-me"', encoding="utf-8")
 
-    write_antigravity_native_conversation(
+    res = write_antigravity_native_conversation(
         root,
         conv_id="conv-stream",
         title="Streaming Test",
@@ -107,10 +107,13 @@ def test_antigravity_streaming_barrier_and_annotation_preserve(tmp_path: Path) -
         group_id="sec-9",
         section_name="Release Stream",
     )
+    resolved_gid = res["group_id"]
+    assert _is_uuid_like(resolved_gid) and resolved_gid != "sec-9"
     ann_raw = (ann_dir / "conv-stream.pbtxt").read_text(encoding="utf-8")
     assert "starred:true" in ann_raw
     assert 'tags:"keep-me"' in ann_raw
-    assert 'conversation_group_id:"sec-9"' in ann_raw
+    assert f'conversation_group_id:"{resolved_gid}"' in ann_raw
+    assert 'conversation_group_id:"sec-9"' not in ann_raw
 
     db_path = root / "conversations" / "conv-stream.db"
     meta_pb, partial_pb = encode_planner_step_blobs_rich(
@@ -149,7 +152,9 @@ def test_antigravity_streaming_barrier_and_annotation_preserve(tmp_path: Path) -
 
 
 def test_antigravity_empty_group_id_does_not_clobber_existing_summary(tmp_path: Path) -> None:
-    root = tmp_path / "antigravity"
+    from nexus_memory.antigravity_native import _is_uuid_like
+
+    root = tmp_path / ".gemini" / "antigravity"
     root.mkdir(parents=True)
     summaries = root / "conversation_summaries.db"
     conn = sqlite3.connect(summaries)
@@ -169,7 +174,7 @@ def test_antigravity_empty_group_id_does_not_clobber_existing_summary(tmp_path: 
     finally:
         conn.close()
 
-    write_antigravity_native_conversation(
+    res1 = write_antigravity_native_conversation(
         root,
         conv_id="conv-preserve-grp",
         title="Preserve Group",
@@ -179,6 +184,8 @@ def test_antigravity_empty_group_id_does_not_clobber_existing_summary(tmp_path: 
         group_id="sec-existing-1",
         section_name="Existing Section",
     )
+    expected_gid = res1["group_id"]
+    assert _is_uuid_like(expected_gid) and expected_gid != "sec-existing-1"
     # Second write with empty group_id MUST NOT clobber existing group_id!
     write_antigravity_native_conversation(
         root,
@@ -194,6 +201,6 @@ def test_antigravity_empty_group_id_does_not_clobber_existing_summary(tmp_path: 
         row = conn.execute(
             "SELECT group_id, title FROM conversation_summaries WHERE conversation_id = 'conv-preserve-grp'"
         ).fetchone()
-        assert row == ("sec-existing-1", "Preserve Group Updated")
+        assert row == (expected_gid, "Preserve Group Updated")
     finally:
         conn.close()

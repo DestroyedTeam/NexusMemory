@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .security import safe_expanduser
+
 
 CLOUD_SYNC_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("iCloud Drive", ("library/mobile documents", "com~apple~clouddocs")),
@@ -52,7 +54,7 @@ class WriteGateDecision:
 
 
 def _norm_path(path: str | Path) -> str:
-    real = os.path.realpath(str(Path(path).expanduser()))
+    real = os.path.realpath(str(safe_expanduser(path)))
     return real.casefold() if sys.platform in ("darwin", "win32") else real
 
 
@@ -60,7 +62,7 @@ def load_gate_config(config_path: Path | None = None) -> GateConfig:
     """Safely load optional Nexus Memory config without crashing on corrupt JSON."""
     if config_path is None:
         return GateConfig()
-    resolved = Path(config_path).expanduser()
+    resolved = safe_expanduser(config_path)
     if not resolved.exists():
         return GateConfig(config_path=resolved)
     try:
@@ -85,7 +87,7 @@ def load_gate_config(config_path: Path | None = None) -> GateConfig:
 
 def detect_cloud_sync(path: str | Path) -> str | None:
     """Return cloud-sync provider name if `path` resolves inside a known synced folder."""
-    real = os.path.realpath(str(Path(path).expanduser())).replace("\\", "/").lower()
+    real = os.path.realpath(str(safe_expanduser(path))).replace("\\", "/").lower()
     padded = real if real.endswith("/") else real + "/"
     for provider, markers in CLOUD_SYNC_MARKERS:
         for marker in markers:
@@ -101,7 +103,7 @@ def check_write_gate(
     allow_cloud_sync_path: str | Path | None = None,
 ) -> WriteGateDecision:
     """Evaluate Stage 1 (corrupt config) and Stage 2 (cloud-sync folder) before writing."""
-    resolved_str = os.path.realpath(str(Path(target_path).expanduser()))
+    resolved_str = os.path.realpath(str(safe_expanduser(target_path)))
     cfg = gate_config or GateConfig()
 
     if cfg.config_corrupt_reason:

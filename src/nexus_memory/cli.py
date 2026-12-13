@@ -217,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "verify":
-            target_p = args.target.expanduser()
+            target_p = safe_expanduser(args.target)
             if (target_p / "transaction.json").is_file() or target_p.name == "transaction.json":
                 result = verify_transaction(target_p)
             else:
@@ -300,7 +300,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.limit:
                 conversations = conversations[: args.limit]
             result = {
-                "source": str(args.source.expanduser()),
+                "source": str(safe_expanduser(args.source)),
                 "conversation_count": len(conversations),
                 "conversations": [
                     {
@@ -367,7 +367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gate_config=gate_cfg,
                     allow_cloud_sync_path=args.allow_cloud_sync_path,
                 )
-                result = {**result, "written_to": str(args.out.expanduser().resolve())}
+                result = {**result, "written_to": str(safe_expanduser(args.out).resolve())}
             else:
                 result = {
                     **preview(
@@ -381,7 +381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         model_provider=args.model_provider,
                     ),
                     "preview_only": True,
-                    "proposed_output": str(args.out.expanduser().resolve()),
+                    "proposed_output": str(safe_expanduser(args.out).resolve()),
                 }
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

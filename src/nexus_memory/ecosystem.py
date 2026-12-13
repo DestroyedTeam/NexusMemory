@@ -1786,6 +1786,7 @@ def merge_opencode_sessions_batch(
     payloads: list[dict[str, Any]],
     *,
     on_collision: str = "refuse",
+    extra_existing_sids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-merge OpenCode session payloads into `opencode.db` (compatible with both v2.4 `session_v2` and v1 `session`)."""
     assert_not_live_t3_userdata_path(db_path)
@@ -1928,6 +1929,8 @@ def merge_opencode_sessions_batch(
         }
         stbl = "session" if use_v1 else "session_v2"
         existing_sids = {str(r[0]) for r in conn.execute(f'SELECT id FROM "{stbl}"')}
+        if extra_existing_sids:
+            existing_sids.update(str(s) for s in extra_existing_sids if s)
         proj_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(project)")}
         pd_cols = (
             {str(r[1]) for r in conn.execute("PRAGMA table_info(project_directory)")}
@@ -1946,7 +1949,7 @@ def merge_opencode_sessions_batch(
         )
         results: list[dict[str, Any]] = []
         batch_renamed_sids: dict[str, str] = {}
-
+        resolved_batch: list[tuple[dict[str, Any], str, str | None]] = []
         for pld in payloads:
             info = pld.get("info") if isinstance(pld.get("info"), dict) else pld
             orig_sid = str(info.get("id") or f"ses_{uuid.uuid4().hex[:26]}")
@@ -1955,12 +1958,21 @@ def merge_opencode_sessions_batch(
                 if on_collision == "refuse":
                     raise FileExistsError(f"opencode session already exists in opencode.db: {sid}")
                 if on_collision == "skip":
-                    results.append({"session_id": sid, "action": "skipped"})
+                    resolved_batch.append((pld, orig_sid, None))
                     continue
                 if on_collision == "rename":
                     while sid in existing_sids:
                         sid = f"ses_{uuid.uuid4().hex[:26]}"
                     batch_renamed_sids[orig_sid] = sid
+            existing_sids.add(sid)
+            resolved_batch.append((pld, orig_sid, sid))
+
+        for pld, orig_sid, resolved_sid in resolved_batch:
+            if resolved_sid is None:
+                results.append({"session_id": orig_sid, "action": "skipped"})
+                continue
+            info = pld.get("info") if isinstance(pld.get("info"), dict) else pld
+            sid = resolved_sid
 
             loc = info.get("location") if isinstance(info.get("location"), dict) else {}
             cwd_val = str(loc.get("directory") or info.get("directory") or "")
